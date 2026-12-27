@@ -19,11 +19,12 @@ extern hmac_sha256, hkdf_extract, hkdf_expand_label
 extern x25519_base, x25519_scalarmult
 extern chacha20_block, aead_chacha20_poly1305_encrypt, aead_chacha20_poly1305_decrypt
 extern g_tls_insecure, x509_verify_chain, x509_verify_tls_cert_verify
+extern mlkem768_keygen, mlkem768_decaps
 
 ; ============================================================================
-; Constants & QuicConn Layout (64 KB page block)
+; Constants & QuicConn Layout (96 KB page block)
 ; ============================================================================
-%define QUIC_ALLOC_SIZE         65536
+%define QUIC_ALLOC_SIZE         98304
 %define QUIC_S0_INIT_CAP        (256 * 1024)
 %define QUIC_S0_MAX_CAP         (4 * 1024 * 1024)
 %define QUIC_MAX_UDP_PAYLOAD    1200
@@ -125,17 +126,20 @@ extern g_tls_insecure, x509_verify_chain, x509_verify_tls_cert_verify
 %define QC_CERT_LENS            2624    ; dword[8] (32)
 %define QC_LAST_TX_US           2656    ; qword
 %define QC_S0_RETX_CNT          2664    ; dword
+%define QC_USED_PQ              2668    ; dword (1 if X25519MLKEM768 negotiated)
 
-; Embedded buffers inside the 64 KB QuicConn allocation
+; Embedded buffers inside the 96 KB QuicConn allocation
 %define QC_INIT_CRYPTO_BUF      4096    ; 4 KB
 %define QC_INIT_CRYPTO_CAP      4096
 %define QC_HS_CRYPTO_BUF        8192    ; 32 KB
 %define QC_HS_CRYPTO_CAP        32768
 %define QC_RX_PKT_BUF           40960   ; 4 KB
 %define QC_TX_PKT_BUF           45056   ; 4 KB
-%define QC_CH_BUF               49152   ; 2 KB
-%define QC_S0_SAVED_BUF         51200   ; 4 KB
-%define QC_SCRATCH_BUF          55296   ; 10 KB
+%define QC_CH_BUF               49152   ; 4 KB
+%define QC_S0_SAVED_BUF         53248   ; 4 KB
+%define QC_SCRATCH_BUF          57344   ; 8 KB
+%define QC_MLKEM_DK             65536   ; 2400 bytes
+%define QC_MLKEM_EK             68096   ; 1184 bytes
 
 ; Handshake flag bits
 %define QHS_SH                  0x01
@@ -214,8 +218,8 @@ q_lbl_finished:     db "finished"
 q_ch_ext_static:
     ; supported_versions (0x002b): TLS 1.3 (0x0304)
     db 0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04
-    ; supported_groups (0x000a): x25519 (0x001d)
-    db 0x00, 0x0a, 0x00, 0x04, 0x00, 0x02, 0x00, 0x1d
+    ; supported_groups (0x000a): X25519MLKEM768 (0x11ec), x25519 (0x001d)
+    db 0x00, 0x0a, 0x00, 0x06, 0x00, 0x04, 0x11, 0xec, 0x00, 0x1d
     ; signature_algorithms (0x000d): 6 verified schemes
     db 0x00, 0x0d, 0x00, 0x0e, 0x00, 0x0c
     db 0x04, 0x03               ; ecdsa_secp256r1_sha256
@@ -263,7 +267,7 @@ global aes128_ecb_block, aes128_gcm_encrypt, aes128_gcm_decrypt
 global quic_derive_initial_secrets
 global quic_varint_encode, quic_varint_decode
 global quic_connect, quic_stream_send, quic_stream_recv
-global quic_is_cert_verified, quic_get_hs_us, quic_close
+global quic_is_cert_verified, quic_is_pq, quic_get_hs_us, quic_close
 
 ; ============================================================================
 ; SECTION 1: AES-128 & AES-128-GCM (Hardware AES-NI + PCLMULQDQ + SW Fallback)
@@ -2046,13 +2050,15 @@ quic_process_server_hello:
     push r13
     push r14
     push r15
-    sub rsp, 248
+    sub rsp, 312
     ; [0..15]    : 7th arg slot
     ; [16..47]   : server_pub[32]
-    ; [48..79]   : shared_secret[32]
-    ; [80..111]  : tmp1[32]
-    ; [112..143] : tmp2[32]
-    ; [144..175] : th1[32]
+    ; [48..111]  : shared_secret[64]
+    ; [112..143] : tmp1[32]
+    ; [144..175] : tmp2[32]
+    ; [176..207] : th1[32]
+    ; [208]      : mlkem_ct_ptr (qword)
+    ; [216]      : shared_secret_len (dword)
 
     mov rbx, rdi
     test dword [rbx + QC_HS_FLAGS], QHS_SH
@@ -2149,6 +2155,8 @@ quic_process_server_hello:
 
     cmp edx, 0x0033             ; key_share
     jne .chk_sv
+    cmp r10d, 1124
+    je .ks_pq
     cmp r10d, 36
     jne .err
     cmp word [r12 + rcx], 0x1d00 ; x25519 (BE 0x001d)
@@ -2167,6 +2175,31 @@ quic_process_server_hello:
     pop r9
     pop r8
     pop rcx
+    mov dword [rbx + QC_USED_PQ], 0
+    mov dword [rsp + 216], 32
+    or  r9d, 1
+    jmp .ext_next
+.ks_pq:
+    cmp word [r12 + rcx], 0xec11 ; X25519MLKEM768 (BE 0x11ec)
+    jne .err
+    cmp word [r12 + rcx + 2], 0x6004 ; len 1120 (BE 0x0460)
+    jne .err
+    lea rax, [r12 + rcx + 4]
+    mov [rsp + 208], rax        ; mlkem768_ct_ptr
+    push rcx
+    push r8
+    push r9
+    push r10
+    lea rdi, [rsp + 32 + 16]    ; server_pub
+    lea rsi, [r12 + rcx + 4 + 1088]
+    mov edx, 32
+    call mem_copy
+    pop r10
+    pop r9
+    pop r8
+    pop rcx
+    mov dword [rbx + QC_USED_PQ], 1
+    mov dword [rsp + 216], 64
     or  r9d, 1
     jmp .ext_next
 .chk_sv:
@@ -2185,8 +2218,27 @@ quic_process_server_hello:
     cmp r9d, 3
     jne .err
 
-    ; X25519 shared secret
-    lea rdi, [rsp + 48]         ; shared_secret
+    ; Compute shared secret: X25519MLKEM768 (64B) or X25519 (32B)
+    cmp dword [rbx + QC_USED_PQ], 0
+    je .ss_x25519_only
+    lea rdi, [rbx + QC_MLKEM_DK]
+    mov rsi, [rsp + 208]        ; mlkem768_ct (1088B)
+    lea rdx, [rsp + 48]         ; shared_secret[0..31]
+    call mlkem768_decaps
+
+    lea rdi, [rsp + 80]         ; shared_secret[32..63]
+    lea rsi, [rbx + QC_CLIENT_PRIV]
+    lea rdx, [rsp + 16]         ; server_pub
+    call x25519_scalarmult
+    mov rax, [rsp + 80]
+    or  rax, [rsp + 88]
+    or  rax, [rsp + 96]
+    or  rax, [rsp + 104]
+    jz .err
+    jmp .ss_ok
+
+.ss_x25519_only:
+    lea rdi, [rsp + 48]         ; shared_secret[0..31]
     lea rsi, [rbx + QC_CLIENT_PRIV]
     lea rdx, [rsp + 16]         ; server_pub
     call x25519_scalarmult
@@ -2196,39 +2248,40 @@ quic_process_server_hello:
     or  rax, [rsp + 72]
     jz .err
 
+.ss_ok:
     ; TLS 1.3 Handshake Key Schedule
     lea rdi, [rel q_zero32]
     mov esi, 32
     lea rdx, [rel q_zero32]
     mov ecx, 32
-    lea r8,  [rsp + 80]         ; early_secret
+    lea r8,  [rsp + 112]        ; early_secret
     call hkdf_extract
 
     mov qword [rsp], 32
-    lea rdi, [rsp + 80]
+    lea rdi, [rsp + 112]
     lea rsi, [rel q_lbl_derived]
     mov edx, 7
     lea rcx, [rel q_sha256_empty]
     mov r8d, 32
-    lea r9,  [rsp + 112]        ; derived1
+    lea r9,  [rsp + 144]        ; derived1
     call hkdf_expand_label
 
-    lea rdi, [rsp + 112]
+    lea rdi, [rsp + 144]
     mov esi, 32
-    lea rdx, [rsp + 48]         ; shared_secret
-    mov ecx, 32
+    lea rdx, [rsp + 48]         ; shared_secret (32B or 64B)
+    mov ecx, [rsp + 216]
     lea r8,  [rbx + QC_HS_SECRET]
     call hkdf_extract
 
     lea rdi, [rbx + QC_TRANSCRIPT]
-    lea rsi, [rsp + 144]        ; th1
+    lea rsi, [rsp + 176]        ; th1
     call q_sha256_snapshot
 
     mov qword [rsp], 32
     lea rdi, [rbx + QC_HS_SECRET]
     lea rsi, [rel q_lbl_c_hs]
     mov edx, 12
-    lea rcx, [rsp + 144]
+    lea rcx, [rsp + 176]
     mov r8d, 32
     lea r9,  [rbx + QC_C_HS_SECRET]
     call hkdf_expand_label
@@ -2237,7 +2290,7 @@ quic_process_server_hello:
     lea rdi, [rbx + QC_HS_SECRET]
     lea rsi, [rel q_lbl_s_hs]
     mov edx, 12
-    lea rcx, [rsp + 144]
+    lea rcx, [rsp + 176]
     mov r8d, 32
     lea r9,  [rbx + QC_S_HS_SECRET]
     call hkdf_expand_label
@@ -2273,7 +2326,12 @@ quic_process_server_hello:
     or dword [rbx + QC_HS_FLAGS], QHS_ERR
     mov rax, -1
 .ret:
-    add rsp, 248
+    push rax
+    lea rdi, [rsp + 8 + 48]
+    mov esi, 64
+    call mem_zero
+    pop rax
+    add rsp, 312
     pop r15
     pop r14
     pop r13
@@ -3446,33 +3504,65 @@ q_is_ipv4_literal:
     ret
 
 ; Internal: quic_send_initial_ch(rdi=qconn) -> rax (0 ok, -1 err)
-; Wraps saved ClientHello (QC_CH_BUF, QC_CH_LEN) in a CRYPTO frame and sends
-; a 1200-byte padded QUIC v1 Initial packet.
+; Wraps saved ClientHello (QC_CH_BUF, QC_CH_LEN) into one or more CRYPTO frames
+; (chunked at 1050 bytes for PQ X25519MLKEM768 ClientHellos) and sends 1200-byte
+; padded QUIC v1 Initial packets per RFC 9000 Section 14.1.
 quic_send_initial_ch:
     push rbx
     push r12
-    sub rsp, 2056               ; [0..2047] crypto frame buf (16+8+2056=2080)
+    push r13
+    push r14
+    push r15
+    sub rsp, 1200               ; [0..1199] CRYPTO frame buf (40+8+1200=1248, 16B aligned)
     mov rbx, rdi
-    mov r12, rsp
+    xor r13d, r13d              ; off = 0
+    mov r14d, [rbx + QC_CH_LEN] ; total_len
+
+.frag_lp:
+    cmp r13d, r14d
+    jae .ok
+    mov r15d, r14d
+    sub r15d, r13d              ; rem
+    cmp r15d, 1050
+    jbe .chunk_ok
+    mov r15d, 1050
+.chunk_ok:
+    mov r12, rsp                ; cursor
     mov byte [r12], 0x06        ; CRYPTO frame
-    mov byte [r12 + 1], 0x00    ; offset = 0
-    lea rdi, [r12 + 2]
-    mov esi, [rbx + QC_CH_LEN]
+    inc r12
+    mov rdi, r12
+    mov esi, r13d               ; offset
     call quic_varint_encode
-    lea rdi, [r12 + 2 + rax]
-    push rax
+    add r12, rax
+    mov rdi, r12
+    mov esi, r15d               ; length
+    call quic_varint_encode
+    add r12, rax
+    mov rdi, r12
     lea rsi, [rbx + QC_CH_BUF]
-    mov edx, [rbx + QC_CH_LEN]
+    add rsi, r13
+    mov edx, r15d
     call mem_copy
-    pop rax
-    mov ecx, [rbx + QC_CH_LEN]
-    lea rcx, [rcx + rax + 2]    ; total CRYPTO frame len
+    add r12, r15
+    mov rcx, r12
+    sub rcx, rsp                ; total CRYPTO frame len
     mov rdi, rbx
     xor esi, esi                ; space 0 = Initial
-    mov rdx, r12
-    mov r8d, QUIC_MAX_UDP_PAYLOAD ; pad to >= 1200 bytes!
+    mov rdx, rsp
+    mov r8d, QUIC_MAX_UDP_PAYLOAD ; pad each Initial datagram to >= 1200 bytes
     call quic_send_packet
-    add rsp, 2056
+    test rax, rax
+    js .ret
+    add r13d, r15d
+    jmp .frag_lp
+
+.ok:
+    xor eax, eax
+.ret:
+    add rsp, 1200
+    pop r15
+    pop r14
+    pop r13
     pop r12
     pop rbx
     ret
@@ -3667,6 +3757,23 @@ quic_connect:
     lea rsi, [rbx + QC_CLIENT_PRIV]
     call x25519_base
 
+    ; Generate ephemeral ML-KEM-768 keypair (ek=1184B, dk=2400B)
+    lea rdi, [rbx + QC_SCRATCH_BUF]
+    mov esi, 64
+    xor edx, edx
+    call sys_getrandom
+    cmp rax, 64
+    jne .fail_free
+
+    lea rdi, [rbx + QC_SCRATCH_BUF]
+    lea rsi, [rbx + QC_MLKEM_EK]
+    lea rdx, [rbx + QC_MLKEM_DK]
+    call mlkem768_keygen
+
+    lea rdi, [rbx + QC_SCRATCH_BUF]
+    mov esi, 64
+    call mem_zero
+
     ; Derive Initial secrets from client's random DCID
     sub rsp, 16
     lea rax, [rbx + QC_S_INIT + KS_IV]
@@ -3750,18 +3857,34 @@ quic_connect:
     add r12, rcx
 .ch_no_sni:
 
-    ; Extension 0x0033: key_share (x25519)
+    ; Extension 0x0033: key_share: X25519MLKEM768 (0x11EC, 1216B) + x25519 (0x001D, 32B)
     mov byte [r12 + 0], 0x00
     mov byte [r12 + 1], 0x33
-    mov byte [r12 + 2], 0x00
-    mov byte [r12 + 3], 0x26
-    mov byte [r12 + 4], 0x00
-    mov byte [r12 + 5], 0x24
-    mov byte [r12 + 6], 0x00
-    mov byte [r12 + 7], 0x1d
-    mov byte [r12 + 8], 0x00
-    mov byte [r12 + 9], 0x20
+    mov byte [r12 + 2], 0x04
+    mov byte [r12 + 3], 0xea    ; ext len = 1258
+    mov byte [r12 + 4], 0x04
+    mov byte [r12 + 5], 0xe8    ; client_shares len = 1256
+    mov byte [r12 + 6], 0x11
+    mov byte [r12 + 7], 0xec    ; group = X25519MLKEM768
+    mov byte [r12 + 8], 0x04
+    mov byte [r12 + 9], 0xc0    ; key_exchange len = 1216 (1184 + 32)
     add r12, 10
+    mov rdi, r12
+    lea rsi, [rbx + QC_MLKEM_EK]
+    mov edx, 1184
+    call mem_copy
+    add r12, 1184
+    mov rdi, r12
+    lea rsi, [rbx + QC_CLIENT_PUB]
+    mov edx, 32
+    call mem_copy
+    add r12, 32
+    ; Fallback x25519 (0x001D, 32B)
+    mov byte [r12 + 0], 0x00
+    mov byte [r12 + 1], 0x1d
+    mov byte [r12 + 2], 0x00
+    mov byte [r12 + 3], 0x20
+    add r12, 4
     mov rdi, r12
     lea rsi, [rbx + QC_CLIENT_PUB]
     mov edx, 32
@@ -4225,6 +4348,17 @@ quic_is_cert_verified:
     ret
 
 ; ----------------------------------------------------------------------------
+; quic_is_pq(rdi=qconn) -> eax
+; ----------------------------------------------------------------------------
+quic_is_pq:
+    xor eax, eax
+    test rdi, rdi
+    jz .done
+    mov eax, [rdi + QC_USED_PQ]
+.done:
+    ret
+
+; ----------------------------------------------------------------------------
 ; quic_get_hs_us(rdi=qconn) -> eax
 ; ----------------------------------------------------------------------------
 quic_get_hs_us:
@@ -4272,9 +4406,12 @@ quic_close:
     call mem_free_pages
 
 .free_qc:
-    ; Wipe key material & free 64 KB QuicConn
+    ; Wipe key material (X25519/TLS keys + ML-KEM dk) & free 96 KB QuicConn
     mov rdi, rbx
     mov esi, 1600
+    call mem_zero
+    lea rdi, [rbx + QC_MLKEM_DK]
+    mov esi, 2400
     call mem_zero
     mov rdi, rbx
     mov esi, QUIC_ALLOC_SIZE

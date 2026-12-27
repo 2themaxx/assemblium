@@ -78,6 +78,7 @@
 %define RESP_TLS_US             1292    ; dword: TLS+X.509 microseconds
 %define RESP_RAW_WIRE_LEN       1296    ; qword: compressed bytes on wire
 %define RESP_USED_H3            1304    ; dword: 1 if HTTP/3 (QUIC v1 over UDP)
+%define RESP_USED_PQ            1308    ; dword: 1 if Post-Quantum X25519MLKEM768
 %define RESP_SIZE               1344
 
 ; ============================================================================
@@ -105,6 +106,7 @@
 %define TLS_CERT_VERIFIED       372     ; dword: 1 if X.509 verified
 %define TLS_INSECURE            376     ; dword: 1 to skip X.509 (--insecure)
 %define TLS_HS_US               380     ; dword: TLS+X.509 handshake duration in us
+%define TLS_USED_PQ             384     ; dword: 1 if X25519MLKEM768 negotiated
 %define TLS_SIZE                448
 
 ; ============================================================================
@@ -185,7 +187,8 @@
 %define TAG_LINK                43
 %define TAG_CANVAS              44
 %define TAG_SVG                 45
-%define TAG_UNKNOWN             46
+%define TAG_VIDEO               46
+%define TAG_UNKNOWN             47
 
 ; CSS Display & Alignment
 %define DISPLAY_NONE            0
@@ -219,14 +222,20 @@
 %define SFLAG_UNDERLINE         0x04
 %define SFLAG_HAS_BORDER        0x08
 
-; Node flags (low byte = flags, byte+1 = CSS Grid column count 0..255)
+; Node flags (low byte = flags, byte+1 = CSS Grid cols, byte+2 = float/clear, byte+3 = opacity 0=255)
 %define NFLAG_HIDDEN            0x01
 %define NFLAG_IMG_LOADED        0x02
 %define NFLAG_HAS_CLICK         0x04
 %define NFLAG_POS_FIXED         0x08
 %define NFLAG_POS_STICKY        0x10
 %define NFLAG_IS_SVG            0x20
+%define NFLAG_BOX_BORDER        0x40
+%define NFLAG_HAS_SHADOW        0x80
+%define NFLAG_FLOAT_LEFT        0x00010000
+%define NFLAG_FLOAT_RIGHT       0x00020000
+%define NFLAG_CLEAR_BOTH        0x00040000
 %define NODE_GRID_COLS_OFF      (NODE_FLAGS + 1)
+%define NODE_OPACITY_OFF        (NODE_FLAGS + 3)
 
 ; ============================================================================
 ; DomNode Struct (128 bytes exact, shift by 7)
@@ -466,7 +475,7 @@
 %define NLOG_STATUS             0       ; dword
 %define NLOG_USED_H2            4       ; dword (0=h1.1, 1=h2, 2=file, 3=h3)
 %define NLOG_PROTO              4       ; alias for NLOG_USED_H2
-%define NLOG_CERT_OK            8       ; dword (1=X.509 verified)
+%define NLOG_CERT_OK            8       ; dword (bit0=X.509 verified, bit1=PQ X25519MLKEM768)
 %define NLOG_DNS_US             12      ; dword
 %define NLOG_TLS_US             16      ; dword
 %define NLOG_TOTAL_US           20      ; dword
@@ -584,9 +593,17 @@
 %define BS_PREFER_H3            3836    ; dword (1 to prefer HTTP/3 QUIC v1)
 %define BS_FIND_BUF             3840    ; 128 bytes: Ctrl+F query string (3840..3967)
 %define BS_THREAD_COUNT         3968    ; dword (active clone+futex worker count)
+; Phase 5 Extensions (3972..4095)
+%define BS_USED_PQ              3972    ; dword (1 if PQ X25519MLKEM768 negotiated)
+%define BS_ISOLATION_ACTIVE     3976    ; dword (1 if multi-process site isolation active)
+%define BS_RENDERER_PID         3980    ; dword (active tab isolated renderer PID)
+%define BS_RENDERER_CRASHED     3984    ; dword (1 if active tab renderer crashed)
+%define BS_LANDLOCK_ACTIVE      3988    ; dword (1 if Landlock LSM active)
+%define BS_DISPLAY_BACKEND      3992    ; dword (0=X11, 1=Wayland)
+%define BS_MEMFD_BYTES          4000    ; qword (zero-copy memfd shared framebuffer bytes)
 %define BS_SIZE                 4096
 
-; Per-Tab Snapshot Struct (stored in main.asm, 1408 bytes per tab)
+; Per-Tab Snapshot Struct (stored in main.asm, 1536 bytes per tab)
 %define TAB_ACTIVE              0       ; dword (1 if slot used)
 %define TAB_SCROLL_Y            4       ; dword
 %define TAB_USED_TLS            8       ; dword
@@ -605,6 +622,9 @@
 %define TAB_URL                 192     ; 1024 bytes (NUL-terminated)
 %define TAB_DOC                 1216    ; DomDoc (256 bytes: 1216..1471)
 %define TAB_USED_H3             1472    ; dword
+%define TAB_USED_PQ             1476    ; dword
+%define TAB_RENDERER_PID        1480    ; dword
+%define TAB_CRASHED             1484    ; dword
 %define TAB_SIZE                1536
 
 %endif

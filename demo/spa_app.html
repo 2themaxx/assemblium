@@ -1,0 +1,480 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Assemblium v0.5 — Pure-ASM Virtual DOM Component SPA</title>
+  <style>
+    body {
+      background-color: #0b0f17;
+      color: #e6edf3;
+      margin: 16px;
+      padding: 10px;
+    }
+    .topbar {
+      background-color: #131a26;
+      border-color: #263244;
+      border-radius: 12px;
+      padding: 16px;
+      margin-bottom: 14px;
+    }
+    .brand {
+      color: #58a6ff;
+      font-weight: bold;
+    }
+    .subtitle {
+      color: #8b949e;
+    }
+    .metrics-row {
+      display: flex;
+      flex-direction: row;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    .metric-card {
+      background-color: #131a26;
+      border-color: #263244;
+      border-radius: 10px;
+      padding: 12px;
+      flex-grow: 1;
+    }
+    .metric-label {
+      color: #8b949e;
+    }
+    .metric-val {
+      color: #3fb950;
+      font-weight: bold;
+    }
+    .metric-blue {
+      color: #58a6ff;
+      font-weight: bold;
+    }
+    .metric-gold {
+      color: #f0b429;
+      font-weight: bold;
+    }
+    .main-grid {
+      display: flex;
+      flex-direction: row;
+      gap: 14px;
+    }
+    .panel {
+      background-color: #131a26;
+      border-color: #263244;
+      border-radius: 10px;
+      padding: 14px;
+      flex-grow: 1;
+    }
+    .sidebar {
+      background-color: #131a26;
+      border-color: #263244;
+      border-radius: 10px;
+      padding: 14px;
+    }
+    .toolbar {
+      display: flex;
+      flex-direction: row;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .todo-item {
+      background-color: #0d131d;
+      border-color: #253042;
+      border-radius: 8px;
+      padding: 10px;
+      margin-bottom: 8px;
+      display: flex;
+      flex-direction: row;
+      gap: 10px;
+    }
+    .todo-done {
+      background-color: #0e2018;
+      border-color: #238636;
+      border-radius: 8px;
+      padding: 10px;
+      margin-bottom: 8px;
+      display: flex;
+      flex-direction: row;
+      gap: 10px;
+    }
+    .todo-title {
+      color: #e6edf3;
+      flex-grow: 1;
+    }
+    .todo-tag {
+      background-color: #1d2c44;
+      color: #79c0ff;
+      border-radius: 6px;
+      padding: 4px;
+    }
+    .cat-row {
+      background-color: #0d131d;
+      border-color: #253042;
+      border-radius: 6px;
+      padding: 8px;
+      margin-bottom: 6px;
+      color: #c9d1d9;
+    }
+    .shadow-host {
+      background-color: #0f2419;
+      border-color: #238636;
+      border-radius: 8px;
+      padding: 8px;
+      margin-top: 10px;
+      color: #3fb950;
+    }
+    button {
+      background-color: #1f2a3d;
+      color: #e6edf3;
+      border-color: #384a66;
+      border-radius: 6px;
+      padding: 6px;
+    }
+    .btn-primary {
+      background-color: #1f6feb;
+      color: #ffffff;
+      border-color: #58a6ff;
+    }
+    .btn-danger {
+      background-color: #5c1b22;
+      color: #ffb3b8;
+      border-color: #da3633;
+    }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <h1 class="brand">Assemblium SPA — Virtual DOM TodoMVC & Live Dashboard</h1>
+    <p class="subtitle">Pure x86-64 Assembly JS Engine: ES6 class/extends/super, VDOM h() + diff/reconcile, async/await + Promise microtasks, RegExp NFA search, Map category telemetry, URLSearchParams, MutationObserver & ShadowDOM.</p>
+  </div>
+
+  <div class="toolbar">
+    <input id="new-task-input" value="" placeholder="Add new engineering task..." />
+    <button id="btn-add-task" class="btn-primary" onclick="app.addFromInput()">+ Add Task</button>
+    <input id="search-input" value="" placeholder="RegExp filter (e.g. wasm|jit)..." />
+    <button id="btn-apply-regex" onclick="app.applySearch()">Filter RegExp</button>
+    <button id="btn-f-all" onclick="app.setFilter('all')">All</button>
+    <button id="btn-f-active" onclick="app.setFilter('active')">Active</button>
+    <button id="btn-f-done" onclick="app.setFilter('done')">Done</button>
+  </div>
+
+  <div id="spa-root"></div>
+  <div id="shadow-badge" class="shadow-host"></div>
+
+  <script>
+    // =========================================================================
+    // 1. Genuine Preact/React-Architecture Virtual DOM Engine
+    // =========================================================================
+    function h(type, props, children) {
+      return {
+        type: type,
+        props: props == null ? {} : props,
+        children: children == null ? [] : children
+      };
+    }
+
+    function createDomNode(vnode) {
+      if (typeof vnode == "string" || typeof vnode == "number") {
+        let sp = document.createElement("span");
+        sp.textContent = "" + vnode;
+        return sp;
+      }
+      let el = document.createElement(vnode.type);
+      vnode._dom = el;
+      let keys = Object.keys(vnode.props);
+      for (let i = 0; i < keys.length; i++) {
+        let k = keys[i];
+        let v = vnode.props[k];
+        if (k == "className") {
+          el.className = v;
+        } else if (k == "onClick") {
+          el.addEventListener("click", v);
+        } else if (k == "id") {
+          el.id = v;
+        } else {
+          el.setAttribute(k, "" + v);
+        }
+      }
+      let kids = vnode.children;
+      if (kids.length == 1 && (typeof kids[0] == "string" || typeof kids[0] == "number")) {
+        el.textContent = "" + kids[0];
+      } else {
+        for (let i = 0; i < kids.length; i++) {
+          let c = kids[i];
+          if (c != null) {
+            el.appendChild(createDomNode(c));
+          }
+        }
+      }
+      return el;
+    }
+
+    let vdomReconcileCount = 0;
+
+    function patchVNode(parentDom, prevV, nextV) {
+      if (prevV == null) {
+        if (nextV != null) {
+          parentDom.appendChild(createDomNode(nextV));
+        }
+        return;
+      }
+      if (nextV == null) {
+        if (prevV._dom != null) {
+          parentDom.removeChild(prevV._dom);
+        }
+        return;
+      }
+      if (typeof prevV == "string" || typeof nextV == "string" || prevV.type != nextV.type) {
+        if (prevV._dom != null) {
+          parentDom.removeChild(prevV._dom);
+        }
+        parentDom.appendChild(createDomNode(nextV));
+        return;
+      }
+      // Same element type: reuse & patch DOM node in-place!
+      let el = prevV._dom;
+      nextV._dom = el;
+      let nextKeys = Object.keys(nextV.props);
+      for (let i = 0; i < nextKeys.length; i++) {
+        let k = nextKeys[i];
+        let nv = nextV.props[k];
+        let pv = prevV.props[k];
+        if (nv != pv) {
+          if (k == "className") {
+            el.className = nv;
+          } else if (k == "id") {
+            el.id = nv;
+          } else if (k != "onClick") {
+            el.setAttribute(k, "" + nv);
+          }
+        }
+      }
+      let pk = prevV.children;
+      let nk = nextV.children;
+      if (nk.length == 1 && (typeof nk[0] == "string" || typeof nk[0] == "number")) {
+        let txt = "" + nk[0];
+        if (pk.length != 1 || ("" + pk[0]) != txt) {
+          el.textContent = txt;
+        }
+        return;
+      }
+      let maxLen = pk.length > nk.length ? pk.length : nk.length;
+      for (let i = 0; i < maxLen; i++) {
+        let pChild = i < pk.length ? pk[i] : null;
+        let nChild = i < nk.length ? nk[i] : null;
+        patchVNode(el, pChild, nChild);
+      }
+    }
+
+    function reconcile(container, prevVNode, nextVNode) {
+      vdomReconcileCount = vdomReconcileCount + 1;
+      patchVNode(container, prevVNode, nextVNode);
+      return nextVNode;
+    }
+
+    class Component {
+      constructor(props) {
+        this.props = props;
+        this.state = {};
+        this._vnode = null;
+        this._root = null;
+      }
+      mount(container) {
+        this._root = container;
+        this._update();
+      }
+      setState(patch) {
+        Object.assign(this.state, patch);
+        this._update();
+      }
+      _update() {
+        if (this._root == null) return;
+        let next = this.render();
+        this._vnode = reconcile(this._root, this._vnode, next);
+      }
+    }
+
+    // =========================================================================
+    // 2. Async Storage Layer (Promise + async/await + localStorage)
+    // =========================================================================
+    class AsyncStore {
+      constructor(storageKey) {
+        this.key = storageKey;
+      }
+      async save(tasks) {
+        let payload = await Promise.resolve(JSON.stringify(tasks));
+        localStorage.setItem(this.key, payload);
+        return payload.length;
+      }
+      async load(fallback) {
+        let raw = await Promise.resolve(localStorage.getItem(this.key));
+        if (raw == null || raw == "") {
+          return fallback;
+        }
+        return JSON.parse(raw);
+      }
+    }
+
+    // =========================================================================
+    // 3. TodoDashboardApp Component (extends Component)
+    // =========================================================================
+    class TodoDashboardApp extends Component {
+      constructor(props) {
+        super(props);
+        let parsedUrl = new URL("https://assemblium.dev/spa?filter=all&view=dashboard&engine=x86_64");
+        let initFilter = parsedUrl.searchParams.get("filter");
+        this.urlSummary = parsedUrl.hostname + parsedUrl.pathname + "?" + parsedUrl.searchParams.toString();
+        this.store = new AsyncStore("assemblium_v05_todos");
+        this.nextId = 5;
+        this.state = {
+          filter: initFilter == null ? "all" : initFilter,
+          query: "",
+          savedBytes: 0,
+          mutations: 0,
+          tasks: [
+            { id: 1, title: "Ship pure-ASM RegExp NFA engine (src/js/regex.asm)", cat: "Engine", done: true },
+            { id: 2, title: "Compile 60 FPS WASM DOOM E1M1 with W^X x86-64 JIT", cat: "WASM", done: true },
+            { id: 3, title: "Wire ES6 class/extends, Promise microtasks & async/await", cat: "Engine", done: false },
+            { id: 4, title: "Verify PQ ML-KEM-768 + Landlock multi-process isolation", cat: "Crypto", done: false }
+          ]
+        };
+      }
+
+      async persistNow() {
+        let bytes = await this.store.save(this.state.tasks);
+        this.state.savedBytes = bytes;
+      }
+
+      addFromInput() {
+        let inp = document.getElementById("new-task-input");
+        let txt = inp.value.trim();
+        if (txt == "") {
+          txt = "Benchmark VDOM diff cycle #" + this.nextId;
+        }
+        let cat = /wasm|doom|jit/i.test(txt) ? "WASM" : (/tls|crypto|pq/i.test(txt) ? "Crypto" : "Engine");
+        let list = this.state.tasks.slice(0);
+        list.push({ id: this.nextId, title: txt, cat: cat, done: false });
+        this.nextId = this.nextId + 1;
+        inp.value = "";
+        this.setState({ tasks: list });
+        this.persistNow();
+      }
+
+      toggleTask(tid) {
+        let updated = this.state.tasks.map(t => {
+          if (t.id == tid) {
+            return { id: t.id, title: t.title, cat: t.cat, done: !t.done };
+          }
+          return t;
+        });
+        this.setState({ tasks: updated });
+        this.persistNow();
+      }
+
+      deleteTask(tid) {
+        let kept = this.state.tasks.filter(t => t.id != tid);
+        this.setState({ tasks: kept });
+        this.persistNow();
+      }
+
+      setFilter(f) {
+        this.setState({ filter: f });
+      }
+
+      applySearch() {
+        let inp = document.getElementById("search-input");
+        this.setState({ query: inp.value.trim() });
+      }
+
+      render() {
+        let allTasks = this.state.tasks;
+        let doneCount = allTasks.filter(t => t.done).length;
+        let activeCount = allTasks.length - doneCount;
+
+        // Category breakdown via ES6 Map!
+        let catMap = new Map();
+        for (let i = 0; i < allTasks.length; i++) {
+          let c = allTasks[i].cat;
+          let prev = catMap.has(c) ? catMap.get(c) : 0;
+          catMap.set(c, prev + 1);
+        }
+
+        // RegExp live search + status filter
+        let rx = this.state.query != "" ? new RegExp(this.state.query, "i") : null;
+        let visible = allTasks.filter(t => {
+          if (this.state.filter == "active" && t.done) return false;
+          if (this.state.filter == "done" && !t.done) return false;
+          if (rx != null && !rx.test(t.title) && !rx.test(t.cat)) return false;
+          return true;
+        });
+
+        let taskRows = visible.map(t => {
+          let idCopy = t.id;
+          let badge = t.done ? "[DONE] " : "[OPEN] ";
+          return h("div", { className: t.done ? "todo-done" : "todo-item" }, [
+            h("span", { className: "todo-tag" }, [t.cat]),
+            h("span", { className: "todo-title" }, [badge + t.title]),
+            h("button", { onclick: "app.toggleTask(" + idCopy + ")" }, [t.done ? "Undo" : "Complete"]),
+            h("button", { className: "btn-danger", onclick: "app.deleteTask(" + idCopy + ")" }, ["Delete"])
+          ]);
+        });
+
+        let catNames = ["Engine", "WASM", "Crypto"];
+        let catRows = catNames.map(cn => {
+          let cnt = catMap.has(cn) ? catMap.get(cn) : 0;
+          return h("div", { className: "cat-row" }, [cn + " tasks: " + cnt]);
+        });
+
+        let metricsBar = h("div", { className: "metrics-row" }, [
+          h("div", { className: "metric-card" }, [
+            h("div", { className: "metric-label" }, ["TOTAL TASKS"]),
+            h("div", { className: "metric-blue", id: "m-total" }, ["" + allTasks.length + " items"])
+          ]),
+          h("div", { className: "metric-card" }, [
+            h("div", { className: "metric-label" }, ["COMPLETED"]),
+            h("div", { className: "metric-val", id: "m-done" }, ["" + doneCount + " / " + allTasks.length])
+          ]),
+          h("div", { className: "metric-card" }, [
+            h("div", { className: "metric-label" }, ["ACTIVE QUEUE"]),
+            h("div", { className: "metric-gold", id: "m-active" }, ["" + activeCount + " remaining"])
+          ]),
+          h("div", { className: "metric-card" }, [
+            h("div", { className: "metric-label" }, ["VDOM COMMITS"]),
+            h("div", { className: "metric-blue", id: "m-commits" }, ["#" + vdomReconcileCount + " (" + this.state.filter + ")"])
+          ])
+        ]);
+
+        let mainGrid = h("div", { className: "main-grid" }, [
+          h("div", { className: "panel" }, [
+            h("h2", {}, ["Engineering Task Queue (" + visible.length + " shown)"]),
+            h("div", { id: "todo-list" }, taskRows)
+          ]),
+          h("div", { className: "sidebar" }, [
+            h("h2", {}, ["Category Map"]),
+            h("div", {}, catRows),
+            h("div", { className: "cat-row" }, ["Route: " + this.urlSummary]),
+            h("div", { className: "cat-row", id: "m-storage" }, ["AsyncStore: " + this.state.savedBytes + " B synced"])
+          ])
+        ]);
+
+        return h("div", {}, [metricsBar, mainGrid]);
+      }
+    }
+
+    // Boot SPA immediately on Frame 0!
+    let spaRoot = document.getElementById("spa-root");
+    let obsCount = 0;
+    let observer = new MutationObserver(recs => {
+      obsCount = obsCount + recs.length;
+    });
+    observer.observe(spaRoot, { childList: true });
+
+    let app = new TodoDashboardApp({ version: "0.5" });
+    app.mount(spaRoot);
+    app.persistNow();
+
+    // Mount encapsulated ShadowDOM status badge
+    let shadowHost = document.getElementById("shadow-badge");
+    let sr = shadowHost.attachShadow({ mode: "open" });
+    sr.innerHTML = "<span id=\"shadow-status\">ShadowDOM Active | VDOM Reconciled | Pure x86-64 ASM Runtime Verified</span>";
+  </script>
+</body>
+</html>

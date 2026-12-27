@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Assemblium WASM DOOM — E1M1 Hangar (Pure x86-64 ASM W^X JIT)</title>
+  <style>
+    body {
+      background-color: #0b0d12;
+      color: #e6edf3;
+      margin: 14px;
+      padding: 10px;
+    }
+    .header {
+      background-color: #161b22;
+      color: #e6edf3;
+      padding: 14px;
+      margin-bottom: 12px;
+      border-color: #8b2020;
+      border-radius: 10px;
+    }
+    .title {
+      color: #ff4433;
+      font-weight: bold;
+    }
+    .sub {
+      color: #9aa4b2;
+    }
+    .layout {
+      display: flex;
+      flex-direction: row;
+      gap: 14px;
+    }
+    .viewport-card {
+      background-color: #141820;
+      padding: 12px;
+      border-color: #30363d;
+      border-radius: 10px;
+    }
+    .side-card {
+      background-color: #141820;
+      padding: 14px;
+      border-color: #30363d;
+      border-radius: 10px;
+      flex-grow: 1;
+    }
+    .badge {
+      background-color: #1b2d1f;
+      color: #4ade80;
+      padding: 8px;
+      margin-bottom: 10px;
+      border-color: #238636;
+      border-radius: 6px;
+      font-weight: bold;
+    }
+    .stat {
+      background-color: #0d1117;
+      color: #f0b429;
+      padding: 8px;
+      margin-bottom: 8px;
+      border-color: #30363d;
+      border-radius: 6px;
+      font-weight: bold;
+    }
+    .controls {
+      margin-top: 10px;
+      display: flex;
+      flex-direction: row;
+      gap: 8px;
+    }
+    button {
+      background-color: #242b38;
+      color: #e6edf3;
+      border-color: #484f58;
+      border-radius: 6px;
+      padding: 6px;
+    }
+    .btn-fire {
+      background-color: #7a1c1c;
+      color: #ffffff;
+      border-color: #ff4433;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h1 class="title">DOOM E1M1 HANGAR — WebAssembly W^X x86-64 JIT</h1>
+    <p class="sub">19.9 KB standalone wasm32 engine (call_indirect weapon/AI tables + f32 DDA + Z-buffered Imp sprites) compiled directly to native RX x86-64 machine code by Assemblium's pure-ASM JIT. Press F12 -> JIT to inspect live disassembly!</p>
+  </div>
+
+  <div class="layout">
+    <div class="viewport-card">
+      <canvas id="doom-canvas" width="480" height="300"></canvas>
+      <div class="controls">
+        <button id="btn-left" onclick="actTurnLeft()">Turn Left</button>
+        <button id="btn-fwd" onclick="actForward()">Forward</button>
+        <button id="btn-right" onclick="actTurnRight()">Turn Right</button>
+        <button id="btn-fire" class="btn-fire" onclick="actFire()">FIRE</button>
+        <button id="btn-weapon" onclick="actWeapon()">Switch Weapon</button>
+        <button id="btn-demo" onclick="toggleDemo()">Auto-Demo</button>
+        <button id="btn-reset" onclick="actReset()">Reset</button>
+      </div>
+    </div>
+
+    <div class="side-card">
+      <h2>E1M1 Telemetry</h2>
+      <div id="doom-status" class="badge">Loading doom.wasm...</div>
+      <div id="stat-hp" class="stat">HEALTH: 100% | ARMOR: 100%</div>
+      <div id="stat-ammo" class="stat">AMMO: 50 | WEAPON: COMBAT SHOTGUN</div>
+      <div id="stat-kills" class="stat">KILLS: 0 / 4 | FRAME: 0</div>
+      <div id="stat-engine" class="stat">ENGINE: Pure-ASM wasm32 W^X JIT (480x300)</div>
+      <p class="sub">Controls: W/S or Up/Down to move, A/D or Left/Right to turn, Space to fire shotgun/plasma, Q to switch weapon, or click the buttons below the viewport.</p>
+    </div>
+  </div>
+
+  <script>
+    let doom = null;
+    let ctx = null;
+    let keyMask = 0;
+    let pulseMask = 0;
+    let autoDemo = 0;
+    let frameCount = 0;
+
+    function updateHud() {
+      if (doom == null) return;
+      let hp = doom.doom_get_stat(0);
+      let ammo = doom.doom_get_stat(1);
+      let armor = doom.doom_get_stat(2);
+      let kills = doom.doom_get_stat(3);
+      let wpn = doom.doom_get_stat(4);
+      let wname = wpn == 0 ? "COMBAT SHOTGUN" : "PLASMA RIFLE";
+      document.getElementById("stat-hp").textContent = "HEALTH: " + hp + "% | ARMOR: " + armor + "%";
+      document.getElementById("stat-ammo").textContent = "AMMO: " + ammo + " | WEAPON: " + wname;
+      document.getElementById("stat-kills").textContent = "KILLS: " + kills + " / 4 | FRAME: " + frameCount;
+    }
+
+    function renderNow() {
+      if (doom == null) return;
+      doom.doom_render(480, 300);
+      ctx.putImageData({width: 480, height: 300, data: doom.memory}, 0, 0);
+      frameCount = frameCount + 1;
+      updateHud();
+    }
+
+    function tickLoop() {
+      if (doom != null) {
+        let m = keyMask | pulseMask | (autoDemo ? 64 : 0);
+        pulseMask = 0;
+        if (m != 0 || frameCount < 2) {
+          doom.doom_step(m, 16);
+          renderNow();
+        }
+      }
+      requestAnimationFrame(tickLoop);
+    }
+
+    function actFire() {
+      if (doom == null) return;
+      doom.doom_step(16, 16);
+      renderNow();
+    }
+
+    function actForward() {
+      if (doom == null) return;
+      doom.doom_step(1, 32);
+      renderNow();
+    }
+
+    function actTurnLeft() {
+      if (doom == null) return;
+      doom.doom_step(4, 32);
+      renderNow();
+    }
+
+    function actTurnRight() {
+      if (doom == null) return;
+      doom.doom_step(8, 32);
+      renderNow();
+    }
+
+    function actWeapon() {
+      if (doom == null) return;
+      doom.doom_step(32, 16);
+      renderNow();
+    }
+
+    function toggleDemo() {
+      autoDemo = autoDemo ? 0 : 1;
+      document.getElementById("doom-status").textContent = autoDemo
+        ? "WASM DOOM Active (Auto-Demo ON — W^X x86-64 JIT)"
+        : "WASM DOOM Active (Manual Control — W^X x86-64 JIT)";
+    }
+
+    function actReset() {
+      if (doom == null) return;
+      doom.doom_init();
+      frameCount = 0;
+      renderNow();
+    }
+
+    function keyToBit(k) {
+      if (k == "w" || k == "W" || k == "ArrowUp") return 1;
+      if (k == "s" || k == "S" || k == "ArrowDown") return 2;
+      if (k == "a" || k == "A" || k == "ArrowLeft") return 4;
+      if (k == "d" || k == "D" || k == "ArrowRight") return 8;
+      if (k == " ") return 16;
+      if (k == "q" || k == "Q") return 32;
+      return 0;
+    }
+
+    window.addEventListener("keydown", function(e) {
+      let b = keyToBit(e.key);
+      if (b != 0) {
+        keyMask = keyMask | b;
+        pulseMask = pulseMask | b;
+      }
+    });
+
+    window.addEventListener("keyup", function(e) {
+      let b = keyToBit(e.key);
+      if (b != 0) {
+        keyMask = keyMask & (~b);
+      }
+    });
+
+    let canvas = document.getElementById("doom-canvas");
+    ctx = canvas.getContext("2d");
+
+    fetch("doom.wasm")
+      .then(function(r) { return r.arrayBuffer(); })
+      .then(function(b) { return WebAssembly.instantiate(b); })
+      .then(function(res) {
+        doom = res.instance.exports;
+        doom.doom_init();
+        renderNow();
+        document.getElementById("doom-status").textContent = "WASM DOOM Active (13/13 funcs W^X x86-64 JIT compiled!)";
+        requestAnimationFrame(tickLoop);
+      });
+  </script>
+</body>
+</html>

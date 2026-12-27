@@ -181,8 +181,8 @@ def run_cdp_test(binary: str = "./assemblium") -> None:
             ev2 = ws.call("Runtime.evaluate", {"expression": "incrementCounter(); count * 10"})
             assert ev2["result"]["result"]["value"] == "20", ev2
 
-            # Unsupported syntax must return clean structured exceptionDetails
-            ev_err = ws.call("Runtime.evaluate", {"expression": "class UnsupportedES6 {}"})
+            # Unsupported syntax (ES modules) must return clean structured exceptionDetails
+            ev_err = ws.call("Runtime.evaluate", {"expression": "import * as esm from 'mod'"})
             assert "exceptionDetails" in ev_err["result"], ev_err
 
             # Page.captureScreenshot -> verify valid 800x600 PNG!

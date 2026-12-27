@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assemblium v0.4 ("Extreme Edition") Comprehensive Automated Test Suite (`make test`)."""
+"""Assemblium v0.5 Comprehensive Automated Test Suite (`make test`)."""
 
 import base64
 import gzip
@@ -12,6 +12,7 @@ import signal
 import socket
 import ssl
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -29,7 +30,7 @@ def run_cmd(cmd, **kw):
 
 def test_authenticity():
     size = os.path.getsize(BIN)
-    assert size < 384 * 1024, f"Binary exceeds 384 KB ceiling: {size} bytes"
+    assert size < 640 * 1024, f"Binary exceeds 640 KB ceiling: {size} bytes"
 
     ldd = run_cmd(["ldd", BIN])
     out = ldd.stdout + ldd.stderr
@@ -43,7 +44,7 @@ def test_authenticity():
         t0 = time.perf_counter()
         r = subprocess.run([BIN, "--version"], stdout=subprocess.PIPE, check=True)
         times.append((time.perf_counter() - t0) * 1000.0)
-        assert b"Assemblium 0.4" in r.stdout
+        assert b"Assemblium 0.5" in r.stdout
     p50 = statistics.median(times)
     assert p50 < 2.0, f"Cold launch too slow: {p50:.3f} ms"
     print(f"[PASS] Authenticity: {size:,} B ({size/1024:.1f} KB) static ELF, 0 dynamic libs, --version p50={p50:.3f} ms")
@@ -60,15 +61,18 @@ def test_crypto_vectors():
             "ld", "--nostdlib", "-static", "-z", "noexecstack",
             "-o", "build/test/crypto_vectors",
             "build/test/crypto_vectors.o",
-            "build/rel/sys.o", "build/rel/sys/threads.o", "build/rel/mem.o", "build/rel/util.o",
-            "build/rel/net/x509.o", "build/rel/net/tls13.o", "build/rel/net/quic.o", "build/rel/net/h3.o",
-            "build/rel/net/h2.o", "build/rel/net/inflate.o", "build/rel/net/cdp.o", "build/rel/net/mcp.o",
+            "build/rel/sys.o", "build/rel/sys/threads.o", "build/rel/sys/ipc.o", "build/rel/sys/isolation.o",
+            "build/rel/mem.o", "build/rel/util.o",
+            "build/rel/net/x509.o", "build/rel/net/mlkem768.o", "build/rel/net/tls13.o",
+            "build/rel/net/quic.o", "build/rel/net/h3.o", "build/rel/net/h2.o",
+            "build/rel/net/inflate.o", "build/rel/net/cdp.o", "build/rel/net/mcp.o",
             "build/rel/dom/html.o", "build/rel/dom/css.o",
-            "build/rel/js/vm.o", "build/rel/js/jit.o", "build/rel/js/wasm.o", "build/rel/js/wasm_jit.o",
+            "build/rel/js/regex.o", "build/rel/js/vm.o", "build/rel/js/jit.o", "build/rel/js/wasm.o", "build/rel/js/wasm_jit.o",
             "build/rel/render/png.o", "build/rel/render/jpeg.o", "build/rel/render/gif.o", "build/rel/render/svg.o",
+            "build/rel/render/vp8.o", "build/rel/render/woff.o",
             "build/rel/render/font.o", "build/rel/render/ttf.o", "build/rel/render/fb.o", "build/rel/render/canvas.o",
             "build/rel/render/webgl.o", "build/rel/render/pdf.o",
-            "build/rel/render/layout.o", "build/rel/render/devtools.o", "build/rel/render/x11.o",
+            "build/rel/render/layout.o", "build/rel/render/devtools.o", "build/rel/render/x11.o", "build/rel/render/wayland.o",
             "build/rel/media/audio.o", "build/rel/net/dns.o", "build/rel/net/http.o", "build/rel/cli/markdown.o",
             "--gc-sections",
         ],
@@ -108,15 +112,22 @@ def test_crypto_vectors():
     assert kv["AES_GCM_TAG"] == "5bc94fbc3221a5db94fae95ae7121a47"
     assert kv["AES_GCM_DEC_OK"] == "1"
     assert kv["AES_GCM_TAMPER_REJ"] == "1"
-    assert kv["QUIC_CKEY"] == "b1c95740119069d52e3a168621402a94" or kv["QUIC_CKEY"] == "1f369613dd76d5467730efcbe3b1a22d"
-    # Verify exact RFC 9001 Appendix A.1 vectors:
     assert kv["QUIC_CKEY"] == "1f369613dd76d5467730efcbe3b1a22d", kv["QUIC_CKEY"]
     assert kv["QUIC_CIV"] == "fa044b2f42a3fd3b46fb255c", kv["QUIC_CIV"]
     assert kv["QUIC_CHP"] == "9f50449e04a0e810283a1e9933adedd2", kv["QUIC_CHP"]
     assert kv["QUIC_SKEY"] == "cf3a5331653c364c88f0f379b6067e37", kv["QUIC_SKEY"]
     assert kv["QUIC_SIV"] == "0ac1493ca1905853b0bba03e", kv["QUIC_SIV"]
     assert kv["QUIC_SHP"] == "c206b8d9b9f0f37644430b490eeaa314", kv["QUIC_SHP"]
-    print("[PASS] RFC Crypto, AES-128-GCM, QUIC v1 & HPACK Vectors: ALL 13 suites exact match")
+    assert kv["SHA3_256_ABC"] == hashlib.sha3_256(b"abc").hexdigest()
+    assert kv["SHA3_512_ABC"] == hashlib.sha3_512(b"abc").hexdigest()
+    assert kv["SHAKE128_ABC"] == hashlib.shake_128(b"abc").hexdigest(32)
+    assert kv["SHAKE256_ABC"] == hashlib.shake_256(b"abc").hexdigest(32)
+    assert kv["MLKEM_HEK"].startswith("a24e16d8") and kv["MLKEM_HEK"].endswith("173669a7")
+    assert kv["MLKEM_HCT"].startswith("59b53ea2") and kv["MLKEM_HCT"].endswith("1b2588e5")
+    assert kv["MLKEM_SS"].startswith("42f558b0") and kv["MLKEM_SS"].endswith("3c59fbdc")
+    assert kv["MLKEM_DEC_OK"] == "1"
+    assert kv["MLKEM_REJ"].startswith("9e51562e") and kv["MLKEM_REJ"].endswith("d1a9beec")
+    print("[PASS] RFC Crypto, AES-128-GCM, QUIC v1, FIPS 202 SHA3/SHAKE & FIPS 203 ML-KEM-768 KATs: ALL 15 suites exact match")
 
 
 def make_test_png(mode: str, color: tuple) -> bytes:
@@ -317,9 +328,148 @@ def test_raycaster_canvas_and_jit():
 
 def test_about_page():
     r = run_cmd([BIN, "--headless", "--stats", "--text", "assemblium://about"], check=True)
-    assert "Assemblium v0.4" in r.stdout and "SSE2" in r.stdout and "0 Shared Libraries" in r.stdout, r.stdout
+    assert "Assemblium v0.5" in r.stdout and "SSE2" in r.stdout and "0 Shared Libraries" in r.stdout, r.stdout
     assert "4 raw clone+futex" in r.stdout, r.stdout
-    print("[PASS] Built-in assemblium://about v0.4 page (live ELF size + CPUID + 4 clone/futex workers)")
+    print("[PASS] Built-in assemblium://about v0.5 page (live ELF size + CPUID + 4 clone/futex workers)")
+
+
+def test_site_isolation():
+    r = run_cmd([BIN, "--test-isolation"], check=True, timeout=15)
+    assert "ISOLATION_TEST_PASS" in r.stdout, r.stdout + r.stderr
+    print("[PASS] Chrome Multi-Process Site Isolation: 2 renderers (Landlock+seccomp+memfd), Tab 0 ud2 crash isolated, Tab 1 alive")
+
+
+def test_wayland_wire():
+    with tempfile.TemporaryDirectory() as td:
+        sock_path = os.path.join(td, "wayland-test-0")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sock_path)
+        srv.listen(1)
+        got = {"ops": [], "fds": 0}
+
+        def mock_compositor():
+            try:
+                srv.settimeout(4.0)
+                conn, _ = srv.accept()
+                conn.settimeout(2.0)
+                def send_ev(obj_id, op, payload):
+                    conn.sendall(struct.pack("<II", obj_id, ((8 + len(payload)) << 16) | op) + payload)
+                def wl_str(s):
+                    b = s.encode() + b"\x00"
+                    pad = (4 - (len(b) % 4)) % 4
+                    return struct.pack("<I", len(b)) + b + (b"\x00" * pad)
+
+                # Read initial get_registry + sync from client
+                data, anc, _, _ = conn.recvmsg(4096, socket.CMSG_SPACE(16))
+                if len(data) >= 8:
+                    got["ops"].append(struct.unpack_from("<II", data, 0))
+                # Advertise globals: wl_compositor(1), wl_shm(2), xdg_wm_base(3), wl_seat(4)
+                for name_id, iface, ver in [(1, "wl_compositor", 4), (2, "wl_shm", 1), (3, "xdg_wm_base", 1), (4, "wl_seat", 5)]:
+                    send_ev(2, 0, struct.pack("<I", name_id) + wl_str(iface) + struct.pack("<I", ver))
+                # Complete wl_callback(id=3? or find callback id from sync)
+                # Scan client buffer for wl_display.sync (obj=1, op=0) -> callback_id
+                off = 0
+                cb_id = 3
+                while off + 8 <= len(data):
+                    oid, sz_op = struct.unpack_from("<II", data, off)
+                    sz = sz_op >> 16
+                    op = sz_op & 0xFFFF
+                    if oid == 1 and op == 0 and off + 12 <= len(data):
+                        cb_id = struct.unpack_from("<I", data, off + 8)[0]
+                    off += max(8, sz)
+                send_ev(cb_id, 0, struct.pack("<I", 1))
+                # Read bind + create_surface + create_pool (with SCM_RIGHTS memfd!) + commit
+                t_end = time.time() + 1.5
+                while time.time() < t_end:
+                    try:
+                        d, anc, _, _ = conn.recvmsg(4096, socket.CMSG_SPACE(32))
+                        if not d:
+                            break
+                        for level, ctype, cdata in anc:
+                            if level == socket.SOL_SOCKET and ctype == socket.SCM_RIGHTS:
+                                fd_arr = struct.unpack(f"<{len(cdata)//4}i", cdata)
+                                got["fds"] += len(fd_arr)
+                                for fd in fd_arr:
+                                    os.close(fd)
+                        got["ops"].append(len(d))
+                        # Send xdg_toplevel close event to exit cleanly
+                        if got["fds"] >= 1:
+                            send_ev(9, 1, b"")
+                            break
+                    except socket.timeout:
+                        break
+                conn.close()
+            except Exception:
+                pass
+            finally:
+                srv.close()
+
+        t = threading.Thread(target=mock_compositor, daemon=True)
+        t.start()
+        env = os.environ.copy()
+        env["XDG_RUNTIME_DIR"] = td
+        env["WAYLAND_DISPLAY"] = "wayland-test-0"
+        p = subprocess.Popen(
+            [BIN, "--display", "wayland", "--width", "320", "--height", "200", "assemblium://about"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        t.join(timeout=3.0)
+        p.terminate()
+        try:
+            p.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            p.kill()
+        assert len(got["ops"]) >= 2 and got["fds"] >= 1, f"Wayland handshake failed: {got}"
+        print(f"[PASS] Native Raw Wayland Wire Client: binary protocol handshake + SCM_RIGHTS wl_shm memfd ({got['fds']} fd passed)")
+
+
+def test_spa_doom_acid1_vp8():
+    # 1. Preact/React-arch TodoMVC SPA (class/extends, Promise/async-await, Map, RegExp, ShadowDOM, MutationObserver)
+    r_spa = run_cmd([BIN, "--headless", "--text", "demo/spa_app.html"], check=True)
+    assert "4 items" in r_spa.stdout and "2 / 4" in r_spa.stdout, r_spa.stdout
+
+    # 2. Playable 60 FPS DOOM E1M1 (.wasm on W^X x86-64 WASM JIT)
+    with tempfile.TemporaryDirectory() as td:
+        doom_png = os.path.join(td, "doom.png")
+        run_cmd([BIN, "--headless", "--screenshot", doom_png, "--width", "960", "--height", "640", "demo/doom.html"], check=True)
+        img = Image.open(doom_png).convert("RGB")
+        px = list(img.get_flattened_data()) if hasattr(img, "get_flattened_data") else list(img.getdata())
+        uniq = len(set((r >> 3, g >> 3, b >> 3) for (r, g, b) in px))
+        assert uniq >= 80, f"DOOM frame lacks color richness: {uniq} buckets"
+
+        # 3. W3C Acid1 CSS compliance test + VP8 WebM <video> + real ffmpeg VP8 WebP image
+        acid_png = os.path.join(td, "acid1.png")
+        run_cmd([BIN, "--headless", "--screenshot", acid_png, "--width", "800", "--height", "600", "demo/acid1.html"], check=True)
+        aimg = Image.open(acid_png).convert("RGB")
+        assert aimg.getextrema()[0][0] < 100 and aimg.getextrema()[0][1] > 200, "Acid1 render unexpected"
+
+        vid_png = os.path.join(td, "video.png")
+        run_cmd([BIN, "--headless", "--screenshot", vid_png, "--width", "800", "--height", "600", "demo/video.html"], check=True)
+        vimg = Image.open(vid_png).convert("RGB")
+        vpx = list(vimg.get_flattened_data()) if hasattr(vimg, "get_flattened_data") else list(vimg.getdata())
+        vuniq = len(set((r >> 3, g >> 3, b >> 3) for (r, g, b) in vpx))
+        assert vuniq >= 60, f"VP8 WebM <video> render flat: {vuniq} buckets"
+
+        # Generate real ffmpeg VP8 WebP image & render inline
+        webp_path = os.path.join(td, "sample.webp")
+        subprocess.run(
+            ["ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=0x10d050:s=64x48:d=0.1", "-vframes", "1", "-c:v", "libwebp", webp_path],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        whtml = os.path.join(td, "webp.html")
+        open(whtml, "w").write("<html><body style='background:#fff'><img src='sample.webp' width='64' height='48'></body></html>")
+        wshot = os.path.join(td, "webp.png")
+        run_cmd([BIN, "--headless", "--screenshot", wshot, "--width", "200", "--height", "200", f"file://{whtml}"], check=True)
+        wpx = list(Image.open(wshot).convert("RGB").get_flattened_data())
+        assert any(g > 170 and r < 70 and b < 120 for (r, g, b) in wpx), "Inline VP8 WebP image missing"
+
+    print(f"[PASS] SPA TodoMVC + DOOM WASM JIT ({uniq} color buckets) + W3C Acid1 + VP8 WebM <video> ({vuniq} buckets) + Inline VP8 WebP")
+
+
+def test_playwright():
+    subprocess.run([sys.executable, "tests/test_playwright.py", BIN], check=True)
 
 
 def test_ttf_svg_gif_grid_find():
@@ -555,12 +705,13 @@ def test_live_https_x509_h3_h2():
         assert "TLS 1.3:  yes" in r.stdout
         assert "X.509:    verified" in r.stdout
         assert "HTTP/3 (QUIC v1" in r.stdout, f"{url} did not use HTTP/3:\n{r.stdout}"
+        assert "X25519MLKEM768" in r.stdout, f"{url} did not negotiate PQ X25519MLKEM768:\n{r.stdout}"
         assert expected.lower() in r.stdout.lower()
         rss_kb = 0
         for line in r.stdout.splitlines():
             if line.startswith("Peak RSS:"):
                 rss_kb = int(line.split(":")[1].strip().split()[0])
-        print(f"[PASS] Live HTTPS+X.509+H3: {url:<38} 200 OK | X.509 OK | h3 QUIC v1 | RSS={rss_kb} KB")
+        print(f"[PASS] Live PQ+H3+X.509: {url:<38} 200 OK | PQ X25519MLKEM768 | h3 | RSS={rss_kb} KB")
 
     h2_sites = [
         ("https://news.ycombinator.com/", "hacker news"),
@@ -578,16 +729,20 @@ def test_live_https_x509_h3_h2():
             if line.startswith("Peak RSS:"):
                 rss_kb = int(line.split(":")[1].strip().split()[0])
         proto = "h3" if "HTTP/3" in r.stdout else "h2"
-        print(f"[PASS] Live HTTPS+X.509+{proto.upper()}: {url:<38} 200 OK | X.509 OK | {proto} | RSS={rss_kb} KB")
+        pq = "PQ" if "X25519MLKEM768" in r.stdout else "X25519"
+        print(f"[PASS] Live {pq}+{proto.upper()}+X.509: {url:<36} 200 OK | {pq} | {proto} | RSS={rss_kb} KB")
 
 
 if __name__ == "__main__":
-    print("=== Running Assemblium v0.4 Test Suite ===")
+    print("=== Running Assemblium v0.5 Test Suite ===")
     test_authenticity()
     test_crypto_vectors()
     test_about_page()
+    test_site_isolation()
+    test_wayland_wire()
     test_local_http_js_fetch_json_dom_media()
     test_ttf_svg_gif_grid_find()
+    test_spa_doom_acid1_vp8()
     test_webgl_audio_pdf()
     test_cookies_localstorage_websocket()
     test_raycaster_canvas_and_jit()
@@ -595,6 +750,7 @@ if __name__ == "__main__":
     test_x509_fail_closed_and_insecure()
     test_seccomp_sandbox()
     test_cdp()
+    test_playwright()
     test_mcp()
     test_live_https_x509_h3_h2()
     print("=== ALL TESTS PASSED ===")

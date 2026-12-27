@@ -24,6 +24,7 @@ extern webgl_set_wireframe, webgl_draw_triangles, webgl_draw_preset
 extern audio_add_osc, audio_get_waveform, audio_reset
 extern wasm_instantiate, wasm_call_export, wasm_get_memory, wasm_free
 extern js_jit_call_fn, js_jit_bench, js_jit_free
+extern regex_test, regex_find, regex_replace, regex_get_captures
 
 ; ============================================================================
 ; VM Value Types & Built-in Object IDs
@@ -66,6 +67,21 @@ extern js_jit_call_fn, js_jit_bench, js_jit_free
 %define OBJ_AUDIOCTX_CTOR   18
 %define OBJ_OFFLINEAUDIO_CT 19
 %define OBJ_AUDIO_DEST      20
+%define OBJ_PROMISE_CTOR    21
+%define OBJ_MAP_CTOR        22
+%define OBJ_SET_CTOR        23
+%define OBJ_ARRAYBUF_CTOR   24
+%define OBJ_INT32ARRAY_CTOR 25
+%define OBJ_FLOAT64ARRAY_CT 26
+%define OBJ_REGEXP_CTOR     27
+%define OBJ_URL_CTOR        28
+%define OBJ_URLSP_CTOR      29
+%define OBJ_FORMDATA_CTOR   30
+%define OBJ_MUTOBS_CTOR     31
+%define OBJ_PROM_RESOLVE_FN 32
+%define OBJ_PROM_REJECT_FN  33
+%define OBJ_OBJECT_NS       34
+%define OBJ_ARRAY_NS        35
 
 ; LValue kinds
 %define LV_NONE         0
@@ -79,6 +95,8 @@ extern js_jit_call_fn, js_jit_bench, js_jit_free
 %define LV_CTX2D_PROP   8
 %define LV_DOC_COOKIE   9
 %define LV_WS_PROP      10
+%define LV_INT32_ELEM   11
+%define LV_F64_ELEM     12
 
 ; JsVal (24 bytes)
 %define VAL_TYPE        0       ; dword
@@ -110,9 +128,10 @@ extern js_jit_call_fn, js_jit_bench, js_jit_free
 %define FN_BODY_LEN     48      ; qword
 %define FN_PARAMS       56      ; 8 * 16 = 128 bytes
 %define FN_ENV_ID       184     ; dword (-1 if none)
-%define FN_FLAGS        188     ; dword (bit0 = arrow single-expression body)
+%define FN_FLAGS        188     ; dword (bit0=arrow expr, bit1=async)
 %define FN_SIZE         192
 %define FN_FLAG_EXPR    1
+%define FN_FLAG_ASYNC   2
 %define VM_MAX_FUNCS    128
 %define FN_MAX_PARAMS   8
 
@@ -158,6 +177,17 @@ extern js_jit_call_fn, js_jit_bench, js_jit_free
 %define OBJF_RESPONSE       0x04
 %define OBJF_SELF_RESOLVE   0x08
 %define OBJF_AUDIONODE      0x10
+%define OBJF_REJECTED       0x20
+%define OBJF_PENDING        0x40
+%define OBJF_CLASS          0x80
+%define OBJF_MAP            0x100
+%define OBJF_SET            0x200
+%define OBJF_REGEXP         0x400
+%define OBJF_URL            0x800
+%define OBJF_URLSP          0x1000
+%define OBJF_FORMDATA       0x2000
+%define OBJF_MUTOBS         0x4000
+%define OBJF_ARRAYBUF       0x8000
 
 ; localStorage KV entry (320 bytes, 64 entries in .bss)
 %define LS_ACTIVE           0
@@ -240,6 +270,14 @@ extern js_jit_call_fn, js_jit_bench, js_jit_free
 %define VM_WASM_COUNT   280     ; dword
 %define VM_KEY_EV_OBJ   284     ; dword (-1 until allocated)
 %define VM_THROW_VAL    288     ; 24 bytes (JsVal)
+%define VM_THIS_VAL     312     ; 24 bytes (current 'this' JsVal)
+%define VM_CUR_CTOR     336     ; dword (active class HOBJ id for super())
+%define VM_IN_NEW       340     ; dword (1 while parsing 'new Ctor(...)')
+%define VM_MT_HEAD      344     ; dword (microtask queue head)
+%define VM_MT_TAIL      348     ; dword (microtask queue tail)
+%define VM_OBS_CNT      352     ; dword (MutationObserver count, max 16)
+%define VM_SHADOW_CNT   356     ; dword (ShadowRoot binding count, max 32)
+%define VM_CAN_REGEX    360     ; dword (1 if '/' starts regex literal)
 %define VM_VARS_OFF     512     ; 256 * 64 = 16384 -> 16896
 %define VM_FUNCS_OFF    16896   ; 128 * 192 = 24576 -> 41472
 %define VM_LSTS_OFF     41472   ; 64 * 8 = 512 -> 41984
@@ -250,6 +288,26 @@ extern js_jit_call_fn, js_jit_bench, js_jit_free
 %define VM_ENVS_OFF     44032   ; 64 * 1040 = 66560 -> 110592
 %define VM_OBJS_OFF     110592  ; 256 * 1312 = 335872 -> 446464
 %define VM_ARRS_OFF     446464  ; 256 * 32 = 8192 -> 454656
+; Phase 5 Tables in reserved JsVm tail (454656..458751 = 4096 bytes)
+%define VM_MT_OFF       454656  ; 32 * 64 = 2048 bytes (Microtask queue)
+%define VM_MT_CAP       32
+%define MT_FN_IDX       0       ; dword
+%define MT_PROMISE_ID   4       ; dword (-1 if none)
+%define MT_ARG          8       ; 24 bytes (JsVal)
+%define MT_IS_CATCH     32      ; dword
+%define MT_SIZE         64
+%define VM_OBS_OFF      456704  ; 16 * 16 = 256 bytes (MutationObservers)
+%define VM_OBS_CAP      16
+%define OBS_ACTIVE      0       ; dword
+%define OBS_TARGET      4       ; dword (node_idx)
+%define OBS_CB_FN       8       ; dword (fn_idx)
+%define OBS_OBJ_ID      12      ; dword (observer HOBJ id)
+%define OBS_SIZE        16
+%define VM_SHADOW_OFF   456960  ; 32 * 8 = 256 bytes (ShadowRoot bindings)
+%define VM_SHADOW_CAP   32
+%define SHD_HOST        0       ; dword (host node_idx)
+%define SHD_ROOT        4       ; dword (shadow root node_idx)
+%define SHD_SIZE        8
 %define VM_TOTAL_SIZE   458752
 %define VM_ARENA_CAP    524288  ; 512 KB demand-paged swappable arena
 %define VM_MAX_STEPS    2000000
@@ -301,6 +359,7 @@ extern js_jit_call_fn, js_jit_bench, js_jit_free
 %define TOK_SAR         42
 %define TOK_SHR         43
 %define TOK_ARROW       44
+%define TOK_REGEX       45
 
 %define KW_LET          50
 %define KW_VAR          51
@@ -324,6 +383,12 @@ extern js_jit_call_fn, js_jit_bench, js_jit_free
 %define KW_BREAK        69
 %define KW_CONTINUE     70
 %define KW_UNSUP        71
+%define KW_CLASS        72
+%define KW_EXTENDS      73
+%define KW_THIS         74
+%define KW_SUPER        75
+%define KW_ASYNC        76
+%define KW_AWAIT        77
 %define TOK_BAD         99
 
 section .rodata
@@ -361,6 +426,9 @@ s_kw_new:           db "new", 0
 s_kw_break:         db "break", 0
 s_kw_continue:      db "continue", 0
 s_kw_class:         db "class", 0
+s_kw_extends:       db "extends", 0
+s_kw_this:          db "this", 0
+s_kw_super:         db "super", 0
 s_kw_import:        db "import", 0
 s_kw_export:        db "export", 0
 s_kw_async:         db "async", 0
@@ -412,18 +480,24 @@ kw_table:
     dq s_kw_continue
     dd 8, KW_CONTINUE
     dq s_kw_class
-    dd 5, KW_UNSUP
+    dd 5, KW_CLASS
+    dq s_kw_extends
+    dd 7, KW_EXTENDS
+    dq s_kw_this
+    dd 4, KW_THIS
+    dq s_kw_super
+    dd 5, KW_SUPER
     dq s_kw_import
     dd 6, KW_UNSUP
     dq s_kw_export
     dd 6, KW_UNSUP
     dq s_kw_async
-    dd 5, KW_UNSUP
+    dd 5, KW_ASYNC
     dq s_kw_await
-    dd 5, KW_UNSUP
+    dd 5, KW_AWAIT
     dq s_kw_switch
     dd 6, KW_UNSUP
-%define KW_COUNT 27
+%define KW_COUNT 30
 
 ; Built-in globals & namespaces
 s_document:         db "document", 0
@@ -652,6 +726,71 @@ s_square:           db "square", 0
 s_sawtooth:         db "sawtooth", 0
 s_triangle:         db "triangle", 0
 
+; Phase 5 SPA / ES6 / Web API Strings
+s_Promise:          db "Promise", 0
+s_Map:              db "Map", 0
+s_Set:              db "Set", 0
+s_ArrayBuffer:      db "ArrayBuffer", 0
+s_Int32Array:       db "Int32Array", 0
+s_Float64Array:     db "Float64Array", 0
+s_RegExp:           db "RegExp", 0
+s_URL:              db "URL", 0
+s_URLSearchParams:  db "URLSearchParams", 0
+s_FormData:         db "FormData", 0
+s_MutationObserver: db "MutationObserver", 0
+s_Object:           db "Object", 0
+s_Array:            db "Array", 0
+
+s_dunder_proto:     db "__proto__", 0
+s_prototype:        db "prototype", 0
+s_constructor:      db "constructor", 0
+s_dunder_ctor:      db "__ctor__", 0
+s_dunder_super:     db "__super__", 0
+s_dunder_err:       db "__err", 0
+s_dunder_on_ok:     db "__on_ok", 0
+s_dunder_on_err:    db "__on_err", 0
+s_dunder_next_p:    db "__next_p", 0
+
+s_resolve:          db "resolve", 0
+s_reject:           db "reject", 0
+s_catch:            db "catch", 0
+s_set:              db "set", 0
+s_get:              db "get", 0
+s_has:              db "has", 0
+s_delete:           db "delete", 0
+s_size:             db "size", 0
+s_byteLength:       db "byteLength", 0
+s_test:             db "test", 0
+s_match:            db "match", 0
+s_replace:          db "replace", 0
+s_source:           db "source", 0
+s_flags:            db "flags", 0
+s_protocol:         db "protocol", 0
+s_hostname:         db "hostname", 0
+s_pathname:         db "pathname", 0
+s_search:           db "search", 0
+s_searchParams:     db "searchParams", 0
+s_href:             db "href", 0
+s_toString:         db "toString", 0
+s_append:           db "append", 0
+s_observe:          db "observe", 0
+s_disconnect:       db "disconnect", 0
+s_attachShadow:     db "attachShadow", 0
+s_shadowRoot:       db "shadowRoot", 0
+s_target:           db "target", 0
+s_childList:        db "childList", 0
+s_attributes:       db "attributes", 0
+s_characterData:    db "characterData", 0
+s_map:              db "map", 0
+s_filter:           db "filter", 0
+s_forEach:          db "forEach", 0
+s_keys:             db "keys", 0
+s_assign:           db "assign", 0
+s_create:           db "create", 0
+s_isArray:          db "isArray", 0
+s_slash_root:       db "/", 0
+s_empty_str:        db "", 0
+
 section .bss
 alignb 16
 g_local_storage:    resb LS_MAX_ENTRIES * LS_ENTRY_SIZE
@@ -692,6 +831,8 @@ js_vm_init:
     mov [r12 + VM_DOC], rbx
     mov dword [r12 + VM_RAF_FN], -1
     mov dword [r12 + VM_KEY_EV_OBJ], -1
+    mov dword [r12 + VM_CUR_CTOR], -1
+    mov dword [r12 + VM_CAN_REGEX], 1
     mov [rbx + DOC_JS_VM_PTR], r12
 .already:
     xor eax, eax
@@ -950,7 +1091,9 @@ vm_maybe_gc:
     jne .ret_fast
     cmp dword [rdi + VM_ARENA_USED], 327680
     ja .do_gc
-    cmp dword [rdi + VM_OBJ_COUNT], 200
+    cmp dword [rdi + VM_OBJ_COUNT], 120
+    jae .do_gc
+    cmp dword [rdi + VM_ARR_COUNT], 120
     jae .do_gc
 .ret_fast:
     ret
@@ -962,66 +1105,202 @@ vm_maybe_gc:
     push r13
     push r14
     push r15
-    ; Stack: [rsp..31]=live_obj_bitmap (256 bits), [rsp+32]=old_arena, [rsp+40]=new_arena, [rsp+48]=new_used
-    sub rsp, 64
+    ; Stack: [rsp..31]=live_obj_bitmap (256 bits), [rsp+32..63]=live_arr_bitmap (256 bits),
+    ;        [rsp+64..79]=live_fn_bitmap (128 bits), [rsp+80]=old_arena, [rsp+88]=new_arena
+    sub rsp, 112
     mov rbx, rdi
     mov rdi, rsp
-    mov esi, 32
+    mov esi, 80
     call mem_zero
 
-    ; Step 1: Mark reachable HOBJ IDs from vars, envs, objs (2 passes), arrs
+    ; Step 1: Mark root HOBJ/HARR/FN IDs from key_ev, this, microtasks, listeners, timers, rAF, observers, vars
     mov eax, [rbx + VM_KEY_EV_OBJ]
     test eax, eax
-    js .m_vars
+    js .m_this
     bts [rsp], eax
+.m_this:
+    lea rsi, [rbx + VM_THIS_VAL]
+    call .mark_val
+.m_raf:
+    mov eax, [rbx + VM_RAF_FN]
+    cmp eax, VM_MAX_FUNCS
+    jae .m_lsts
+    bts [rsp + 64], eax
+.m_lsts:
+    xor ecx, ecx
+.ml_l:
+    cmp ecx, [rbx + VM_LST_COUNT]
+    jae .m_klsts
+    mov eax, [rbx + VM_LSTS_OFF + rcx*8 + LST_FN_IDX]
+    cmp eax, VM_MAX_FUNCS
+    jae .ml_n
+    bts [rsp + 64], eax
+.ml_n:
+    inc ecx
+    jmp .ml_l
+.m_klsts:
+    xor ecx, ecx
+.mkl_l:
+    cmp ecx, [rbx + VM_KEY_LST_CNT]
+    jae .m_tmrs
+    mov eax, [rbx + VM_KEY_LSTS_OFF + rcx*8 + KLST_FN_IDX]
+    cmp eax, VM_MAX_FUNCS
+    jae .mkl_n
+    bts [rsp + 64], eax
+.mkl_n:
+    inc ecx
+    jmp .mkl_l
+.m_tmrs:
+    xor ecx, ecx
+.mtm_l:
+    cmp ecx, VM_MAX_TIMERS
+    jae .m_obs
+    mov rax, rcx
+    shl rax, 4
+    cmp dword [rbx + VM_TIMERS_OFF + rax + TMR_ACTIVE], 0
+    je .mtm_n
+    mov eax, [rbx + VM_TIMERS_OFF + rax + TMR_FN_IDX]
+    cmp eax, VM_MAX_FUNCS
+    jae .mtm_n
+    bts [rsp + 64], eax
+.mtm_n:
+    inc ecx
+    jmp .mtm_l
+.m_obs:
+    xor ecx, ecx
+.mob_l:
+    cmp ecx, VM_OBS_CAP
+    jae .m_mt
+    mov rax, rcx
+    shl rax, 4
+    cmp dword [rbx + VM_OBS_OFF + rax + OBS_ACTIVE], 0
+    je .mob_n
+    mov edx, [rbx + VM_OBS_OFF + rax + OBS_CB_FN]
+    cmp edx, VM_MAX_FUNCS
+    jae .mob_o
+    bts [rsp + 64], edx
+.mob_o:
+    mov edx, [rbx + VM_OBS_OFF + rax + OBS_OBJ_ID]
+    cmp edx, VM_MAX_OBJS
+    jae .mob_n
+    bts [rsp], edx
+.mob_n:
+    inc ecx
+    jmp .mob_l
+.m_mt:
+    mov ecx, [rbx + VM_MT_HEAD]
+.mmt_l:
+    cmp ecx, [rbx + VM_MT_TAIL]
+    je .m_vars
+    mov eax, ecx
+    and eax, VM_MT_CAP - 1
+    shl rax, 6
+    lea r8, [rbx + VM_MT_OFF + rax]
+    mov edx, [r8 + MT_FN_IDX]
+    cmp edx, VM_MAX_FUNCS
+    jae .mmt_p
+    bts [rsp + 64], edx
+.mmt_p:
+    mov edx, [r8 + MT_PROMISE_ID]
+    cmp edx, VM_MAX_OBJS
+    jae .mmt_arg
+    bts [rsp], edx
+.mmt_arg:
+    lea rsi, [r8 + MT_ARG]
+    call .mark_val
+    inc ecx
+    jmp .mmt_l
 .m_vars:
     xor ecx, ecx
 .mv_l:
     cmp ecx, [rbx + VM_VAR_COUNT]
-    jae .m_envs
+    jae .m_trans_pass
     mov rax, rcx
     shl rax, 6
-    cmp dword [rbx + VM_VARS_OFF + rax + VAR_VAL + VAL_TYPE], JVT_HOBJ
-    jne .mv_n
-    mov edx, [rbx + VM_VARS_OFF + rax + VAR_VAL + VAL_DATA]
-    cmp edx, VM_MAX_OBJS
-    jae .mv_n
-    bts [rsp], edx
-.mv_n:
+    lea rsi, [rbx + VM_VARS_OFF + rax + VAR_VAL]
+    call .mark_val
     inc ecx
     jmp .mv_l
 
-.m_envs:
+.m_trans_pass:
+    ; 6 transitive passes across marked objects, arrays, and closure envs of reachable functions!
+    mov r15d, 6
+.mp_outer:
+    ; Mark envs of reachable functions ONLY (dead arrow closures do NOT pin old VDOM trees!)
     xor ecx, ecx
-.me_l:
-    cmp ecx, [rbx + VM_ENV_COUNT]
-    jae .m_arrs
-    imul rax, rcx, ENV_SIZE
+.mf_l:
+    cmp ecx, [rbx + VM_FN_COUNT]
+    jae .mp_s
+    bt [rsp + 64], ecx
+    jnc .mf_n
+    imul rax, rcx, FN_SIZE
+    mov edx, [rbx + VM_FUNCS_OFF + rax + FN_ENV_ID]
+    test edx, edx
+    js .mf_n
+    cmp edx, [rbx + VM_ENV_COUNT]
+    jae .mf_n
+    imul rax, rdx, ENV_SIZE
     lea r8, [rbx + VM_ENVS_OFF + rax]
     xor r9d, r9d
-.me_v:
+.mf_ev:
     cmp r9d, [r8 + ENV_VAR_COUNT]
-    jae .me_n
+    jae .mf_n
     mov rdx, r9
     shl rdx, 6
-    cmp dword [r8 + ENV_VARS + rdx + VAR_VAL + VAL_TYPE], JVT_HOBJ
-    jne .me_vn
-    mov eax, [r8 + ENV_VARS + rdx + VAR_VAL + VAL_DATA]
-    cmp eax, VM_MAX_OBJS
-    jae .me_vn
-    bts [rsp], eax
-.me_vn:
+    lea rsi, [r8 + ENV_VARS + rdx + VAR_VAL]
+    call .mark_val
     inc r9d
-    jmp .me_v
-.me_n:
+    jmp .mf_ev
+.mf_n:
     inc ecx
-    jmp .me_l
+    jmp .mf_l
 
-.m_arrs:
+.mp_s:
+    ; Mark children of marked HOBJs
+    xor ecx, ecx
+.mp_l:
+    cmp ecx, [rbx + VM_OBJ_COUNT]
+    jae .ma_pass
+    bt [rsp], ecx
+    jnc .mp_n
+    imul rax, rcx, HOBJ_SIZE
+    lea r8, [rbx + VM_OBJS_OFF + rax]
+    ; Mark internal backing arrays of Map/Set/URLSearchParams/FormData
+    test dword [r8 + HOBJ_FLAGS], OBJF_MAP | OBJF_SET | OBJF_URLSP | OBJF_FORMDATA
+    jz .mp_props
+    mov edx, [r8 + HOBJ_EXTRA]
+    cmp edx, VM_MAX_ARRS
+    jae .mp_ex2
+    bts [rsp + 32], edx
+.mp_ex2:
+    test dword [r8 + HOBJ_FLAGS], OBJF_MAP | OBJF_URLSP | OBJF_FORMDATA
+    jz .mp_props
+    mov edx, [r8 + HOBJ_EXTRA2]
+    cmp edx, VM_MAX_ARRS
+    jae .mp_props
+    bts [rsp + 32], edx
+.mp_props:
+    xor r9d, r9d
+.mp_p:
+    cmp r9d, [r8 + HOBJ_PROP_COUNT]
+    jae .mp_n
+    imul rdx, r9, PROP_SIZE
+    lea rsi, [r8 + HOBJ_PROPS + rdx + PROP_VAL]
+    call .mark_val
+    inc r9d
+    jmp .mp_p
+.mp_n:
+    inc ecx
+    jmp .mp_l
+
+.ma_pass:
+    ; Mark elements of marked HARRs
     xor ecx, ecx
 .ma_l:
     cmp ecx, [rbx + VM_ARR_COUNT]
-    jae .m_prop_pass
+    jae .mp_od
+    bt [rsp + 32], ecx
+    jnc .ma_n
     mov rax, rcx
     shl rax, 5
     lea r8, [rbx + VM_ARRS_OFF + rax]
@@ -1033,48 +1312,14 @@ vm_maybe_gc:
     cmp r10d, [r8 + HARR_LEN]
     jae .ma_n
     imul rdx, r10, VAL_SIZE
-    cmp dword [r9 + rdx + VAL_TYPE], JVT_HOBJ
-    jne .ma_en
-    mov eax, [r9 + rdx + VAL_DATA]
-    cmp eax, VM_MAX_OBJS
-    jae .ma_en
-    bts [rsp], eax
-.ma_en:
+    lea rsi, [r9 + rdx]
+    call .mark_val
     inc r10d
     jmp .ma_e
 .ma_n:
     inc ecx
     jmp .ma_l
 
-.m_prop_pass:
-    ; 2 transitive passes across marked objects
-    mov r15d, 2
-.mp_outer:
-    xor ecx, ecx
-.mp_l:
-    cmp ecx, [rbx + VM_OBJ_COUNT]
-    jae .mp_od
-    bt [rsp], ecx
-    jnc .mp_n
-    imul rax, rcx, HOBJ_SIZE
-    lea r8, [rbx + VM_OBJS_OFF + rax]
-    xor r9d, r9d
-.mp_p:
-    cmp r9d, [r8 + HOBJ_PROP_COUNT]
-    jae .mp_n
-    imul rdx, r9, PROP_SIZE
-    cmp dword [r8 + HOBJ_PROPS + rdx + PROP_VAL + VAL_TYPE], JVT_HOBJ
-    jne .mp_pn
-    mov eax, [r8 + HOBJ_PROPS + rdx + PROP_VAL + VAL_DATA]
-    cmp eax, VM_MAX_OBJS
-    jae .mp_pn
-    bts [rsp], eax
-.mp_pn:
-    inc r9d
-    jmp .mp_p
-.mp_n:
-    inc ecx
-    jmp .mp_l
 .mp_od:
     dec r15d
     jnz .mp_outer
@@ -1083,7 +1328,7 @@ vm_maybe_gc:
     xor ecx, ecx
 .sw_l:
     cmp ecx, [rbx + VM_OBJ_COUNT]
-    jae .arena_swap
+    jae .sw_arrs
     bt [rsp], ecx
     jc .sw_n
     imul rax, rcx, HOBJ_SIZE
@@ -1093,16 +1338,36 @@ vm_maybe_gc:
     inc ecx
     jmp .sw_l
 
+    ; Sweep unmarked HARR slots
+.sw_arrs:
+    xor ecx, ecx
+.swa_l:
+    cmp ecx, [rbx + VM_ARR_COUNT]
+    jae .arena_swap
+    bt [rsp + 32], ecx
+    jc .swa_n
+    mov rax, rcx
+    shl rax, 5
+    mov dword [rbx + VM_ARRS_OFF + rax + HARR_FLAGS], 0
+    mov dword [rbx + VM_ARRS_OFF + rax + HARR_LEN], 0
+    mov dword [rbx + VM_ARRS_OFF + rax + HARR_CAP], 0
+    mov qword [rbx + VM_ARRS_OFF + rax + HARR_DATA], 0
+.swa_n:
+    inc ecx
+    jmp .swa_l
+
 .arena_swap:
     cmp dword [rbx + VM_ARENA_USED], 327680
     jbe .gc_done
+    cmp dword [rbx + VM_TOK_KIND], TOK_STR
+    je .gc_done
     mov rdi, VM_ARENA_CAP
     call mem_alloc_pages
     test rax, rax
     jz .gc_done
     mov r12, [rbx + VM_ARENA_PTR]       ; old_arena
-    mov [rsp + 32], r12
-    mov [rsp + 40], rax                 ; new_arena
+    mov [rsp + 80], r12
+    mov [rsp + 88], rax                 ; new_arena
     mov [rbx + VM_ARENA_PTR], rax
     mov dword [rbx + VM_ARENA_USED], 0
 
@@ -1169,8 +1434,8 @@ vm_maybe_gc:
     lea r14, [rbx + VM_OBJS_OFF + rax]
     test dword [r14 + HOBJ_FLAGS], OBJF_ACTIVE
     jz .ro_n
-    ; Response body if in old arena
-    test dword [r14 + HOBJ_FLAGS], OBJF_RESPONSE
+    ; Response body or ArrayBuffer if in old arena
+    test dword [r14 + HOBJ_FLAGS], OBJF_RESPONSE | OBJF_ARRAYBUF
     jz .ro_props
     mov rdi, [r14 + HOBJ_EXTRA]
     mov rsi, [r14 + HOBJ_EXTRA2]
@@ -1238,13 +1503,41 @@ vm_maybe_gc:
     call mem_free_pages
 
 .gc_done:
-    add rsp, 64
+    add rsp, 112
     pop r15
     pop r14
     pop r13
     pop r12
     pop rbx
     pop rbp
+    ret
+
+; Local helper: .mark_val(rsi=JsVal*, [rsp+8]=obj_bmp, [rsp+40]=arr_bmp, [rsp+72]=fn_bmp)
+.mark_val:
+    mov eax, [rsi + VAL_TYPE]
+    cmp eax, JVT_HOBJ
+    je .mv_obj
+    cmp eax, JVT_ARR
+    je .mv_arr
+    cmp eax, JVT_FN
+    jne .mv_ret
+    mov edx, [rsi + VAL_DATA]
+    cmp edx, VM_MAX_FUNCS
+    jae .mv_ret
+    bts [rsp + 8 + 64], edx
+    ret
+.mv_arr:
+    mov edx, [rsi + VAL_DATA]
+    cmp edx, VM_MAX_ARRS
+    jae .mv_ret
+    bts [rsp + 8 + 32], edx
+    ret
+.mv_obj:
+    mov edx, [rsi + VAL_DATA]
+    cmp edx, VM_MAX_OBJS
+    jae .mv_ret
+    bts [rsp + 8], edx
+.mv_ret:
     ret
 
 ; Local helper: .reloc_ptr(rdi=ptr, rsi=size) -> rax=relocated_ptr (uses rbx=vm, r12=old_arena)
@@ -1774,39 +2067,80 @@ vm_hobj_new:
     ret
 
 ; vm_hobj_get(rdi=vm, esi=obj_id, rdx=key, rcx=klen, r8=out_val) -> eax = 1 found, 0 miss
+; Walks __proto__ prototype chain up to depth 8!
 vm_hobj_get:
     push rbx
     push r12
     push r13
     push r14
     push r15
-    mov rbx, rdi
+    push rbp
+    mov rbx, rdi                ; vm
     mov r12, rdx                ; key
     mov r13, rcx                ; klen
     mov r14, r8                 ; out_val
+    mov ebp, 8                  ; max prototype chain depth
+
+.proto_walk:
     cmp esi, VM_MAX_OBJS
     jae .miss
     imul rax, rsi, HOBJ_SIZE
     lea r15, [rbx + VM_OBJS_OFF + rax]
-    xor ebx, ebx
+    xor r9d, r9d
 .loop:
-    cmp ebx, [r15 + HOBJ_PROP_COUNT]
-    jae .miss
-    imul rax, rbx, PROP_SIZE
+    cmp r9d, [r15 + HOBJ_PROP_COUNT]
+    jae .try_proto
+    imul rax, r9, PROP_SIZE
     cmp [r15 + HOBJ_PROPS + rax + PROP_KEY_LEN], r13
     jne .next
     push rax
+    push r9
+    push rsi
     mov rdi, [r15 + HOBJ_PROPS + rax + PROP_KEY_PTR]
     mov rsi, r13
     mov rdx, r12
     mov rcx, r13
     call str_eq
+    pop rsi
+    pop r9
     pop rcx
     test eax, eax
     jnz .found
 .next:
-    inc ebx
+    inc r9d
     jmp .loop
+
+.try_proto:
+    dec ebp
+    jz .miss
+    ; Look for own "__proto__" (len 9) property on r15
+    xor r9d, r9d
+.ploop:
+    cmp r9d, [r15 + HOBJ_PROP_COUNT]
+    jae .miss
+    imul rax, r9, PROP_SIZE
+    cmp qword [r15 + HOBJ_PROPS + rax + PROP_KEY_LEN], 9
+    jne .pnext
+    push rax
+    push r9
+    mov rdi, [r15 + HOBJ_PROPS + rax + PROP_KEY_PTR]
+    mov esi, 9
+    lea rdx, [rel s_dunder_proto]
+    mov ecx, 9
+    call str_eq
+    pop r9
+    pop rcx
+    test eax, eax
+    jnz .pfound
+.pnext:
+    inc r9d
+    jmp .ploop
+.pfound:
+    cmp dword [r15 + HOBJ_PROPS + rcx + PROP_VAL + VAL_TYPE], JVT_HOBJ
+    jne .miss
+    mov esi, [r15 + HOBJ_PROPS + rcx + PROP_VAL + VAL_DATA]
+    jmp .proto_walk
+
 .found:
     mov rdi, r14
     lea rsi, [r15 + HOBJ_PROPS + rcx + PROP_VAL]
@@ -1816,6 +2150,7 @@ vm_hobj_get:
 .miss:
     xor eax, eax
 .ret:
+    pop rbp
     pop r15
     pop r14
     pop r13
@@ -1908,9 +2243,22 @@ vm_harr_new:
 .cap_ok:
     mov eax, [rbx + VM_ARR_COUNT]
     cmp eax, VM_MAX_ARRS
-    jae .oom
+    jae .scan_free
     mov r13d, eax
     inc dword [rbx + VM_ARR_COUNT]
+    jmp .alloc_arr
+.scan_free:
+    xor r13d, r13d
+.sf_a:
+    cmp r13d, VM_MAX_ARRS
+    jae .oom
+    mov rcx, r13
+    shl rcx, 5
+    test dword [rbx + VM_ARRS_OFF + rcx + HARR_FLAGS], 1
+    jz .alloc_arr
+    inc r13d
+    jmp .sf_a
+.alloc_arr:
     imul rsi, r12, VAL_SIZE
     mov rdi, rbx
     call vm_arena_alloc
@@ -2545,6 +2893,8 @@ js_lex_next:
     jmp .save_pos
 
 .t_slash:
+    cmp dword [rbx + VM_CAN_REGEX], 0
+    jne .lex_regex
     cmp r14, r13
     jae .t_slash1
     cmp byte [r12 + r14], '='
@@ -2556,6 +2906,85 @@ js_lex_next:
     inc r14
     mov dword [rbx + VM_TOK_KIND], TOK_SLASHEQ
     jmp .save_pos
+
+.lex_regex:
+    ; Scan /pattern/flags literal into VM_TOK_PTR, VM_TOK_LEN, VM_TOK_INT (flags bitmask)
+    mov r15, r14                ; pattern start (right after opening '/')
+    xor r8d, r8d                ; in_class = 0
+.rx_scan:
+    cmp r14, r13
+    jae .rx_unterm
+    movzx eax, byte [r12 + r14]
+    cmp al, 10
+    je .rx_unterm
+    cmp al, '\'
+    jne .rx_chk_cls
+    add r14, 2
+    cmp r14, r13
+    ja .rx_unterm
+    jmp .rx_scan
+.rx_chk_cls:
+    cmp al, '['
+    jne .rx_chk_clse
+    mov r8d, 1
+    inc r14
+    jmp .rx_scan
+.rx_chk_clse:
+    cmp al, ']'
+    jne .rx_chk_end
+    xor r8d, r8d
+    inc r14
+    jmp .rx_scan
+.rx_chk_end:
+    test r8d, r8d
+    jnz .rx_next
+    cmp al, '/'
+    je .rx_found_end
+.rx_next:
+    inc r14
+    jmp .rx_scan
+.rx_found_end:
+    lea rax, [r12 + r15]
+    mov [rbx + VM_TOK_PTR], rax
+    mov rax, r14
+    sub rax, r15
+    mov [rbx + VM_TOK_LEN], rax
+    inc r14                     ; skip closing '/'
+    xor r9d, r9d                ; flags bitmask: bit0='i', bit1='g'
+.rx_flags:
+    cmp r14, r13
+    jae .rx_done
+    movzx eax, byte [r12 + r14]
+    cmp al, 'i'
+    je .rx_fi
+    cmp al, 'g'
+    je .rx_fg
+    cmp al, 'm'
+    je .rx_fskip
+    cmp al, 's'
+    je .rx_fskip
+    cmp al, 'u'
+    je .rx_fskip
+    jmp .rx_done
+.rx_fi:
+    or r9d, 1
+    inc r14
+    jmp .rx_flags
+.rx_fg:
+    or r9d, 2
+    inc r14
+    jmp .rx_flags
+.rx_fskip:
+    inc r14
+    jmp .rx_flags
+.rx_done:
+    mov [rbx + VM_TOK_INT], r9
+    mov dword [rbx + VM_TOK_KIND], TOK_REGEX
+    jmp .save_pos
+.rx_unterm:
+    mov [rbx + VM_POS], r14
+    mov dword [rbx + VM_TOK_KIND], TOK_BAD
+    jmp .ret
 
 .t_bang:
     cmp r14, r13
@@ -2857,6 +3286,42 @@ js_lex_next:
 .save_pos:
     mov [rbx + VM_POS], r14
 .ret:
+    ; Update VM_CAN_REGEX based on emitted token kind
+    mov eax, [rbx + VM_TOK_KIND]
+    mov dword [rbx + VM_CAN_REGEX], 1
+    cmp eax, TOK_INT
+    je .no_rx
+    cmp eax, TOK_FLOAT
+    je .no_rx
+    cmp eax, TOK_STR
+    je .no_rx
+    cmp eax, TOK_IDENT
+    je .no_rx
+    cmp eax, TOK_RPAREN
+    je .no_rx
+    cmp eax, TOK_RBRACK
+    je .no_rx
+    cmp eax, TOK_RBRACE
+    je .no_rx
+    cmp eax, TOK_PLUSPLUS
+    je .no_rx
+    cmp eax, TOK_MINUSMINUS
+    je .no_rx
+    cmp eax, TOK_REGEX
+    je .no_rx
+    cmp eax, KW_TRUE
+    je .no_rx
+    cmp eax, KW_FALSE
+    je .no_rx
+    cmp eax, KW_NULL
+    je .no_rx
+    cmp eax, KW_UNDEFINED
+    je .no_rx
+    cmp eax, KW_THIS
+    jne .ret_pop
+.no_rx:
+    mov dword [rbx + VM_CAN_REGEX], 0
+.ret_pop:
     pop r15
     pop r14
     pop r13
@@ -4207,6 +4672,10 @@ js_lval_store:
     je .st_doc_cookie
     cmp eax, LV_WS_PROP
     je .st_ws_prop
+    cmp eax, LV_INT32_ELEM
+    je .st_int32_elem
+    cmp eax, LV_F64_ELEM
+    je .st_f64_elem
     mov rdi, rbx
     lea rsi, [rel err_lval]
     call vm_set_error
@@ -4274,6 +4743,28 @@ js_lval_store:
     mov [rcx + r14], al
     jmp .done
 
+.st_int32_elem:
+    mov r14, [r12 + LV_NAME_LEN] ; elem index
+    mov eax, [r12 + LV_NODE_IDX] ; elem count
+    cmp r14, rax
+    jae .done
+    mov rdi, r13
+    call val_to_int
+    mov rcx, [r12 + LV_NAME_PTR]
+    mov [rcx + r14 * 4], eax
+    jmp .done
+
+.st_f64_elem:
+    mov r14, [r12 + LV_NAME_LEN] ; elem index
+    mov eax, [r12 + LV_NODE_IDX] ; elem count
+    cmp r14, rax
+    jae .done
+    mov rdi, r13
+    call val_to_f64
+    mov rcx, [r12 + LV_NAME_PTR]
+    movsd [rcx + r14 * 8], xmm0
+    jmp .done
+
 .st_ctx2d_prop:
     ; ctx.fillStyle = colorStr
     mov rdi, [r12 + LV_NAME_PTR]
@@ -4339,6 +4830,11 @@ js_lval_store:
     mov rdx, [rsp + 1024]
     mov rcx, [rsp + 1032]
     call dom_set_text_content
+    mov rdi, rbx
+    mov esi, r15d
+    lea rdx, [rel s_characterData]
+    mov ecx, 13
+    call vm_notify_mutation
     jmp .done
 
 .np_inner:
@@ -4354,6 +4850,11 @@ js_lval_store:
     mov rdx, [rsp + 1024]
     mov rcx, [rsp + 1032]
     call dom_set_inner_html
+    mov rdi, rbx
+    mov esi, r15d
+    lea rdx, [rel s_childList]
+    mov ecx, 9
+    call vm_notify_mutation
     jmp .done
 
 .np_val:
@@ -4567,9 +5068,14 @@ js_call_fn:
     jmp .done
 
 .depth_ok:
-    ; Fast-path: pure-ASM W^X x86-64 JIT execution (up to 6 int/bool args)
+    ; Fast-path: pure-ASM W^X x86-64 JIT execution (up to 6 int/bool args, no 'this' or async)
     cmp dword [rel g_js_jit_enabled], 0
     je .interp_exec
+    cmp dword [rbx + VM_THIS_VAL + VAL_TYPE], JVT_NULL
+    jne .interp_exec
+    imul rax, r12, FN_SIZE
+    test dword [rbx + VM_FUNCS_OFF + rax + FN_FLAGS], FN_FLAG_ASYNC
+    jnz .interp_exec
     cmp r14d, 6
     ja .interp_exec
     xor ecx, ecx
@@ -4723,6 +5229,7 @@ js_call_fn:
     mov rax, [r8 + FN_BODY_LEN]
     mov [rbx + VM_SRC_LEN], rax
     mov qword [rbx + VM_POS], 0
+    mov dword [rbx + VM_CAN_REGEX], 1
     mov dword [rbx + VM_RETURNING], 0
     mov dword [rbx + VM_BREAK_FLAG], 0
     lea rdi, [rbx + VM_RET_VAL]
@@ -4755,6 +5262,25 @@ js_call_fn:
     lea rsi, [rbx + VM_RET_VAL]
     call val_copy
 
+    ; If async function: wrap return value (or caught exception) in a Promise!
+    mov r8, [rsp + 128]
+    test dword [r8 + FN_FLAGS], FN_FLAG_ASYNC
+    jz .chk_wb
+    cmp dword [rbx + VM_ERROR], 2
+    jne .async_ok
+    mov dword [rbx + VM_ERROR], 0
+    mov rdi, rbx
+    lea rsi, [rbx + VM_THROW_VAL]
+    mov rdx, r15
+    call vm_promise_make_rejected
+    jmp .chk_wb
+.async_ok:
+    mov rdi, rbx
+    mov rsi, r15
+    mov rdx, r15
+    call vm_promise_wrap
+
+.chk_wb:
     ; Write back modified captured closure variables into JsEnv!
     mov r8, [rsp + 128]
     mov eax, [r8 + FN_ENV_ID]
@@ -5104,6 +5630,7 @@ js_parse_arrow_body:
 %define PF_L1       272         ; 8
 %define PF_P2       280         ; 8
 %define PF_L2       288         ; 8
+%define PF_IS_NEW   296         ; 4 (saved VM_IN_NEW before parsing args)
 %define PF_SCRATCH  328         ; 1024
 %define PF_FRAME    1360
 
@@ -5787,7 +6314,7 @@ vm_exec_str:
     mov ecx, 6
     call str_eq
     test eax, eax
-    jz .done
+    jz .st_match
     xor eax, eax
     cmp qword [r12 + PF_ARGC], 1
     jb .ca_idx
@@ -5804,6 +6331,34 @@ vm_exec_str:
     mov dword [r13 + VAL_TYPE], JVT_STR
     mov [r13 + VAL_DATA], rax
     mov qword [r13 + VAL_LEN], 1
+    jmp .done
+
+.st_match:
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel s_match]
+    mov ecx, 5
+    call str_eq
+    test eax, eax
+    jz .st_replace
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    call vm_str_match
+    jmp .done
+
+.st_replace:
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel s_replace]
+    mov ecx, 7
+    call str_eq
+    test eax, eax
+    jz .done
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    call vm_str_replace
 
 .done:
     add rsp, 32
@@ -5911,7 +6466,7 @@ vm_exec_arr:
     mov ecx, 5
     call str_eq
     test eax, eax
-    jz .done
+    jz .a_map
     mov eax, [r12 + PF_OBJ + VAL_DATA]
     cmp eax, VM_MAX_ARRS
     jae .done
@@ -5983,6 +6538,50 @@ vm_exec_arr:
     pop r9
     inc r9
     jmp .asl_l
+
+.a_map:
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel s_map]
+    mov ecx, 3
+    call str_eq
+    test eax, eax
+    jz .a_filter
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    xor ecx, ecx                ; mode 0 = map
+    call vm_arr_hof
+    jmp .done
+
+.a_filter:
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel s_filter]
+    mov ecx, 6
+    call str_eq
+    test eax, eax
+    jz .a_foreach
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    mov ecx, 1                  ; mode 1 = filter
+    call vm_arr_hof
+    jmp .done
+
+.a_foreach:
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel s_forEach]
+    mov ecx, 7
+    call str_eq
+    test eax, eax
+    jz .done
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    mov ecx, 2                  ; mode 2 = forEach
+    call vm_arr_hof
 
 .done:
     add rsp, 16
@@ -7009,52 +7608,95 @@ vm_exec_hobj_method:
     imul rax, HOBJ_SIZE
     lea r14, [rbx + VM_OBJS_OFF + rax] ; HOBJ*
 
-    ; Promise .then(fn)
+    ; Promise .then(onOk, onErr) & .catch(onErr)
     test dword [r14 + HOBJ_FLAGS], OBJF_PROMISE
-    jz .chk_resp
+    jz .chk_map
     mov rdi, [r12 + PF_MPTR]
     mov rsi, [r12 + PF_MLEN]
     lea rdx, [rel s_then]
     mov ecx, 4
     call str_eq
     test eax, eax
-    jz .chk_resp
-    cmp qword [r12 + PF_ARGC], 1
-    jb .then_pass
-    cmp dword [r12 + PF_ARGS + VAL_TYPE], JVT_FN
-    jne .then_pass
-    ; Extract resolved value
-    test dword [r14 + HOBJ_FLAGS], OBJF_SELF_RESOLVE
-    jz .then_unwrap
-    mov rdi, rsp
-    lea rsi, [r12 + PF_OBJ]
-    call val_copy
-    jmp .then_call
-.then_unwrap:
-    mov rdi, rsp
-    call val_set_null
+    jnz .do_prom_then
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_catch]
+    mov ecx, 5
+    call str_eq
+    test eax, eax
+    jz .chk_map
     mov rdi, rbx
-    mov esi, [r12 + PF_OBJ + VAL_DATA]
-    lea rdx, [rel s_pv_key]
-    mov ecx, 3
-    mov r8, rsp
-    call vm_hobj_get
-.then_call:
-    mov rdi, rbx
-    mov esi, [r12 + PF_ARGS + VAL_DATA]
-    mov rdx, rsp
-    mov ecx, 1
-    lea r8, [rsp + 24]
-    call js_call_fn
-    mov rdi, rbx
-    lea rsi, [rsp + 24]
+    mov rsi, r12
     mov rdx, r13
-    call vm_promise_wrap
+    mov ecx, 1                  ; is_catch = 1
+    call vm_promise_then_catch
     jmp .done
-.then_pass:
-    mov rdi, r13
-    lea rsi, [r12 + PF_OBJ]
-    call val_copy
+.do_prom_then:
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    xor ecx, ecx                ; is_catch = 0
+    call vm_promise_then_catch
+    jmp .done
+
+.chk_map:
+    test dword [r14 + HOBJ_FLAGS], OBJF_MAP
+    jz .chk_set
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    mov rcx, r14
+    call vm_exec_map_method
+    jmp .done
+
+.chk_set:
+    test dword [r14 + HOBJ_FLAGS], OBJF_SET
+    jz .chk_regexp
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    mov rcx, r14
+    call vm_exec_set_method
+    jmp .done
+
+.chk_regexp:
+    test dword [r14 + HOBJ_FLAGS], OBJF_REGEXP
+    jz .chk_urlsp
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    mov rcx, r14
+    call vm_exec_regexp_method
+    jmp .done
+
+.chk_urlsp:
+    test dword [r14 + HOBJ_FLAGS], OBJF_URLSP
+    jz .chk_formdata
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    mov rcx, r14
+    call vm_exec_urlsp_method
+    jmp .done
+
+.chk_formdata:
+    test dword [r14 + HOBJ_FLAGS], OBJF_FORMDATA
+    jz .chk_mutobs
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    mov rcx, r14
+    call vm_exec_formdata_method
+    jmp .done
+
+.chk_mutobs:
+    test dword [r14 + HOBJ_FLAGS], OBJF_MUTOBS
+    jz .chk_resp
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    mov rcx, r14
+    call vm_exec_mutobs_method
     jmp .done
 
 .chk_resp:
@@ -7131,12 +7773,24 @@ vm_exec_hobj_method:
     jz .done
     cmp dword [rsp + VAL_TYPE], JVT_FN
     jne .done
+    ; Bind 'this' = PF_OBJ around method call!
+    sub rsp, 32
+    mov rdi, rsp
+    lea rsi, [rbx + VM_THIS_VAL]
+    call val_copy
+    lea rdi, [rbx + VM_THIS_VAL]
+    lea rsi, [r12 + PF_OBJ]
+    call val_copy
     mov rdi, rbx
-    mov esi, [rsp + VAL_DATA]
+    mov esi, [rsp + 32 + VAL_DATA]
     lea rdx, [r12 + PF_ARGS]
     mov ecx, [r12 + PF_ARGC]
     mov r8, r13
     call js_call_fn
+    lea rdi, [rbx + VM_THIS_VAL]
+    mov rsi, rsp
+    call val_copy
+    add rsp, 32
 
 .done:
     add rsp, 48
@@ -7176,6 +7830,8 @@ js_parse_primary:
     je .p_float
     cmp eax, TOK_STR
     je .p_str
+    cmp eax, TOK_REGEX
+    je .p_regex
     cmp eax, KW_TRUE
     je .p_true
     cmp eax, KW_FALSE
@@ -7186,6 +7842,12 @@ js_parse_primary:
     je .p_null
     cmp eax, KW_NEW
     je .p_new
+    cmp eax, KW_THIS
+    je .p_this
+    cmp eax, KW_SUPER
+    je .p_super
+    cmp eax, KW_ASYNC
+    je .p_async
     cmp eax, TOK_LPAREN
     je .p_paren
     cmp eax, TOK_LBRACE
@@ -7203,9 +7865,67 @@ js_parse_primary:
     jmp .done
 
 .p_new:
+    mov dword [rbx + VM_IN_NEW], 1
     mov rdi, rbx
     call js_lex_next
     jmp .restart
+
+.p_this:
+    mov rdi, r12
+    lea rsi, [rbx + VM_THIS_VAL]
+    call val_copy
+    mov rdi, rbx
+    call js_lex_next
+    jmp .done
+
+.p_super:
+    mov rdi, rbx
+    mov rsi, r12
+    call vm_call_super
+    jmp .done
+
+.p_regex:
+    cmp dword [rbx + VM_SKIPPING], 0
+    jne .p_rx_adv
+    mov rdi, rbx
+    mov rsi, [rbx + VM_TOK_PTR]
+    mov rdx, [rbx + VM_TOK_LEN]
+    mov ecx, [rbx + VM_TOK_INT]
+    mov r8, r12
+    call vm_regexp_new
+.p_rx_adv:
+    mov rdi, rbx
+    call js_lex_next
+    jmp .done
+
+.p_async:
+    mov rdi, rbx
+    call js_lex_next
+    cmp dword [rbx + VM_TOK_KIND], KW_FUNCTION
+    je .p_async_fn
+    ; async (...) => ... or async x => ...
+    mov rdi, rbx
+    mov rsi, r12
+    call js_parse_primary
+    cmp dword [r12 + VAL_TYPE], JVT_FN
+    jne .done
+    mov eax, [r12 + VAL_DATA]
+    imul rax, FN_SIZE
+    or dword [rbx + VM_FUNCS_OFF + rax + FN_FLAGS], FN_FLAG_ASYNC
+    jmp .done
+.p_async_fn:
+    mov rdi, rbx
+    call js_lex_next
+    mov rdi, rbx
+    mov rsi, r12
+    mov edx, 1
+    call js_parse_func_lit
+    cmp dword [r12 + VAL_TYPE], JVT_FN
+    jne .done
+    mov eax, [r12 + VAL_DATA]
+    imul rax, FN_SIZE
+    or dword [rbx + VM_FUNCS_OFF + rax + FN_FLAGS], FN_FLAG_ASYNC
+    jmp .done
 
 .p_int:
     mov dword [r12 + VAL_TYPE], JVT_INT
@@ -7283,7 +8003,7 @@ js_parse_primary:
     je .ol_key_tok
     cmp eax, KW_LET
     jb .ol_bad
-    cmp eax, KW_UNSUP
+    cmp eax, KW_AWAIT
     ja .ol_bad
 .ol_key_tok:
     mov rax, [rbx + VM_TOK_PTR]
@@ -7494,6 +8214,7 @@ js_parse_primary:
     ; Restore lexer state and parse normal (expr)
     mov rax, [rsp]
     mov [rbx + VM_POS], rax
+    mov dword [rbx + VM_CAN_REGEX], 1
     mov rdi, rbx
     call js_lex_next
     mov rdi, rbx
@@ -7726,8 +8447,15 @@ js_parse_primary:
     mov ecx, 19
     call str_eq
     test eax, eax
-    jz .lookup_var
+    jz .chk_p5_builtins
     mov eax, OBJ_OFFLINEAUDIO_CT
+    jmp .ret_builtin
+.chk_p5_builtins:
+    mov rdi, r13
+    mov rsi, r14
+    call vm_lookup_p5_builtin
+    test eax, eax
+    jz .lookup_var
 .ret_builtin:
     mov dword [r12 + VAL_TYPE], JVT_OBJ
     mov [r12 + VAL_DATA], rax
@@ -7903,9 +8631,15 @@ js_parse_postfix:
 .br_bytes:
     lea rdi, [rsp + PF_ARGS]
     call val_to_int
-    mov r13, rax
+    mov r13, rax                ; elem index
     mov r14, [rsp + PF_OBJ + VAL_DATA]
-    mov r15, [rsp + PF_OBJ + VAL_LEN]
+    mov r15, [rsp + PF_OBJ + VAL_LEN] ; byteLength
+    mov ecx, [rsp + PF_OBJ + VAL_EXTRA]
+    cmp ecx, 1
+    je .br_i32arr
+    cmp ecx, 2
+    je .br_f64arr
+    ; Uint8Array (1 byte/elem)
     mov dword [rbx + VM_LAST_LV + LV_KIND], LV_BYTES_ELEM
     mov [rbx + VM_LAST_LV + LV_NODE_IDX], r15d
     mov [rbx + VM_LAST_LV + LV_NAME_PTR], r14
@@ -7914,6 +8648,28 @@ js_parse_postfix:
     jae .br_b0
     movzx eax, byte [r14 + r13]
     jmp .br_bret
+.br_i32arr:
+    shr r15, 2                  ; elem count
+    mov dword [rbx + VM_LAST_LV + LV_KIND], LV_INT32_ELEM
+    mov [rbx + VM_LAST_LV + LV_NODE_IDX], r15d
+    mov [rbx + VM_LAST_LV + LV_NAME_PTR], r14
+    mov [rbx + VM_LAST_LV + LV_NAME_LEN], r13
+    cmp r13, r15
+    jae .br_b0
+    movsxd rax, dword [r14 + r13 * 4]
+    jmp .br_bret
+.br_f64arr:
+    shr r15, 3                  ; elem count
+    mov dword [rbx + VM_LAST_LV + LV_KIND], LV_F64_ELEM
+    mov [rbx + VM_LAST_LV + LV_NODE_IDX], r15d
+    mov [rbx + VM_LAST_LV + LV_NAME_PTR], r14
+    mov [rbx + VM_LAST_LV + LV_NAME_LEN], r13
+    cmp r13, r15
+    jae .br_b0
+    mov rax, [r14 + r13 * 8]
+    mov dword [r12 + VAL_TYPE], JVT_FLOAT
+    mov [r12 + VAL_DATA], rax
+    jmp .loop
 .br_b0:
     xor eax, eax
 .br_bret:
@@ -7948,7 +8704,7 @@ js_parse_postfix:
     je .got_prop
     cmp eax, KW_LET
     jb .bad_dot
-    cmp eax, KW_UNSUP
+    cmp eax, KW_AWAIT
     jbe .got_prop
 .bad_dot:
     mov rdi, rbx
@@ -8029,6 +8785,45 @@ js_parse_postfix:
     mov [rbx + VM_LAST_LV + LV_NAME_LEN], r14
     cmp dword [rbx + VM_SKIPPING], 0
     jne .loop
+    ; Special dynamic properties: Map/Set .size and ArrayBuffer .byteLength
+    cmp r15d, VM_MAX_OBJS
+    jae .loop
+    imul rax, r15, HOBJ_SIZE
+    lea r8, [rbx + VM_OBJS_OFF + rax]
+    test dword [r8 + HOBJ_FLAGS], OBJF_MAP | OBJF_SET
+    jz .ghp_ab
+    push r8
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_size]
+    mov ecx, 4
+    call str_eq
+    pop r8
+    test eax, eax
+    jz .ghp_ab
+    mov eax, [r8 + HOBJ_EXTRA]  ; keys/items arr_id
+    shl rax, 5
+    mov eax, [rbx + VM_ARRS_OFF + rax + HARR_LEN]
+    mov dword [r12 + VAL_TYPE], JVT_INT
+    mov [r12 + VAL_DATA], rax
+    jmp .loop
+.ghp_ab:
+    test dword [r8 + HOBJ_FLAGS], OBJF_ARRAYBUF
+    jz .ghp_norm
+    push r8
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_byteLength]
+    mov ecx, 10
+    call str_eq
+    pop r8
+    test eax, eax
+    jz .ghp_norm
+    mov rax, [r8 + HOBJ_EXTRA2]
+    mov dword [r12 + VAL_TYPE], JVT_INT
+    mov [r12 + VAL_DATA], rax
+    jmp .loop
+.ghp_norm:
     mov rdi, rbx
     mov esi, r15d
     mov rdx, r13
@@ -8055,6 +8850,40 @@ js_parse_postfix:
     jmp .loop
 
 .get_bytes_prop:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_byteLength]
+    mov ecx, 10
+    call str_eq
+    test eax, eax
+    jz .gbp_len
+    mov dword [r12 + VAL_TYPE], JVT_INT
+    mov rax, [rsp + PF_OBJ + VAL_LEN]
+    mov [r12 + VAL_DATA], rax
+    jmp .loop
+.gbp_len:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_length]
+    mov ecx, 6
+    call str_eq
+    test eax, eax
+    jz .loop
+    mov rax, [rsp + PF_OBJ + VAL_LEN]
+    mov ecx, [rsp + PF_OBJ + VAL_EXTRA]
+    cmp ecx, 1
+    jne .gbp_f64
+    shr rax, 2
+    jmp .gbp_st
+.gbp_f64:
+    cmp ecx, 2
+    jne .gbp_st
+    shr rax, 3
+.gbp_st:
+    mov dword [r12 + VAL_TYPE], JVT_INT
+    mov [r12 + VAL_DATA], rax
+    jmp .loop
+
 .get_str_prop:
     mov rdi, r13
     mov rsi, r14
@@ -8332,10 +9161,27 @@ js_parse_postfix:
     mov ecx, 9
     call str_eq
     test eax, eax
-    jz .gn_lval
+    jz .gn_sr
     mov dword [r12 + VAL_TYPE], JVT_OBJ
     mov [r12 + VAL_EXTRA], r15d
     mov qword [r12 + VAL_DATA], OBJ_CLASSLIST
+    jmp .loop
+.gn_sr:
+    ; el.shadowRoot
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_shadowRoot]
+    mov ecx, 10
+    call str_eq
+    test eax, eax
+    jz .gn_lval
+    mov rdi, rbx
+    mov esi, r15d
+    call vm_get_shadow_root
+    test eax, eax
+    js .loop
+    mov dword [r12 + VAL_TYPE], JVT_NODE
+    mov [r12 + VAL_DATA], rax
     jmp .loop
 
 .gn_lval:
@@ -8688,6 +9534,33 @@ js_parse_postfix:
     je .mc_classlist
     cmp rax, OBJ_LOCALSTORAGE
     je .mc_localstorage
+    cmp rax, OBJ_PROMISE_CTOR
+    je .mc_promise_ns
+    cmp rax, OBJ_OBJECT_NS
+    je .mc_object_ns
+    cmp rax, OBJ_ARRAY_NS
+    je .mc_array_ns
+    jmp .loop
+
+.mc_promise_ns:
+    mov rdi, rbx
+    mov rsi, rsp
+    mov rdx, r12
+    call vm_exec_promise_ns
+    jmp .loop
+
+.mc_object_ns:
+    mov rdi, rbx
+    mov rsi, rsp
+    mov rdx, r12
+    call vm_exec_object_ns
+    jmp .loop
+
+.mc_array_ns:
+    mov rdi, rbx
+    mov rsi, rsp
+    mov rdx, r12
+    call vm_exec_array_ns
     jmp .loop
 
 .mc_localstorage:
@@ -8983,6 +9856,11 @@ js_parse_postfix:
     call dom_append_child
     mov rax, [rbx + VM_DOC]
     mov dword [rax + DOC_DIRTY], 1
+    mov rdi, rbx
+    mov esi, r15d
+    lea rdx, [rel s_childList]
+    mov ecx, 9
+    call vm_notify_mutation
     mov rdi, r12
     lea rsi, [rsp + PF_ARGS]
     call val_copy
@@ -9006,6 +9884,11 @@ js_parse_postfix:
     call dom_remove_child
     mov rax, [rbx + VM_DOC]
     mov dword [rax + DOC_DIRTY], 1
+    mov rdi, rbx
+    mov esi, r15d
+    lea rdx, [rel s_childList]
+    mov ecx, 9
+    call vm_notify_mutation
     mov rdi, r12
     lea rsi, [rsp + PF_ARGS]
     call val_copy
@@ -9155,6 +10038,11 @@ js_parse_postfix:
     call dom_set_attr
     mov rax, [rbx + VM_DOC]
     mov dword [rax + DOC_DIRTY], 1
+    mov rdi, rbx
+    mov esi, r15d
+    lea rdx, [rel s_attributes]
+    mov ecx, 10
+    call vm_notify_mutation
     jmp .loop
 
 .mc_getattr:
@@ -9195,7 +10083,7 @@ js_parse_postfix:
     mov ecx, 16
     call str_eq
     test eax, eax
-    jz .loop
+    jz .mc_node_p5
     cmp qword [rsp + PF_ARGC], 2
     jb .loop
     mov rdi, rbx
@@ -9228,9 +10116,51 @@ js_parse_postfix:
     mov [rax + rcx + NODE_JS_CLICK_FN], edx
     jmp .loop
 
+.mc_node_p5:
+    ; el.attachShadow({mode:"open"}) & el.querySelector(sel)
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_attachShadow]
+    mov ecx, 12
+    call str_eq
+    test eax, eax
+    jz .mc_node_qs
+    mov rdi, rbx
+    mov esi, r15d
+    mov rdx, r12
+    call vm_attach_shadow
+    jmp .loop
+.mc_node_qs:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_querySelector]
+    mov ecx, 13
+    call str_eq
+    test eax, eax
+    jz .loop
+    cmp qword [rsp + PF_ARGC], 1
+    jb .loop
+    mov rdi, rbx
+    lea rsi, [rsp + PF_ARGS]
+    lea rdx, [rsp + PF_P1]
+    lea rcx, [rsp + PF_L1]
+    call val_to_str
+    mov rdi, [rbx + VM_DOC]
+    mov rsi, [rsp + PF_P1]
+    mov rdx, [rsp + PF_L1]
+    call dom_query_selector
+    test rax, rax
+    js .loop
+    mov dword [r12 + VAL_TYPE], JVT_NODE
+    mov [r12 + VAL_DATA], rax
+    jmp .loop
+
 ; --- Direct Call: fn(args...) ---
 .do_call:
     mov dword [rbx + VM_LAST_LV + LV_KIND], LV_NONE
+    mov eax, [rbx + VM_IN_NEW]
+    mov [rsp + PF_IS_NEW], eax
+    mov dword [rbx + VM_IN_NEW], 0
     lea rdi, [rsp + PF_OBJ]
     mov rsi, r12
     call val_copy
@@ -9265,6 +10195,12 @@ js_parse_postfix:
     je .call_audioctx_ctor
     cmp rax, OBJ_OFFLINEAUDIO_CT
     je .call_offlineaudio_ctor
+    cmp rax, OBJ_PROMISE_CTOR
+    jb .loop
+    mov rdi, rbx
+    mov rsi, rsp
+    mov rdx, r12
+    call vm_exec_p5_ctor
     jmp .loop
 
 .call_ws_ctor:
@@ -9372,83 +10308,11 @@ js_parse_postfix:
     jmp .loop
 
 .call_u8:
-    ; Uint8Array(len) OR Uint8Array(bytes_val, off, len)
-    cmp qword [rsp + PF_ARGC], 1
-    jb .loop
-    cmp dword [rsp + PF_ARGS + VAL_TYPE], JVT_BYTES
-    je .u8_view
-    lea rdi, [rsp + PF_ARGS]
-    call val_to_int
-    cmp rax, 1
-    jl .loop
-    cmp rax, 16777216
-    ja .loop
-    mov r13, rax
-    cmp r13, 16384
-    ja .u8_mm
     mov rdi, rbx
-    mov rsi, r13
-    call vm_arena_alloc
-    test rax, rax
-    jz .loop
-    push rax
-    mov rdi, rax
-    mov rsi, r13
-    call mem_zero
-    pop rax
-    jmp .u8_ret
-.u8_mm:
-    mov rdi, rbx
-    mov rsi, r13
-    call vm_mmap_alloc
-    test rax, rax
-    jz .loop
-.u8_ret:
-    mov dword [r12 + VAL_TYPE], JVT_BYTES
-    mov [r12 + VAL_DATA], rax
-    mov [r12 + VAL_LEN], r13
-    jmp .loop
-.u8_view:
-    mov r8, [rsp + PF_ARGS + VAL_DATA]
-    mov r9, [rsp + PF_ARGS + VAL_LEN]
-    xor r10, r10
-    cmp qword [rsp + PF_ARGC], 2
-    jb .u8_vok
-    push r8
-    push r9
-    lea rdi, [rsp + 16 + PF_ARGS + VAL_SIZE]
-    call val_to_int
-    pop r9
-    pop r8
-    mov r10, rax
-    test r10, r10
-    jns .u8_vo
-    xor r10, r10
-.u8_vo:
-    cmp r10, r9
-    cmova r10, r9
-    sub r9, r10
-    cmp qword [rsp + PF_ARGC], 3
-    jb .u8_vok
-    push r8
-    push r9
-    push r10
-    lea rdi, [rsp + 24 + PF_ARGS + VAL_SIZE * 2]
-    call val_to_int
-    pop r10
-    pop r9
-    pop r8
-    test rax, rax
-    jns .u8_vl
-    xor eax, eax
-.u8_vl:
-    cmp rax, r9
-    cmovb r9, rax
-.u8_vok:
-    mov dword [r12 + VAL_TYPE], JVT_BYTES
-    lea rax, [r8 + r10]
-    mov [r12 + VAL_DATA], rax
-    mov [r12 + VAL_LEN], r9
+    mov rsi, rsp
+    mov rdx, r12
+    xor ecx, ecx                ; kind 0 = Uint8Array
+    call vm_exec_typed_ctor
     jmp .loop
 
 .call_jit_bench:
@@ -9519,14 +10383,30 @@ js_parse_postfix:
     jmp .loop
 
 .chk_user_fn:
+    cmp dword [rsp + PF_OBJ + VAL_TYPE], JVT_HOBJ
+    je .chk_class_call
     cmp dword [rsp + PF_OBJ + VAL_TYPE], JVT_FN
     jne .loop
+    cmp dword [rsp + PF_IS_NEW], 0
+    jne .call_fn_new
     mov rdi, rbx
     mov esi, [rsp + PF_OBJ + VAL_DATA]
     lea rdx, [rsp + PF_ARGS]
     mov ecx, [rsp + PF_ARGC]
     mov r8, r12
     call js_call_fn
+    jmp .loop
+.call_fn_new:
+    mov rdi, rbx
+    mov rsi, rsp
+    mov rdx, r12
+    call vm_instantiate_fn
+    jmp .loop
+.chk_class_call:
+    mov rdi, rbx
+    mov rsi, rsp
+    mov rdx, r12
+    call vm_instantiate_class
     jmp .loop
 
 .parse_arg_list:
@@ -9607,10 +10487,26 @@ js_parse_unary:
     je .u_dec
     cmp eax, KW_TYPEOF
     je .u_typeof
+    cmp eax, KW_AWAIT
+    je .u_await
 
     mov rdi, rbx
     mov rsi, r12
     call js_parse_postfix
+    jmp .done
+
+.u_await:
+    mov rdi, rbx
+    call js_lex_next
+    mov rdi, rbx
+    mov rsi, r12
+    call js_parse_unary
+    mov dword [rbx + VM_LAST_LV + LV_KIND], LV_NONE
+    cmp dword [rbx + VM_SKIPPING], 0
+    jne .done
+    mov rdi, rbx
+    mov rsi, r12
+    call vm_await_val
     jmp .done
 
 .u_bang:
@@ -10761,6 +11657,10 @@ js_parse_stmt:
     je .s_for
     cmp eax, KW_FUNCTION
     je .s_func
+    cmp eax, KW_CLASS
+    je .s_class
+    cmp eax, KW_ASYNC
+    je .s_async
     cmp eax, KW_RETURN
     je .s_return
     cmp eax, KW_TRY
@@ -11358,6 +12258,29 @@ js_parse_stmt:
     call js_parse_func_lit
     jmp .done
 
+.s_class:
+    mov rdi, rbx
+    call js_parse_class_stmt
+    jmp .done
+
+.s_async:
+    mov rdi, rbx
+    call js_lex_next
+    cmp dword [rbx + VM_TOK_KIND], KW_FUNCTION
+    jne .s_unexp
+    mov rdi, rbx
+    call js_lex_next
+    mov rdi, rbx
+    mov rsi, rsp
+    mov edx, 1
+    call js_parse_func_lit
+    cmp dword [rsp + VAL_TYPE], JVT_FN
+    jne .done
+    mov eax, [rsp + VAL_DATA]
+    imul rax, FN_SIZE
+    or dword [rbx + VM_FUNCS_OFF + rax + FN_FLAGS], FN_FLAG_ASYNC
+    jmp .done
+
 .s_return:
     mov rdi, rbx
     call js_lex_next
@@ -11431,10 +12354,13 @@ js_eval:
     js .init_err
 .have_vm:
     mov rbx, [r12 + DOC_JS_VM_PTR]
+    mov rdi, rbx
+    call vm_maybe_gc
 
     mov [rbx + VM_SRC], r13
     mov [rbx + VM_SRC_LEN], r14
     mov qword [rbx + VM_POS], 0
+    mov dword [rbx + VM_CAN_REGEX], 1
     mov dword [rbx + VM_STEPS], 0
     mov dword [rbx + VM_ERROR], 0
     mov dword [rbx + VM_RETURNING], 0
@@ -11456,10 +12382,16 @@ js_eval:
     cmp dword [rbx + VM_ERROR], 0
     jne .eval_done
     mov rdi, rbx
+    call vm_maybe_gc
+    mov rdi, rbx
     call js_parse_stmt
     jmp .eval_loop
 
 .eval_done:
+    cmp dword [rbx + VM_ERROR], 0
+    jne .eval_err
+    mov rdi, rbx
+    call vm_drain_microtasks
     cmp dword [rbx + VM_ERROR], 0
     jne .eval_err
 
@@ -11710,6 +12642,8 @@ js_trigger_click:
     xor ecx, ecx
     lea r8, [rsp + 16 + 8]
     call js_call_fn
+    mov rdi, r14
+    call vm_drain_microtasks
     pop rax
     mov r13d, 1
 .lst_next:
@@ -11832,9 +12766,11 @@ js_tick_timers:
     mov r13d, 1
 
 .done:
-    ; Poll any open WebSockets owned by this VM
+    ; Drain any microtasks & poll any open WebSockets owned by this VM
     test rbx, rbx
     jz .ret_tick
+    mov rdi, rbx
+    call vm_drain_microtasks
     mov rdi, rbx
     call vm_ws_poll_all
     or r13d, eax
@@ -14218,4 +15154,3831 @@ vm_exec_audionode:
     pop r12
     pop rbx
     pop rbp
+    ret
+
+
+; ============================================================================
+; Phase 5 SPA / ES6+ / Web API Runtime
+; Prototypes, class/extends/super/this, Promise + Microtasks + async/await,
+; Map/Set, ArrayBuffer + TypedArrays, RegExp (-> regex.asm), URL/URLSearchParams,
+; FormData, MutationObserver, ShadowDOM, Object/Array SPA helpers.
+; ============================================================================
+
+; vm_lookup_p5_builtin(rdi=name_ptr, rsi=name_len) -> eax = OBJ_* or 0
+vm_lookup_p5_builtin:
+    push r12
+    push r13
+    mov r12, rdi
+    mov r13, rsi
+
+%macro CHK_P5B 3
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel %1]
+    mov ecx, %2
+    call str_eq
+    test eax, eax
+    jz %%next
+    mov eax, %3
+    jmp .ret
+%%next:
+%endmacro
+
+    CHK_P5B s_Promise,          7,  OBJ_PROMISE_CTOR
+    CHK_P5B s_Map,              3,  OBJ_MAP_CTOR
+    CHK_P5B s_Set,              3,  OBJ_SET_CTOR
+    CHK_P5B s_ArrayBuffer,      11, OBJ_ARRAYBUF_CTOR
+    CHK_P5B s_Int32Array,       10, OBJ_INT32ARRAY_CTOR
+    CHK_P5B s_Float64Array,     12, OBJ_FLOAT64ARRAY_CT
+    CHK_P5B s_RegExp,           6,  OBJ_REGEXP_CTOR
+    CHK_P5B s_URL,              3,  OBJ_URL_CTOR
+    CHK_P5B s_URLSearchParams,  15, OBJ_URLSP_CTOR
+    CHK_P5B s_FormData,         8,  OBJ_FORMDATA_CTOR
+    CHK_P5B s_MutationObserver, 16, OBJ_MUTOBS_CTOR
+    CHK_P5B s_Object,           6,  OBJ_OBJECT_NS
+    CHK_P5B s_Array,            5,  OBJ_ARRAY_NS
+
+    xor eax, eax
+.ret:
+    pop r13
+    pop r12
+    ret
+
+; vm_val_eq(rdi=val1, rsi=val2) -> eax (1 equal, 0 not equal)
+vm_val_eq:
+    mov eax, [rdi + VAL_TYPE]
+    cmp eax, [rsi + VAL_TYPE]
+    jne .ne
+    cmp eax, JVT_STR
+    je .str_eq
+    cmp eax, JVT_NULL
+    je .eq1
+    mov rcx, [rdi + VAL_DATA]
+    cmp rcx, [rsi + VAL_DATA]
+    sete al
+    movzx eax, al
+    ret
+.str_eq:
+    mov rax, [rdi + VAL_LEN]
+    cmp rax, [rsi + VAL_LEN]
+    jne .ne
+    mov rdx, [rsi + VAL_DATA]
+    mov rcx, [rsi + VAL_LEN]
+    mov rdi, [rdi + VAL_DATA]
+    mov rsi, rax
+    call str_eq
+    ret
+.eq1:
+    mov eax, 1
+    ret
+.ne:
+    xor eax, eax
+    ret
+
+; ============================================================================
+; Microtask Queue & Promise Engine
+; ============================================================================
+
+; vm_enqueue_mt(rdi=vm, esi=fn_idx, edx=next_promise_id, rcx=arg_val_ptr, r8d=is_catch)
+vm_enqueue_mt:
+    push rbx
+    push r12
+    mov rbx, rdi
+    mov eax, [rbx + VM_MT_TAIL]
+    mov r9d, eax
+    sub r9d, [rbx + VM_MT_HEAD]
+    cmp r9d, VM_MT_CAP
+    jae .full
+    inc dword [rbx + VM_MT_TAIL]
+    and eax, VM_MT_CAP - 1
+    shl rax, 6
+    lea r12, [rbx + VM_MT_OFF + rax]
+    mov [r12 + MT_FN_IDX], esi
+    mov [r12 + MT_PROMISE_ID], edx
+    mov [r12 + MT_IS_CATCH], r8d
+    lea rdi, [r12 + MT_ARG]
+    test rcx, rcx
+    jz .null_arg
+    mov rsi, rcx
+    call val_copy
+    jmp .full
+.null_arg:
+    call val_set_null
+.full:
+    pop r12
+    pop rbx
+    ret
+
+; vm_drain_microtasks(rdi=vm)
+; Drains queued Promise/MutationObserver microtasks in FIFO order.
+vm_drain_microtasks:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    ; [rsp..23]=arg_copy, [rsp+24..47]=ret_val, [rsp+48]=saved_err, [rsp+56]=budget, [rsp+64..87]=saved_last_val
+    sub rsp, 96
+    mov rbx, rdi
+    mov eax, [rbx + VM_MT_HEAD]
+    cmp eax, [rbx + VM_MT_TAIL]
+    je .done_nosave
+    lea rdi, [rsp + 64]
+    lea rsi, [rbx + VM_LAST_VAL]
+    call val_copy
+    mov dword [rsp + 56], 64    ; max microtasks per drain
+
+.loop:
+    cmp dword [rsp + 56], 0
+    je .done
+    dec dword [rsp + 56]
+    mov eax, [rbx + VM_MT_HEAD]
+    cmp eax, [rbx + VM_MT_TAIL]
+    je .done
+    inc dword [rbx + VM_MT_HEAD]
+    and eax, VM_MT_CAP - 1
+    shl rax, 6
+    lea r12, [rbx + VM_MT_OFF + rax]
+    mov r13d, [r12 + MT_FN_IDX]
+    mov r14d, [r12 + MT_PROMISE_ID]
+    mov rdi, rsp
+    lea rsi, [r12 + MT_ARG]
+    call val_copy
+
+    ; Save & clear error around microtask invocation
+    mov eax, [rbx + VM_ERROR]
+    mov [rsp + 48], eax
+    mov dword [rbx + VM_ERROR], 0
+
+    mov rdi, rbx
+    mov esi, r13d
+    mov rdx, rsp
+    mov ecx, 1
+    lea r8, [rsp + 24]
+    call js_call_fn
+
+    ; Settle downstream promise if MT_PROMISE_ID >= 0
+    test r14d, r14d
+    js .restore_err
+    cmp dword [rbx + VM_ERROR], 2
+    je .mt_threw
+    ; If callback returned a Promise, flatten/chain it!
+    cmp dword [rsp + 24 + VAL_TYPE], JVT_HOBJ
+    jne .mt_resolve
+    mov eax, [rsp + 24 + VAL_DATA]
+    cmp eax, VM_MAX_OBJS
+    jae .mt_resolve
+    imul rcx, rax, HOBJ_SIZE
+    mov edx, [rbx + VM_OBJS_OFF + rcx + HOBJ_FLAGS]
+    test edx, OBJF_PROMISE
+    jz .mt_resolve
+    test edx, OBJF_PENDING
+    jnz .mt_resolve
+    test edx, OBJF_REJECTED
+    jnz .mt_inner_rej
+    test edx, OBJF_SELF_RESOLVE
+    jnz .mt_resolve
+    ; Unwrap resolved inner promise value
+    mov rdi, rbx
+    mov esi, eax
+    lea rdx, [rel s_pv_key]
+    mov ecx, 3
+    lea r8, [rsp + 24]
+    call vm_hobj_get
+    jmp .mt_resolve
+.mt_inner_rej:
+    mov rdi, rbx
+    mov esi, eax
+    lea rdx, [rel s_dunder_err]
+    mov ecx, 5
+    lea r8, [rsp + 24]
+    call vm_hobj_get
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [rsp + 24]
+    mov ecx, 1
+    call vm_promise_settle
+    jmp .restore_err
+.mt_resolve:
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [rsp + 24]
+    xor ecx, ecx
+    call vm_promise_settle
+    jmp .restore_err
+.mt_threw:
+    mov dword [rbx + VM_ERROR], 0
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [rbx + VM_THROW_VAL]
+    mov ecx, 1
+    call vm_promise_settle
+
+.restore_err:
+    mov eax, [rsp + 48]
+    test eax, eax
+    jz .loop
+    mov [rbx + VM_ERROR], eax
+    jmp .loop
+
+.done:
+    lea rdi, [rbx + VM_LAST_VAL]
+    lea rsi, [rsp + 64]
+    call val_copy
+.done_nosave:
+    add rsp, 96
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; vm_promise_make_rejected(rdi=vm, rsi=err_val, rdx=out_val)
+vm_promise_make_rejected:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .fail
+    mov ecx, eax
+    imul rdx, rcx, HOBJ_SIZE
+    or dword [rbx + VM_OBJS_OFF + rdx + HOBJ_FLAGS], OBJF_PROMISE | OBJF_REJECTED
+    push rcx
+    mov rdi, rbx
+    mov esi, ecx
+    lea rdx, [rel s_dunder_err]
+    mov ecx, 5
+    mov r8, r12
+    call vm_hobj_set
+    pop rcx
+    mov dword [r13 + VAL_TYPE], JVT_HOBJ
+    mov [r13 + VAL_DATA], rcx
+    mov qword [r13 + VAL_LEN], 0
+    jmp .ret
+.fail:
+    mov rdi, r13
+    call val_set_null
+.ret:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; vm_promise_settle(rdi=vm, esi=p_id, rdx=val_ptr, ecx=is_reject)
+vm_promise_settle:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 48                 ; [rsp..23]=cb_val, [rsp+24..47]=nextp_val
+    mov rbx, rdi
+    mov r12d, esi
+    mov r13, rdx
+    mov r14d, ecx
+    cmp r12d, VM_MAX_OBJS
+    jae .done
+    imul rax, r12, HOBJ_SIZE
+    lea r15, [rbx + VM_OBJS_OFF + rax]
+    test dword [r15 + HOBJ_FLAGS], OBJF_PENDING
+    jz .done
+    and dword [r15 + HOBJ_FLAGS], ~OBJF_PENDING
+
+    test r14d, r14d
+    jnz .do_rej
+    ; Fulfill
+    mov rdi, rbx
+    mov esi, r12d
+    lea rdx, [rel s_pv_key]
+    mov ecx, 3
+    mov r8, r13
+    call vm_hobj_set
+    ; Check attached __next_p & __on_ok
+    mov rdi, rbx
+    mov esi, r12d
+    lea rdx, [rel s_dunder_next_p]
+    mov ecx, 8
+    lea r8, [rsp + 24]
+    call vm_hobj_get
+    test eax, eax
+    jz .done
+    mov rdi, rbx
+    mov esi, r12d
+    lea rdx, [rel s_dunder_on_ok]
+    mov ecx, 7
+    mov r8, rsp
+    call vm_hobj_get
+    test eax, eax
+    jz .pass_ok
+    cmp dword [rsp + VAL_TYPE], JVT_FN
+    jne .pass_ok
+    mov rdi, rbx
+    mov esi, [rsp + VAL_DATA]
+    mov edx, [rsp + 24 + VAL_DATA]
+    mov rcx, r13
+    xor r8d, r8d
+    call vm_enqueue_mt
+    jmp .done
+.pass_ok:
+    mov rdi, rbx
+    mov esi, [rsp + 24 + VAL_DATA]
+    mov rdx, r13
+    xor ecx, ecx
+    call vm_promise_settle
+    jmp .done
+
+.do_rej:
+    or dword [r15 + HOBJ_FLAGS], OBJF_REJECTED
+    mov rdi, rbx
+    mov esi, r12d
+    lea rdx, [rel s_dunder_err]
+    mov ecx, 5
+    mov r8, r13
+    call vm_hobj_set
+    mov rdi, rbx
+    mov esi, r12d
+    lea rdx, [rel s_dunder_next_p]
+    mov ecx, 8
+    lea r8, [rsp + 24]
+    call vm_hobj_get
+    test eax, eax
+    jz .done
+    mov rdi, rbx
+    mov esi, r12d
+    lea rdx, [rel s_dunder_on_err]
+    mov ecx, 8
+    mov r8, rsp
+    call vm_hobj_get
+    test eax, eax
+    jz .pass_err
+    cmp dword [rsp + VAL_TYPE], JVT_FN
+    jne .pass_err
+    mov rdi, rbx
+    mov esi, [rsp + VAL_DATA]
+    mov edx, [rsp + 24 + VAL_DATA]
+    mov rcx, r13
+    mov r8d, 1
+    call vm_enqueue_mt
+    jmp .done
+.pass_err:
+    mov rdi, rbx
+    mov esi, [rsp + 24 + VAL_DATA]
+    mov rdx, r13
+    mov ecx, 1
+    call vm_promise_settle
+
+.done:
+    add rsp, 48
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; vm_promise_then_catch(rdi=vm, rsi=pf, rdx=out_val, ecx=is_catch)
+vm_promise_then_catch:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 48                 ; [rsp..23]=val_tmp, [rsp+24..47]=next_p_val
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14d, ecx               ; is_catch
+
+    ; Allocate downstream pending Promise next_p
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .done
+    mov r15d, eax               ; next_p id
+    imul rcx, r15, HOBJ_SIZE
+    or dword [rbx + VM_OBJS_OFF + rcx + HOBJ_FLAGS], OBJF_PROMISE | OBJF_PENDING
+    mov dword [rsp + 24 + VAL_TYPE], JVT_HOBJ
+    mov [rsp + 24 + VAL_DATA], r15
+    mov qword [rsp + 24 + VAL_LEN], 0
+    mov rdi, r13
+    lea rsi, [rsp + 24]
+    call val_copy
+
+    ; Determine onOk (r8d) and onErr (r9d) fn indices (-1 if absent)
+    mov r8d, -1
+    mov r9d, -1
+    test r14d, r14d
+    jnz .is_catch_args
+    cmp qword [r12 + PF_ARGC], 1
+    jb .chk_state
+    cmp dword [r12 + PF_ARGS + VAL_TYPE], JVT_FN
+    jne .chk_arg2
+    mov r8d, [r12 + PF_ARGS + VAL_DATA]
+.chk_arg2:
+    cmp qword [r12 + PF_ARGC], 2
+    jb .chk_state
+    cmp dword [r12 + PF_ARGS + VAL_SIZE + VAL_TYPE], JVT_FN
+    jne .chk_state
+    mov r9d, [r12 + PF_ARGS + VAL_SIZE + VAL_DATA]
+    jmp .chk_state
+.is_catch_args:
+    cmp qword [r12 + PF_ARGC], 1
+    jb .chk_state
+    cmp dword [r12 + PF_ARGS + VAL_TYPE], JVT_FN
+    jne .chk_state
+    mov r9d, [r12 + PF_ARGS + VAL_DATA]
+
+.chk_state:
+    mov eax, [r12 + PF_OBJ + VAL_DATA]
+    imul rcx, rax, HOBJ_SIZE
+    mov edx, [rbx + VM_OBJS_OFF + rcx + HOBJ_FLAGS]
+    test edx, OBJF_PENDING
+    jnz .attach_pending
+    test edx, OBJF_REJECTED
+    jnz .already_rej
+
+    ; Already fulfilled: extract resolved value into [rsp]
+    test edx, OBJF_SELF_RESOLVE
+    jz .unw_ok
+    push r8
+    mov rdi, rsp
+    add rdi, 8
+    lea rsi, [r12 + PF_OBJ]
+    call val_copy
+    pop r8
+    jmp .disp_ok
+.unw_ok:
+    push r8
+    mov rdi, rsp
+    add rdi, 8
+    call val_set_null
+    mov rdi, rbx
+    mov esi, [r12 + PF_OBJ + VAL_DATA]
+    lea rdx, [rel s_pv_key]
+    mov ecx, 3
+    lea r8, [rsp + 8]
+    call vm_hobj_get
+    pop r8
+.disp_ok:
+    test r8d, r8d
+    js .fwd_ok
+    mov rdi, rbx
+    mov esi, r8d
+    mov edx, r15d
+    mov rcx, rsp
+    xor r8d, r8d
+    call vm_enqueue_mt
+    jmp .done
+.fwd_ok:
+    mov rdi, rbx
+    mov esi, r15d
+    mov rdx, rsp
+    xor ecx, ecx
+    call vm_promise_settle
+    jmp .done
+
+.already_rej:
+    push r9
+    mov rdi, rsp
+    add rdi, 8
+    call val_set_null
+    mov rdi, rbx
+    mov esi, [r12 + PF_OBJ + VAL_DATA]
+    lea rdx, [rel s_dunder_err]
+    mov ecx, 5
+    lea r8, [rsp + 8]
+    call vm_hobj_get
+    pop r9
+    test r9d, r9d
+    js .fwd_err
+    mov rdi, rbx
+    mov esi, r9d
+    mov edx, r15d
+    mov rcx, rsp
+    mov r8d, 1
+    call vm_enqueue_mt
+    jmp .done
+.fwd_err:
+    mov rdi, rbx
+    mov esi, r15d
+    mov rdx, rsp
+    mov ecx, 1
+    call vm_promise_settle
+    jmp .done
+
+.attach_pending:
+    push r8
+    push r9
+    mov rdi, rbx
+    mov esi, [r12 + PF_OBJ + VAL_DATA]
+    lea rdx, [rel s_dunder_next_p]
+    mov ecx, 8
+    lea r8, [rsp + 16 + 24]
+    call vm_hobj_set
+    pop r9
+    pop r8
+    test r8d, r8d
+    js .att_err
+    push r9
+    mov dword [rsp + 8 + VAL_TYPE], JVT_FN
+    mov [rsp + 8 + VAL_DATA], r8
+    mov qword [rsp + 8 + VAL_LEN], 0
+    mov rdi, rbx
+    mov esi, [r12 + PF_OBJ + VAL_DATA]
+    lea rdx, [rel s_dunder_on_ok]
+    mov ecx, 7
+    lea r8, [rsp + 8]
+    call vm_hobj_set
+    pop r9
+.att_err:
+    test r9d, r9d
+    js .done
+    mov dword [rsp + VAL_TYPE], JVT_FN
+    mov [rsp + VAL_DATA], r9
+    mov qword [rsp + VAL_LEN], 0
+    mov rdi, rbx
+    mov esi, [r12 + PF_OBJ + VAL_DATA]
+    lea rdx, [rel s_dunder_on_err]
+    mov ecx, 8
+    mov r8, rsp
+    call vm_hobj_set
+
+.done:
+    add rsp, 48
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; vm_exec_promise_ns(rdi=vm, rsi=pf, rdx=out_val)
+; Handles Promise.resolve(v) and Promise.reject(e)
+vm_exec_promise_ns:
+    push rbx
+    push r12
+    push r13
+    sub rsp, 32
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov rdi, rsp
+    call val_set_null
+    cmp qword [r12 + PF_ARGC], 1
+    jb .chk_m
+    mov rdi, rsp
+    lea rsi, [r12 + PF_ARGS]
+    call val_copy
+.chk_m:
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_resolve]
+    mov ecx, 7
+    call str_eq
+    test eax, eax
+    jz .chk_rej
+    mov rdi, rbx
+    mov rsi, rsp
+    mov rdx, r13
+    call vm_promise_wrap
+    jmp .done
+.chk_rej:
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_reject]
+    mov ecx, 6
+    call str_eq
+    test eax, eax
+    jz .done
+    mov rdi, rbx
+    mov rsi, rsp
+    mov rdx, r13
+    call vm_promise_make_rejected
+.done:
+    add rsp, 32
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; vm_await_val(rdi=vm, rsi=val_inout)
+; Drains microtasks and unwraps Promise (throwing if rejected).
+vm_await_val:
+    push rbx
+    push r12
+    mov rbx, rdi
+    mov r12, rsi
+    mov rdi, rbx
+    call vm_drain_microtasks
+    cmp dword [r12 + VAL_TYPE], JVT_HOBJ
+    jne .done
+    mov eax, [r12 + VAL_DATA]
+    cmp eax, VM_MAX_OBJS
+    jae .done
+    imul rcx, rax, HOBJ_SIZE
+    mov edx, [rbx + VM_OBJS_OFF + rcx + HOBJ_FLAGS]
+    test edx, OBJF_PROMISE
+    jz .done
+    test edx, OBJF_REJECTED
+    jnz .rej
+    test edx, OBJF_SELF_RESOLVE
+    jnz .done
+    mov rdi, rbx
+    mov esi, eax
+    lea rdx, [rel s_pv_key]
+    mov ecx, 3
+    mov r8, r12
+    call vm_hobj_get
+    jmp .done
+.rej:
+    mov rdi, rbx
+    mov esi, eax
+    lea rdx, [rel s_dunder_err]
+    mov ecx, 5
+    lea r8, [rbx + VM_THROW_VAL]
+    call vm_hobj_get
+    mov dword [rbx + VM_ERROR], 2
+.done:
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; Phase 5 Built-in Constructor Dispatcher: vm_exec_p5_ctor(rdi=vm, rsi=pf, rdx=out_val)
+; ============================================================================
+vm_exec_p5_ctor:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 64
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov rax, [r12 + PF_OBJ + VAL_DATA]
+
+    cmp rax, OBJ_PROM_RESOLVE_FN
+    je .c_prom_res
+    cmp rax, OBJ_PROM_REJECT_FN
+    je .c_prom_rej
+    cmp rax, OBJ_PROMISE_CTOR
+    je .c_promise
+    cmp rax, OBJ_MAP_CTOR
+    je .c_map
+    cmp rax, OBJ_SET_CTOR
+    je .c_set
+    cmp rax, OBJ_ARRAYBUF_CTOR
+    je .c_arraybuf
+    cmp rax, OBJ_INT32ARRAY_CTOR
+    je .c_i32arr
+    cmp rax, OBJ_FLOAT64ARRAY_CT
+    je .c_f64arr
+    cmp rax, OBJ_REGEXP_CTOR
+    je .c_regexp
+    cmp rax, OBJ_URL_CTOR
+    je .c_url
+    cmp rax, OBJ_URLSP_CTOR
+    je .c_urlsp
+    cmp rax, OBJ_FORMDATA_CTOR
+    je .c_formdata
+    cmp rax, OBJ_MUTOBS_CTOR
+    je .c_mutobs
+    jmp .done
+
+.c_prom_res:
+    xor ecx, ecx
+    jmp .c_prom_settle
+.c_prom_rej:
+    mov ecx, 1
+.c_prom_settle:
+    push rcx
+    mov rdi, rsp
+    add rdi, 8
+    call val_set_null
+    cmp qword [r12 + PF_ARGC], 1
+    jb .cps_go
+    mov rdi, rsp
+    add rdi, 8
+    lea rsi, [r12 + PF_ARGS]
+    call val_copy
+.cps_go:
+    pop rcx
+    mov rdi, rbx
+    mov esi, [r12 + PF_OBJ + VAL_EXTRA]
+    mov rdx, rsp
+    call vm_promise_settle
+    jmp .done
+
+.c_promise:
+    ; new Promise((resolve, reject) => ...)
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .done
+    mov r14d, eax
+    imul rcx, r14, HOBJ_SIZE
+    or dword [rbx + VM_OBJS_OFF + rcx + HOBJ_FLAGS], OBJF_PROMISE | OBJF_PENDING
+    mov dword [r13 + VAL_TYPE], JVT_HOBJ
+    mov [r13 + VAL_DATA], r14
+    mov qword [r13 + VAL_LEN], 0
+    cmp qword [r12 + PF_ARGC], 1
+    jb .done
+    cmp dword [r12 + PF_ARGS + VAL_TYPE], JVT_FN
+    jne .done
+    ; Build [resolve_fn, reject_fn] args on stack [rsp..47]
+    mov dword [rsp + VAL_TYPE], JVT_OBJ
+    mov [rsp + VAL_EXTRA], r14d
+    mov qword [rsp + VAL_DATA], OBJ_PROM_RESOLVE_FN
+    mov qword [rsp + VAL_LEN], 0
+    mov dword [rsp + VAL_SIZE + VAL_TYPE], JVT_OBJ
+    mov [rsp + VAL_SIZE + VAL_EXTRA], r14d
+    mov qword [rsp + VAL_SIZE + VAL_DATA], OBJ_PROM_REJECT_FN
+    mov qword [rsp + VAL_SIZE + VAL_LEN], 0
+    sub rsp, 32
+    mov rdi, rbx
+    mov esi, [r12 + PF_ARGS + VAL_DATA]
+    lea rdx, [rsp + 32]
+    mov ecx, 2
+    mov r8, rsp
+    call js_call_fn
+    add rsp, 32
+    cmp dword [rbx + VM_ERROR], 2
+    jne .done
+    mov dword [rbx + VM_ERROR], 0
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [rbx + VM_THROW_VAL]
+    mov ecx, 1
+    call vm_promise_settle
+    jmp .done
+
+.c_map:
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .done
+    mov r14d, eax
+    mov rdi, rbx
+    mov esi, 8
+    call vm_harr_new
+    test eax, eax
+    js .done
+    mov r15d, eax
+    mov rdi, rbx
+    mov esi, 8
+    call vm_harr_new
+    test eax, eax
+    js .done
+    imul rcx, r14, HOBJ_SIZE
+    or dword [rbx + VM_OBJS_OFF + rcx + HOBJ_FLAGS], OBJF_MAP
+    mov [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA], r15
+    mov [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA2], rax
+    mov dword [r13 + VAL_TYPE], JVT_HOBJ
+    mov [r13 + VAL_DATA], r14
+    jmp .done
+
+.c_set:
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .done
+    mov r14d, eax
+    mov rdi, rbx
+    mov esi, 8
+    call vm_harr_new
+    test eax, eax
+    js .done
+    imul rcx, r14, HOBJ_SIZE
+    or dword [rbx + VM_OBJS_OFF + rcx + HOBJ_FLAGS], OBJF_SET
+    mov [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA], rax
+    mov dword [r13 + VAL_TYPE], JVT_HOBJ
+    mov [r13 + VAL_DATA], r14
+    jmp .done
+
+.c_arraybuf:
+    xor r14, r14
+    cmp qword [r12 + PF_ARGC], 1
+    jb .ab_alloc
+    lea rdi, [r12 + PF_ARGS]
+    call val_to_int
+    test rax, rax
+    js .ab_alloc
+    cmp rax, 16777216
+    ja .done
+    mov r14, rax
+.ab_alloc:
+    mov r15, r14
+    test r15, r15
+    jnz .ab_szok
+    mov r15d, 8
+.ab_szok:
+    cmp r15, 16384
+    ja .ab_mm
+    mov rdi, rbx
+    mov rsi, r15
+    call vm_arena_alloc
+    test rax, rax
+    jz .done
+    push rax
+    mov rdi, rax
+    mov rsi, r15
+    call mem_zero
+    pop rax
+    jmp .ab_obj
+.ab_mm:
+    mov rdi, rbx
+    mov rsi, r15
+    call vm_mmap_alloc
+    test rax, rax
+    jz .done
+.ab_obj:
+    mov r15, rax                ; buf ptr
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .done
+    imul rcx, rax, HOBJ_SIZE
+    or dword [rbx + VM_OBJS_OFF + rcx + HOBJ_FLAGS], OBJF_ARRAYBUF
+    mov [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA], r15
+    mov [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA2], r14
+    mov dword [r13 + VAL_TYPE], JVT_HOBJ
+    mov [r13 + VAL_DATA], rax
+    jmp .done
+
+.c_i32arr:
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    mov ecx, 1                  ; kind 1 = Int32Array
+    call vm_exec_typed_ctor
+    jmp .done
+
+.c_f64arr:
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    mov ecx, 2                  ; kind 2 = Float64Array
+    call vm_exec_typed_ctor
+    jmp .done
+
+.c_regexp:
+    ; new RegExp(pat, flags)
+    lea r14, [rel s_empty_str]
+    xor r15, r15
+    xor ecx, ecx                ; flags bitmask
+    cmp qword [r12 + PF_ARGC], 1
+    jb .crx_mk
+    mov rdi, rbx
+    lea rsi, [r12 + PF_ARGS]
+    lea rdx, [rsp]
+    lea rcx, [rsp + 8]
+    call val_to_str
+    mov r14, [rsp]
+    mov r15, [rsp + 8]
+    xor ecx, ecx
+    cmp qword [r12 + PF_ARGC], 2
+    jb .crx_mk
+    mov rdi, rbx
+    lea rsi, [r12 + PF_ARGS + VAL_SIZE]
+    lea rdx, [rsp + 16]
+    lea rcx, [rsp + 24]
+    call val_to_str
+    mov r8, [rsp + 16]
+    mov r9, [rsp + 24]
+    xor ecx, ecx
+    xor r10, r10
+.crx_fl:
+    cmp r10, r9
+    jae .crx_mk
+    mov al, [r8 + r10]
+    cmp al, 'i'
+    jne .crx_fg
+    or ecx, 1
+.crx_fg:
+    cmp al, 'g'
+    jne .crx_fn
+    or ecx, 2
+.crx_fn:
+    inc r10
+    jmp .crx_fl
+.crx_mk:
+    mov rdi, rbx
+    mov rsi, r14
+    mov rdx, r15
+    mov r8, r13
+    call vm_regexp_new
+    jmp .done
+
+.c_url:
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    call vm_exec_url_ctor
+    jmp .done
+
+.c_urlsp:
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    call vm_exec_urlsp_ctor
+    jmp .done
+
+.c_formdata:
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .done
+    mov r14d, eax
+    mov rdi, rbx
+    mov esi, 8
+    call vm_harr_new
+    test eax, eax
+    js .done
+    mov r15d, eax
+    mov rdi, rbx
+    mov esi, 8
+    call vm_harr_new
+    test eax, eax
+    js .done
+    imul rcx, r14, HOBJ_SIZE
+    or dword [rbx + VM_OBJS_OFF + rcx + HOBJ_FLAGS], OBJF_FORMDATA
+    mov [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA], r15
+    mov [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA2], rax
+    mov dword [r13 + VAL_TYPE], JVT_HOBJ
+    mov [r13 + VAL_DATA], r14
+    jmp .done
+
+.c_mutobs:
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .done
+    mov r14d, eax
+    mov r15d, -1
+    cmp qword [r12 + PF_ARGC], 1
+    jb .cmo_st
+    cmp dword [r12 + PF_ARGS + VAL_TYPE], JVT_FN
+    jne .cmo_st
+    mov r15d, [r12 + PF_ARGS + VAL_DATA]
+.cmo_st:
+    imul rcx, r14, HOBJ_SIZE
+    or dword [rbx + VM_OBJS_OFF + rcx + HOBJ_FLAGS], OBJF_MUTOBS
+    mov [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA], r15
+    mov qword [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA2], -1
+    mov dword [r13 + VAL_TYPE], JVT_HOBJ
+    mov [r13 + VAL_DATA], r14
+
+.done:
+    add rsp, 64
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; ES6 Classes, extends, new, this, super
+; ============================================================================
+
+; js_parse_class_stmt(rdi=vm)
+; Parses: class Name [extends Base] { constructor(...) { ... } method(...) { ... } }
+js_parse_class_stmt:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    ; [rsp..23]=tmp_val, [rsp+24]=name_ptr, [rsp+32]=name_len, [rsp+40]=cls_id, [rsp+48]=proto_id,
+    ; [rsp+56]=mname_ptr, [rsp+64]=mname_len, [rsp+72]=is_async
+    sub rsp, 88
+    mov rbx, rdi
+
+    mov rdi, rbx
+    call js_lex_next            ; consume 'class'
+    cmp dword [rbx + VM_TOK_KIND], TOK_IDENT
+    jne .bad
+    mov rax, [rbx + VM_TOK_PTR]
+    mov [rsp + 24], rax
+    mov rax, [rbx + VM_TOK_LEN]
+    mov [rsp + 32], rax
+    mov rdi, rbx
+    call js_lex_next
+
+    ; Allocate cls HOBJ & proto HOBJ (unless skipping)
+    mov dword [rsp + 40], -1
+    mov dword [rsp + 48], -1
+    cmp dword [rbx + VM_SKIPPING], 0
+    jne .chk_ext
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .done
+    mov [rsp + 40], eax
+    imul rcx, rax, HOBJ_SIZE
+    or dword [rbx + VM_OBJS_OFF + rcx + HOBJ_FLAGS], OBJF_CLASS
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .done
+    mov [rsp + 48], eax
+    ; cls.prototype = proto
+    mov dword [rsp + VAL_TYPE], JVT_HOBJ
+    mov [rsp + VAL_DATA], rax
+    mov qword [rsp + VAL_LEN], 0
+    mov rdi, rbx
+    mov esi, [rsp + 40]
+    lea rdx, [rel s_prototype]
+    mov ecx, 9
+    mov r8, rsp
+    call vm_hobj_set
+
+.chk_ext:
+    cmp dword [rbx + VM_TOK_KIND], KW_EXTENDS
+    jne .expect_lbrace
+    mov rdi, rbx
+    call js_lex_next
+    mov rdi, rbx
+    mov rsi, rsp
+    call js_parse_primary
+    cmp dword [rbx + VM_SKIPPING], 0
+    jne .expect_lbrace
+    cmp dword [rsp + VAL_TYPE], JVT_HOBJ
+    jne .expect_lbrace
+    ; cls.__super__ = Base
+    mov rdi, rbx
+    mov esi, [rsp + 40]
+    lea rdx, [rel s_dunder_super]
+    mov ecx, 9
+    mov r8, rsp
+    call vm_hobj_set
+    ; Link proto.__proto__ = Base.prototype
+    mov esi, [rsp + VAL_DATA]
+    mov rdi, rbx
+    lea rdx, [rel s_prototype]
+    mov ecx, 9
+    mov r8, rsp
+    call vm_hobj_get
+    test eax, eax
+    jz .expect_lbrace
+    mov rdi, rbx
+    mov esi, [rsp + 48]
+    lea rdx, [rel s_dunder_proto]
+    mov ecx, 9
+    mov r8, rsp
+    call vm_hobj_set
+
+.expect_lbrace:
+    mov rdi, rbx
+    mov esi, TOK_LBRACE
+    call js_expect
+    test eax, eax
+    jz .done
+
+.m_loop:
+    cmp dword [rbx + VM_ERROR], 0
+    jne .done
+    cmp dword [rbx + VM_TOK_KIND], TOK_RBRACE
+    je .m_end
+    cmp dword [rbx + VM_TOK_KIND], TOK_EOF
+    je .bad
+    cmp dword [rbx + VM_TOK_KIND], TOK_SEMI
+    jne .m_chk_async
+    mov rdi, rbx
+    call js_lex_next
+    jmp .m_loop
+
+.m_chk_async:
+    mov dword [rsp + 72], 0
+    cmp dword [rbx + VM_TOK_KIND], KW_ASYNC
+    jne .m_name
+    mov dword [rsp + 72], 1
+    mov rdi, rbx
+    call js_lex_next
+
+.m_name:
+    mov eax, [rbx + VM_TOK_KIND]
+    cmp eax, TOK_IDENT
+    je .m_got_name
+    cmp eax, KW_LET
+    jb .bad
+    cmp eax, KW_AWAIT
+    ja .bad
+.m_got_name:
+    mov rax, [rbx + VM_TOK_PTR]
+    mov [rsp + 56], rax
+    mov rax, [rbx + VM_TOK_LEN]
+    mov [rsp + 64], rax
+    mov rdi, rbx
+    call js_lex_next
+
+    ; Parse method as function literal starting at '('
+    mov rdi, rbx
+    mov rsi, rsp
+    xor edx, edx
+    call js_parse_func_lit
+    cmp dword [rbx + VM_ERROR], 0
+    jne .done
+    cmp dword [rbx + VM_SKIPPING], 0
+    jne .m_loop
+    cmp dword [rsp + VAL_TYPE], JVT_FN
+    jne .m_loop
+
+    cmp dword [rsp + 72], 0
+    je .m_store
+    mov eax, [rsp + VAL_DATA]
+    imul rax, FN_SIZE
+    or dword [rbx + VM_FUNCS_OFF + rax + FN_FLAGS], FN_FLAG_ASYNC
+
+.m_store:
+    ; Check if method name == "constructor"
+    mov rdi, [rsp + 56]
+    mov rsi, [rsp + 64]
+    lea rdx, [rel s_constructor]
+    mov ecx, 11
+    call str_eq
+    test eax, eax
+    jz .m_proto
+    mov rdi, rbx
+    mov esi, [rsp + 40]
+    lea rdx, [rel s_dunder_ctor]
+    mov ecx, 8
+    mov r8, rsp
+    call vm_hobj_set
+    jmp .m_loop
+.m_proto:
+    mov rdi, rbx
+    mov esi, [rsp + 48]
+    mov rdx, [rsp + 56]
+    mov rcx, [rsp + 64]
+    mov r8, rsp
+    call vm_hobj_set
+    jmp .m_loop
+
+.m_end:
+    mov rdi, rbx
+    call js_lex_next            ; consume '}'
+    cmp dword [rbx + VM_SKIPPING], 0
+    jne .done
+    ; Declare variable ClassName = cls_hobj
+    mov dword [rsp + VAL_TYPE], JVT_HOBJ
+    mov eax, [rsp + 40]
+    mov [rsp + VAL_DATA], rax
+    mov qword [rsp + VAL_LEN], 0
+    mov rdi, rbx
+    mov rsi, [rsp + 24]
+    mov rdx, [rsp + 32]
+    mov rcx, rsp
+    call vm_decl_var
+    jmp .done
+
+.bad:
+    mov rdi, rbx
+    lea rsi, [rel err_unexpected]
+    call vm_set_error
+.done:
+    add rsp, 88
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; vm_instantiate_class(rdi=vm, rsi=pf, rdx=out_val)
+vm_instantiate_class:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    ; [rsp..23]=saved_this, [rsp+24..47]=tmp_val, [rsp+48..71]=ctor_val, [rsp+72]=saved_ctor, [rsp+80]=inst_id
+    sub rsp, 96
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+
+    mov r14d, [r12 + PF_OBJ + VAL_DATA] ; cls_id
+    cmp r14d, VM_MAX_OBJS
+    jae .done
+    imul rax, r14, HOBJ_SIZE
+    test dword [rbx + VM_OBJS_OFF + rax + HOBJ_FLAGS], OBJF_CLASS
+    jz .done
+
+    ; Allocate instance HOBJ
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .done
+    mov r15d, eax               ; inst_id
+    mov [rsp + 80], eax
+
+    ; Link inst.__proto__ = cls.prototype
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [rel s_prototype]
+    mov ecx, 9
+    lea r8, [rsp + 24]
+    call vm_hobj_get
+    test eax, eax
+    jz .find_ctor
+    mov rdi, rbx
+    mov esi, r15d
+    lea rdx, [rel s_dunder_proto]
+    mov ecx, 9
+    lea r8, [rsp + 24]
+    call vm_hobj_set
+
+.find_ctor:
+    ; Walk cls -> __super__ chain to find __ctor__
+    mov eax, r14d
+    mov r9d, 8
+.fc_l:
+    push rax
+    push r9
+    mov rdi, rbx
+    mov esi, eax
+    lea rdx, [rel s_dunder_ctor]
+    mov ecx, 8
+    lea r8, [rsp + 16 + 48]
+    call vm_hobj_get
+    pop r9
+    pop rcx
+    test eax, eax
+    jnz .run_ctor
+    dec r9d
+    jz .ret_inst
+    push r9
+    mov rdi, rbx
+    mov esi, ecx
+    lea rdx, [rel s_dunder_super]
+    mov ecx, 9
+    lea r8, [rsp + 8 + 24]
+    call vm_hobj_get
+    pop r9
+    test eax, eax
+    jz .ret_inst
+    cmp dword [rsp + 24 + VAL_TYPE], JVT_HOBJ
+    jne .ret_inst
+    mov eax, [rsp + 24 + VAL_DATA]
+    jmp .fc_l
+
+.run_ctor:
+    cmp dword [rsp + 48 + VAL_TYPE], JVT_FN
+    jne .ret_inst
+    ; Save VM_THIS_VAL & VM_CUR_CTOR
+    mov rdi, rsp
+    lea rsi, [rbx + VM_THIS_VAL]
+    call val_copy
+    mov eax, [rbx + VM_CUR_CTOR]
+    mov [rsp + 72], eax
+
+    ; Bind this = inst, VM_CUR_CTOR = cls_id (ecx)
+    mov dword [rbx + VM_THIS_VAL + VAL_TYPE], JVT_HOBJ
+    mov [rbx + VM_THIS_VAL + VAL_DATA], r15
+    mov qword [rbx + VM_THIS_VAL + VAL_LEN], 0
+    mov [rbx + VM_CUR_CTOR], ecx
+
+    mov rdi, rbx
+    mov esi, [rsp + 48 + VAL_DATA]
+    lea rdx, [r12 + PF_ARGS]
+    mov ecx, [r12 + PF_ARGC]
+    lea r8, [rsp + 24]
+    call js_call_fn
+
+    ; Restore VM_THIS_VAL & VM_CUR_CTOR
+    lea rdi, [rbx + VM_THIS_VAL]
+    mov rsi, rsp
+    call val_copy
+    mov eax, [rsp + 72]
+    mov [rbx + VM_CUR_CTOR], eax
+
+.ret_inst:
+    mov dword [r13 + VAL_TYPE], JVT_HOBJ
+    mov eax, [rsp + 80]
+    mov [r13 + VAL_DATA], rax
+    mov qword [r13 + VAL_LEN], 0
+
+.done:
+    add rsp, 96
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; vm_instantiate_fn(rdi=vm, rsi=pf, rdx=out_val)
+; Handles `new Fn(args...)` for classic function constructors!
+vm_instantiate_fn:
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub rsp, 56                 ; [rsp..23]=saved_this, [rsp+24..47]=ret_tmp
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .done
+    mov r14d, eax
+
+    mov rdi, rsp
+    lea rsi, [rbx + VM_THIS_VAL]
+    call val_copy
+    mov dword [rbx + VM_THIS_VAL + VAL_TYPE], JVT_HOBJ
+    mov [rbx + VM_THIS_VAL + VAL_DATA], r14
+    mov qword [rbx + VM_THIS_VAL + VAL_LEN], 0
+
+    mov rdi, rbx
+    mov esi, [r12 + PF_OBJ + VAL_DATA]
+    lea rdx, [r12 + PF_ARGS]
+    mov ecx, [r12 + PF_ARGC]
+    lea r8, [rsp + 24]
+    call js_call_fn
+
+    lea rdi, [rbx + VM_THIS_VAL]
+    mov rsi, rsp
+    call val_copy
+
+    cmp dword [rsp + 24 + VAL_TYPE], JVT_HOBJ
+    je .ret_explicit
+    mov dword [r13 + VAL_TYPE], JVT_HOBJ
+    mov [r13 + VAL_DATA], r14
+    mov qword [r13 + VAL_LEN], 0
+    jmp .done
+.ret_explicit:
+    mov rdi, r13
+    lea rsi, [rsp + 24]
+    call val_copy
+.done:
+    add rsp, 56
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; vm_call_super(rdi=vm, rsi=out_val)
+; Handles `super(args...)` and `super.method(args...)`!
+vm_call_super:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    ; [rsp..191]=args[8], [rsp+192..215]=tmp1, [rsp+216..239]=tmp2, [rsp+240]=argc, [rsp+248]=saved_ctor
+    sub rsp, 264
+    mov rbx, rdi
+    mov r12, rsi
+    mov rdi, r12
+    call val_set_null
+
+    mov rdi, rbx
+    call js_lex_next            ; consume 'super'
+
+    ; Look up parent class from VM_CUR_CTOR.__super__
+    mov r13d, -1                ; super_cls_id
+    mov eax, [rbx + VM_CUR_CTOR]
+    test eax, eax
+    js .parse_kind
+    mov rdi, rbx
+    mov esi, eax
+    lea rdx, [rel s_dunder_super]
+    mov ecx, 9
+    lea r8, [rsp + 192]
+    call vm_hobj_get
+    test eax, eax
+    jz .parse_kind
+    cmp dword [rsp + 192 + VAL_TYPE], JVT_HOBJ
+    jne .parse_kind
+    mov r13d, [rsp + 192 + VAL_DATA]
+
+.parse_kind:
+    cmp dword [rbx + VM_TOK_KIND], TOK_LPAREN
+    je .super_ctor
+    cmp dword [rbx + VM_TOK_KIND], TOK_DOT
+    jne .done
+    ; super.method(args...)
+    mov rdi, rbx
+    call js_lex_next
+    mov r14, [rbx + VM_TOK_PTR]
+    mov r15, [rbx + VM_TOK_LEN]
+    mov rdi, rbx
+    call js_lex_next
+    cmp dword [rbx + VM_TOK_KIND], TOK_LPAREN
+    jne .done
+    call .parse_sargs
+    cmp dword [rbx + VM_SKIPPING], 0
+    jne .done
+    test r13d, r13d
+    js .done
+    ; Get super_cls.prototype -> method
+    mov rdi, rbx
+    mov esi, r13d
+    lea rdx, [rel s_prototype]
+    mov ecx, 9
+    lea r8, [rsp + 192]
+    call vm_hobj_get
+    test eax, eax
+    jz .done
+    mov rdi, rbx
+    mov esi, [rsp + 192 + VAL_DATA]
+    mov rdx, r14
+    mov rcx, r15
+    lea r8, [rsp + 216]
+    call vm_hobj_get
+    test eax, eax
+    jz .done
+    cmp dword [rsp + 216 + VAL_TYPE], JVT_FN
+    jne .done
+    mov eax, [rbx + VM_CUR_CTOR]
+    mov [rsp + 248], eax
+    mov [rbx + VM_CUR_CTOR], r13d
+    mov rdi, rbx
+    mov esi, [rsp + 216 + VAL_DATA]
+    mov rdx, rsp
+    mov ecx, [rsp + 240]
+    mov r8, r12
+    call js_call_fn
+    mov eax, [rsp + 248]
+    mov [rbx + VM_CUR_CTOR], eax
+    jmp .done
+
+.super_ctor:
+    call .parse_sargs
+    cmp dword [rbx + VM_SKIPPING], 0
+    jne .done
+    test r13d, r13d
+    js .done
+    mov rdi, rbx
+    mov esi, r13d
+    lea rdx, [rel s_dunder_ctor]
+    mov ecx, 8
+    lea r8, [rsp + 216]
+    call vm_hobj_get
+    test eax, eax
+    jz .done
+    cmp dword [rsp + 216 + VAL_TYPE], JVT_FN
+    jne .done
+    mov eax, [rbx + VM_CUR_CTOR]
+    mov [rsp + 248], eax
+    mov [rbx + VM_CUR_CTOR], r13d
+    mov rdi, rbx
+    mov esi, [rsp + 216 + VAL_DATA]
+    mov rdx, rsp
+    mov ecx, [rsp + 240]
+    mov r8, r12
+    call js_call_fn
+    mov eax, [rsp + 248]
+    mov [rbx + VM_CUR_CTOR], eax
+    jmp .done
+
+.parse_sargs:
+    mov rdi, rbx
+    call js_lex_next            ; consume '('
+    mov qword [rsp + 8 + 240], 0
+.psa_l:
+    cmp dword [rbx + VM_ERROR], 0
+    jne .psa_r
+    cmp dword [rbx + VM_TOK_KIND], TOK_RPAREN
+    je .psa_e
+    cmp dword [rbx + VM_TOK_KIND], TOK_EOF
+    je .psa_r
+    mov rax, [rsp + 8 + 240]
+    cmp rax, FN_MAX_PARAMS
+    jae .psa_skip
+    imul rcx, rax, VAL_SIZE
+    lea rsi, [rsp + 8 + rcx]
+    mov rdi, rbx
+    call js_parse_assign
+    inc qword [rsp + 8 + 240]
+    jmp .psa_c
+.psa_skip:
+    sub rsp, 24
+    mov rdi, rbx
+    mov rsi, rsp
+    call js_parse_assign
+    add rsp, 24
+.psa_c:
+    cmp dword [rbx + VM_TOK_KIND], TOK_COMMA
+    jne .psa_l
+    mov rdi, rbx
+    call js_lex_next
+    jmp .psa_l
+.psa_e:
+    mov rdi, rbx
+    call js_lex_next
+.psa_r:
+    ret
+
+.done:
+    add rsp, 264
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; ============================================================================
+; Map & Set Methods
+; ============================================================================
+
+; vm_exec_map_method(rdi=vm, rsi=pf, rdx=out_val, rcx=hobj_ptr)
+vm_exec_map_method:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 48
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx                ; HOBJ*
+    mov r15d, [r14 + HOBJ_EXTRA] ; keys arr_id
+    mov [rsp], r15d
+    mov eax, [r14 + HOBJ_EXTRA2] ; vals arr_id
+    mov [rsp + 4], eax
+
+    ; .set(k, v)
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_set]
+    mov ecx, 3
+    call str_eq
+    test eax, eax
+    jz .m_get
+    cmp qword [r12 + PF_ARGC], 2
+    jb .ret_self
+    ; Search existing key
+    mov eax, [rsp]
+    shl rax, 5
+    lea r8, [rbx + VM_ARRS_OFF + rax]
+    xor r9d, r9d
+.ms_find:
+    cmp r9d, [r8 + HARR_LEN]
+    jae .ms_add
+    imul rax, r9, VAL_SIZE
+    mov rdi, [r8 + HARR_DATA]
+    add rdi, rax
+    lea rsi, [r12 + PF_ARGS]
+    push r8
+    push r9
+    call vm_val_eq
+    pop r9
+    pop r8
+    test eax, eax
+    jnz .ms_upd
+    inc r9d
+    jmp .ms_find
+.ms_upd:
+    mov rdi, rbx
+    mov esi, [rsp + 4]
+    mov edx, r9d
+    lea rcx, [r12 + PF_ARGS + VAL_SIZE]
+    call vm_harr_set
+    jmp .ret_self
+.ms_add:
+    mov rdi, rbx
+    mov esi, [rsp]
+    lea rdx, [r12 + PF_ARGS]
+    call vm_harr_push
+    mov rdi, rbx
+    mov esi, [rsp + 4]
+    lea rdx, [r12 + PF_ARGS + VAL_SIZE]
+    call vm_harr_push
+.ret_self:
+    mov rdi, r13
+    lea rsi, [r12 + PF_OBJ]
+    call val_copy
+    jmp .done
+
+.m_get:
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_get]
+    mov ecx, 3
+    call str_eq
+    test eax, eax
+    jz .m_has
+    cmp qword [r12 + PF_ARGC], 1
+    jb .done
+    mov eax, [rsp]
+    shl rax, 5
+    lea r8, [rbx + VM_ARRS_OFF + rax]
+    xor r9d, r9d
+.mg_l:
+    cmp r9d, [r8 + HARR_LEN]
+    jae .done
+    imul rax, r9, VAL_SIZE
+    mov rdi, [r8 + HARR_DATA]
+    add rdi, rax
+    lea rsi, [r12 + PF_ARGS]
+    push r8
+    push r9
+    call vm_val_eq
+    pop r9
+    pop r8
+    test eax, eax
+    jnz .mg_hit
+    inc r9d
+    jmp .mg_l
+.mg_hit:
+    mov rdi, rbx
+    mov esi, [rsp + 4]
+    mov edx, r9d
+    mov rcx, r13
+    call vm_harr_get
+    jmp .done
+
+.m_has:
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_has]
+    mov ecx, 3
+    call str_eq
+    test eax, eax
+    jz .m_del
+    xor r10d, r10d
+    cmp qword [r12 + PF_ARGC], 1
+    jb .mh_ret
+    mov eax, [rsp]
+    shl rax, 5
+    lea r8, [rbx + VM_ARRS_OFF + rax]
+    xor r9d, r9d
+.mh_l:
+    cmp r9d, [r8 + HARR_LEN]
+    jae .mh_ret
+    imul rax, r9, VAL_SIZE
+    mov rdi, [r8 + HARR_DATA]
+    add rdi, rax
+    lea rsi, [r12 + PF_ARGS]
+    push r8
+    push r9
+    call vm_val_eq
+    pop r9
+    pop r8
+    test eax, eax
+    jnz .mh_yes
+    inc r9d
+    jmp .mh_l
+.mh_yes:
+    mov r10d, 1
+.mh_ret:
+    mov dword [r13 + VAL_TYPE], JVT_BOOL
+    mov [r13 + VAL_DATA], r10
+    jmp .done
+
+.m_del:
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_delete]
+    mov ecx, 6
+    call str_eq
+    test eax, eax
+    jz .m_clr
+    xor r10d, r10d
+    cmp qword [r12 + PF_ARGC], 1
+    jb .md_ret
+    mov eax, [rsp]
+    shl rax, 5
+    lea r8, [rbx + VM_ARRS_OFF + rax]
+    xor r9d, r9d
+.md_l:
+    cmp r9d, [r8 + HARR_LEN]
+    jae .md_ret
+    imul rax, r9, VAL_SIZE
+    mov rdi, [r8 + HARR_DATA]
+    add rdi, rax
+    lea rsi, [r12 + PF_ARGS]
+    push r8
+    push r9
+    call vm_val_eq
+    pop r9
+    pop r8
+    test eax, eax
+    jnz .md_rm
+    inc r9d
+    jmp .md_l
+.md_rm:
+    mov r10d, 1
+    ; Shift elements [r9+1..len-1] left by 1 in both keys & vals
+    mov ecx, [r8 + HARR_LEN]
+    dec ecx
+    mov [r8 + HARR_LEN], ecx
+    mov eax, [rsp + 4]
+    shl rax, 5
+    lea r11, [rbx + VM_ARRS_OFF + rax]
+    mov [r11 + HARR_LEN], ecx
+.md_sh:
+    cmp r9d, ecx
+    jae .md_ret
+    lea edx, [r9d + 1]
+    imul rax, r9, VAL_SIZE
+    imul r15, rdx, VAL_SIZE
+    push rcx
+    push r8
+    push r9
+    push r10
+    push r11
+    mov rdi, [r8 + HARR_DATA]
+    add rdi, rax
+    mov rsi, [r8 + HARR_DATA]
+    add rsi, r15
+    call val_copy
+    mov r11, [rsp]
+    mov r9, [rsp + 16]
+    lea edx, [r9d + 1]
+    imul rax, r9, VAL_SIZE
+    imul r15, rdx, VAL_SIZE
+    mov rdi, [r11 + HARR_DATA]
+    add rdi, rax
+    mov rsi, [r11 + HARR_DATA]
+    add rsi, r15
+    call val_copy
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rcx
+    inc r9d
+    jmp .md_sh
+.md_ret:
+    mov dword [r13 + VAL_TYPE], JVT_BOOL
+    mov [r13 + VAL_DATA], r10
+    jmp .done
+
+.m_clr:
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_clear]
+    mov ecx, 5
+    call str_eq
+    test eax, eax
+    jz .done
+    mov eax, [rsp]
+    shl rax, 5
+    mov dword [rbx + VM_ARRS_OFF + rax + HARR_LEN], 0
+    mov eax, [rsp + 4]
+    shl rax, 5
+    mov dword [rbx + VM_ARRS_OFF + rax + HARR_LEN], 0
+
+.done:
+    add rsp, 48
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; vm_exec_set_method(rdi=vm, rsi=pf, rdx=out_val, rcx=hobj_ptr)
+vm_exec_set_method:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14d, [rcx + HOBJ_EXTRA] ; items arr_id
+
+    ; .add(v)
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_add]
+    mov ecx, 3
+    call str_eq
+    test eax, eax
+    jz .s_has
+    cmp qword [r12 + PF_ARGC], 1
+    jb .ret_self
+    mov rax, r14
+    shl rax, 5
+    lea r8, [rbx + VM_ARRS_OFF + rax]
+    xor r9d, r9d
+.sa_l:
+    cmp r9d, [r8 + HARR_LEN]
+    jae .sa_push
+    imul rax, r9, VAL_SIZE
+    mov rdi, [r8 + HARR_DATA]
+    add rdi, rax
+    lea rsi, [r12 + PF_ARGS]
+    push r8
+    push r9
+    call vm_val_eq
+    pop r9
+    pop r8
+    test eax, eax
+    jnz .ret_self
+    inc r9d
+    jmp .sa_l
+.sa_push:
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [r12 + PF_ARGS]
+    call vm_harr_push
+.ret_self:
+    mov rdi, r13
+    lea rsi, [r12 + PF_OBJ]
+    call val_copy
+    jmp .done
+
+.s_has:
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_has]
+    mov ecx, 3
+    call str_eq
+    test eax, eax
+    jz .s_del
+    xor r10d, r10d
+    cmp qword [r12 + PF_ARGC], 1
+    jb .sh_ret
+    mov rax, r14
+    shl rax, 5
+    lea r8, [rbx + VM_ARRS_OFF + rax]
+    xor r9d, r9d
+.sh_l:
+    cmp r9d, [r8 + HARR_LEN]
+    jae .sh_ret
+    imul rax, r9, VAL_SIZE
+    mov rdi, [r8 + HARR_DATA]
+    add rdi, rax
+    lea rsi, [r12 + PF_ARGS]
+    push r8
+    push r9
+    call vm_val_eq
+    pop r9
+    pop r8
+    test eax, eax
+    jnz .sh_yes
+    inc r9d
+    jmp .sh_l
+.sh_yes:
+    mov r10d, 1
+.sh_ret:
+    mov dword [r13 + VAL_TYPE], JVT_BOOL
+    mov [r13 + VAL_DATA], r10
+    jmp .done
+
+.s_del:
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_delete]
+    mov ecx, 6
+    call str_eq
+    test eax, eax
+    jz .s_clr
+    xor r10d, r10d
+    cmp qword [r12 + PF_ARGC], 1
+    jb .sd_ret
+    mov rax, r14
+    shl rax, 5
+    lea r8, [rbx + VM_ARRS_OFF + rax]
+    xor r9d, r9d
+.sd_l:
+    cmp r9d, [r8 + HARR_LEN]
+    jae .sd_ret
+    imul rax, r9, VAL_SIZE
+    mov rdi, [r8 + HARR_DATA]
+    add rdi, rax
+    lea rsi, [r12 + PF_ARGS]
+    push r8
+    push r9
+    call vm_val_eq
+    pop r9
+    pop r8
+    test eax, eax
+    jnz .sd_rm
+    inc r9d
+    jmp .sd_l
+.sd_rm:
+    mov r10d, 1
+    mov ecx, [r8 + HARR_LEN]
+    dec ecx
+    mov [r8 + HARR_LEN], ecx
+.sd_sh:
+    cmp r9d, ecx
+    jae .sd_ret
+    lea edx, [r9d + 1]
+    imul rax, r9, VAL_SIZE
+    imul r15, rdx, VAL_SIZE
+    push rcx
+    push r8
+    push r9
+    push r10
+    mov rdi, [r8 + HARR_DATA]
+    add rdi, rax
+    mov rsi, [r8 + HARR_DATA]
+    add rsi, r15
+    call val_copy
+    pop r10
+    pop r9
+    pop r8
+    pop rcx
+    inc r9d
+    jmp .sd_sh
+.sd_ret:
+    mov dword [r13 + VAL_TYPE], JVT_BOOL
+    mov [r13 + VAL_DATA], r10
+    jmp .done
+
+.s_clr:
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_clear]
+    mov ecx, 5
+    call str_eq
+    test eax, eax
+    jz .done
+    mov rax, r14
+    shl rax, 5
+    mov dword [rbx + VM_ARRS_OFF + rax + HARR_LEN], 0
+
+.done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; Typed Arrays Constructor: vm_exec_typed_ctor(rdi=vm, rsi=pf, rdx=out_val, ecx=kind)
+; kind: 0=Uint8Array (1B), 1=Int32Array (4B), 2=Float64Array (8B)
+; Supports: (len), (ArrayBuffer[, byteOff, len]), (JVT_BYTES[, off, len]), (JVT_ARR)
+; ============================================================================
+vm_exec_typed_ctor:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14d, ecx               ; kind (0, 1, 2) -> shift = 0, 2, 3
+    cmp qword [r12 + PF_ARGC], 1
+    jb .done
+
+    ; Check ArrayBuffer argument
+    cmp dword [r12 + PF_ARGS + VAL_TYPE], JVT_HOBJ
+    jne .chk_bytes
+    mov eax, [r12 + PF_ARGS + VAL_DATA]
+    cmp eax, VM_MAX_OBJS
+    jae .done
+    imul rcx, rax, HOBJ_SIZE
+    test dword [rbx + VM_OBJS_OFF + rcx + HOBJ_FLAGS], OBJF_ARRAYBUF
+    jz .done
+    mov r8, [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA]   ; data ptr
+    mov r9, [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA2]  ; byteLength
+    jmp .view_buf
+
+.chk_bytes:
+    cmp dword [r12 + PF_ARGS + VAL_TYPE], JVT_BYTES
+    jne .chk_arr
+    mov r8, [r12 + PF_ARGS + VAL_DATA]
+    mov r9, [r12 + PF_ARGS + VAL_LEN]
+.view_buf:
+    xor r10, r10
+    cmp qword [r12 + PF_ARGC], 2
+    jb .vb_ok
+    push r8
+    push r9
+    lea rdi, [r12 + PF_ARGS + VAL_SIZE]
+    call val_to_int
+    pop r9
+    pop r8
+    mov r10, rax
+    test r10, r10
+    jns .vb_o
+    xor r10, r10
+.vb_o:
+    cmp r10, r9
+    cmova r10, r9
+    sub r9, r10
+    cmp qword [r12 + PF_ARGC], 3
+    jb .vb_ok
+    push r8
+    push r9
+    push r10
+    lea rdi, [r12 + PF_ARGS + VAL_SIZE * 2]
+    call val_to_int
+    pop r10
+    pop r9
+    pop r8
+    test rax, rax
+    js .vb_ok
+    cmp r14d, 1
+    jne .vb_sh2
+    shl rax, 2
+    jmp .vb_lchk
+.vb_sh2:
+    cmp r14d, 2
+    jne .vb_lchk
+    shl rax, 3
+.vb_lchk:
+    cmp rax, r9
+    cmovb r9, rax
+.vb_ok:
+    mov dword [r13 + VAL_TYPE], JVT_BYTES
+    mov [r13 + VAL_EXTRA], r14d
+    lea rax, [r8 + r10]
+    mov [r13 + VAL_DATA], rax
+    mov [r13 + VAL_LEN], r9
+    jmp .done
+
+.chk_arr:
+    cmp dword [r12 + PF_ARGS + VAL_TYPE], JVT_ARR
+    jne .from_len
+    mov eax, [r12 + PF_ARGS + VAL_DATA]
+    cmp eax, VM_MAX_ARRS
+    jae .done
+    shl rax, 5
+    mov r15d, [rbx + VM_ARRS_OFF + rax + HARR_LEN] ; elem count
+    mov r8, r15
+    cmp r14d, 1
+    jne .fa_sh2
+    shl r8, 2
+    jmp .fa_alloc
+.fa_sh2:
+    cmp r14d, 2
+    jne .fa_alloc
+    shl r8, 3
+.fa_alloc:
+    mov rsi, r8
+    test rsi, rsi
+    jnz .fa_szok
+    mov esi, 8
+.fa_szok:
+    push r8
+    mov rdi, rbx
+    call vm_arena_alloc
+    pop r8
+    test rax, rax
+    jz .done
+    mov r9, rax                 ; dst ptr
+    mov eax, [r12 + PF_ARGS + VAL_DATA]
+    shl rax, 5
+    mov r10, [rbx + VM_ARRS_OFF + rax + HARR_DATA]
+    xor r11d, r11d
+.fa_cp:
+    cmp r11d, r15d
+    jae .fa_ret
+    imul rcx, r11, VAL_SIZE
+    lea rdi, [r10 + rcx]
+    push r8
+    push r9
+    push r10
+    push r11
+    cmp r14d, 2
+    je .fa_f64
+    call val_to_int
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    cmp r14d, 1
+    je .fa_i32
+    mov [r9 + r11], al
+    jmp .fa_n
+.fa_i32:
+    mov [r9 + r11 * 4], eax
+    jmp .fa_n
+.fa_f64:
+    call val_to_f64
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    movsd [r9 + r11 * 8], xmm0
+.fa_n:
+    inc r11d
+    jmp .fa_cp
+.fa_ret:
+    mov dword [r13 + VAL_TYPE], JVT_BYTES
+    mov [r13 + VAL_EXTRA], r14d
+    mov [r13 + VAL_DATA], r9
+    mov [r13 + VAL_LEN], r8
+    jmp .done
+
+.from_len:
+    lea rdi, [r12 + PF_ARGS]
+    call val_to_int
+    cmp rax, 1
+    jl .done
+    cmp r14d, 1
+    jne .fl_sh2
+    shl rax, 2
+    jmp .fl_cap
+.fl_sh2:
+    cmp r14d, 2
+    jne .fl_cap
+    shl rax, 3
+.fl_cap:
+    cmp rax, 16777216
+    ja .done
+    mov r15, rax                ; byteLength
+    cmp r15, 16384
+    ja .fl_mm
+    mov rdi, rbx
+    mov rsi, r15
+    call vm_arena_alloc
+    test rax, rax
+    jz .done
+    push rax
+    mov rdi, rax
+    mov rsi, r15
+    call mem_zero
+    pop rax
+    jmp .fl_ret
+.fl_mm:
+    mov rdi, rbx
+    mov rsi, r15
+    call vm_mmap_alloc
+    test rax, rax
+    jz .done
+.fl_ret:
+    mov dword [r13 + VAL_TYPE], JVT_BYTES
+    mov [r13 + VAL_EXTRA], r14d
+    mov [r13 + VAL_DATA], rax
+    mov [r13 + VAL_LEN], r15
+
+.done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; RegExp Integration (wired directly to src/js/regex.asm)
+; ============================================================================
+
+; vm_regexp_new(rdi=vm, rsi=pat_ptr, rdx=pat_len, ecx=flags_mask, r8=out_val)
+vm_regexp_new:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 48
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14d, ecx
+    mov r15, r8
+
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    call vm_arena_strdup
+    mov [rsp + 24], rax         ; dup pat ptr
+
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .done
+    mov [rsp + 32], eax         ; obj_id
+    imul rcx, rax, HOBJ_SIZE
+    or dword [rbx + VM_OBJS_OFF + rcx + HOBJ_FLAGS], OBJF_REGEXP
+    mov [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA], r14
+
+    ; Set .source = pat
+    mov dword [rsp + VAL_TYPE], JVT_STR
+    mov rax, [rsp + 24]
+    mov [rsp + VAL_DATA], rax
+    mov [rsp + VAL_LEN], r13
+    mov rdi, rbx
+    mov esi, [rsp + 32]
+    lea rdx, [rel s_source]
+    mov ecx, 6
+    mov r8, rsp
+    call vm_hobj_set
+
+    ; Build flags string ("", "i", "g", "gi")
+    xor ecx, ecx
+    test r14d, 2
+    jz .rf_i
+    mov byte [rsp + 40 + rcx], 'g'
+    inc ecx
+.rf_i:
+    test r14d, 1
+    jz .rf_set
+    mov byte [rsp + 40 + rcx], 'i'
+    inc ecx
+.rf_set:
+    mov byte [rsp + 40 + rcx], 0
+    push rcx
+    mov rdi, rbx
+    lea rsi, [rsp + 8 + 40]
+    mov rdx, rcx
+    call vm_arena_strdup
+    pop rcx
+    mov dword [rsp + VAL_TYPE], JVT_STR
+    mov [rsp + VAL_DATA], rax
+    mov [rsp + VAL_LEN], rcx
+    mov rdi, rbx
+    mov esi, [rsp + 32]
+    lea rdx, [rel s_flags]
+    mov ecx, 5
+    mov r8, rsp
+    call vm_hobj_set
+
+    mov dword [r15 + VAL_TYPE], JVT_HOBJ
+    mov eax, [rsp + 32]
+    mov [r15 + VAL_DATA], rax
+    mov qword [r15 + VAL_LEN], 0
+
+.done:
+    add rsp, 48
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; vm_exec_regexp_method(rdi=vm, rsi=pf, rdx=out_val, rcx=hobj_ptr)
+vm_exec_regexp_method:
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub rsp, 48                 ; [rsp..23]=src_val, [rsp+24]=sp, [rsp+32]=sl
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_test]
+    mov ecx, 4
+    call str_eq
+    test eax, eax
+    jz .done
+
+    ; Get .source
+    mov rdi, rbx
+    mov esi, [r12 + PF_OBJ + VAL_DATA]
+    lea rdx, [rel s_source]
+    mov ecx, 6
+    mov r8, rsp
+    call vm_hobj_get
+    test eax, eax
+    jz .ret_false
+
+    lea rax, [rel s_empty_str]
+    mov [rsp + 24], rax
+    mov qword [rsp + 32], 0
+    cmp qword [r12 + PF_ARGC], 1
+    jb .call_rt
+    mov rdi, rbx
+    lea rsi, [r12 + PF_ARGS]
+    lea rdx, [rsp + 24]
+    lea rcx, [rsp + 32]
+    call val_to_str
+.call_rt:
+    mov rdi, [rsp + VAL_DATA]
+    mov esi, [rsp + VAL_LEN]
+    mov rdx, [r14 + HOBJ_EXTRA]
+    mov rcx, [rsp + 24]
+    mov r8d, [rsp + 32]
+    call regex_test
+    mov dword [r13 + VAL_TYPE], JVT_BOOL
+    mov [r13 + VAL_DATA], rax
+    jmp .done
+.ret_false:
+    mov dword [r13 + VAL_TYPE], JVT_BOOL
+    mov qword [r13 + VAL_DATA], 0
+.done:
+    add rsp, 48
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; vm_str_match(rdi=vm, rsi=pf, rdx=out_val)
+vm_str_match:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    ; [rsp..23]=pat_val, [rsp+24..55]=starts[8], [rsp+56..87]=ends[8],
+    ; [rsp+88]=flags, [rsp+96]=st_out, [rsp+100]=en_out, [rsp+104]=arr_id, [rsp+112]=off
+    sub rsp, 128
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    cmp qword [r12 + PF_ARGC], 1
+    jb .done
+
+    ; Extract pattern & flags from RegExp HOBJ or string
+    mov qword [rsp + 88], 0
+    cmp dword [r12 + PF_ARGS + VAL_TYPE], JVT_HOBJ
+    jne .pat_str
+    mov eax, [r12 + PF_ARGS + VAL_DATA]
+    cmp eax, VM_MAX_OBJS
+    jae .done
+    imul rcx, rax, HOBJ_SIZE
+    test dword [rbx + VM_OBJS_OFF + rcx + HOBJ_FLAGS], OBJF_REGEXP
+    jz .pat_str
+    mov rdx, [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA]
+    mov [rsp + 88], rdx
+    mov rdi, rbx
+    mov esi, eax
+    lea rdx, [rel s_source]
+    mov ecx, 6
+    mov r8, rsp
+    call vm_hobj_get
+    jmp .do_match
+.pat_str:
+    mov rdi, rbx
+    lea rsi, [r12 + PF_ARGS]
+    lea rdx, [rsp + VAL_DATA]
+    lea rcx, [rsp + VAL_LEN]
+    call val_to_str
+
+.do_match:
+    test qword [rsp + 88], 2    ; global flag 'g'?
+    jnz .global_match
+
+    ; Single match with captures
+    lea rax, [rsp + 100]
+    push rax
+    mov rdi, [rsp + 8 + VAL_DATA]
+    mov esi, [rsp + 8 + VAL_LEN]
+    mov rdx, [rsp + 8 + 88]
+    mov rcx, [r12 + PF_OBJ + VAL_DATA]
+    mov r8d, [r12 + PF_OBJ + VAL_LEN]
+    lea r9, [rsp + 8 + 96]
+    call regex_find
+    add rsp, 8
+    test eax, eax
+    jz .done                    ; returns null on no match!
+
+    lea rdi, [rsp + 24]
+    lea rsi, [rsp + 56]
+    call regex_get_captures
+    mov r14d, eax               ; grp_cnt
+    mov rdi, rbx
+    mov esi, r14d
+    call vm_harr_new
+    test eax, eax
+    js .done
+    mov [rsp + 104], eax
+    mov dword [r13 + VAL_TYPE], JVT_ARR
+    mov [r13 + VAL_DATA], rax
+
+    xor r15d, r15d
+.cap_l:
+    cmp r15d, r14d
+    jae .done
+    mov eax, [rsp + 24 + r15*4] ; start
+    mov ecx, [rsp + 56 + r15*4] ; end
+    sub rsp, 32
+    mov rdi, rsp
+    call val_set_null
+    test eax, eax
+    js .cap_push
+    cmp ecx, eax
+    jb .cap_push
+    sub ecx, eax
+    mov rsi, [r12 + PF_OBJ + VAL_DATA]
+    add rsi, rax
+    mov edx, ecx
+    push rcx
+    mov rdi, rbx
+    call vm_arena_strdup
+    pop rcx
+    mov dword [rsp + VAL_TYPE], JVT_STR
+    mov [rsp + VAL_DATA], rax
+    mov [rsp + VAL_LEN], rcx
+.cap_push:
+    mov rdi, rbx
+    mov esi, [rsp + 32 + 104]
+    mov rdx, rsp
+    call vm_harr_push
+    add rsp, 32
+    inc r15d
+    jmp .cap_l
+
+.global_match:
+    mov dword [rsp + 104], -1   ; arr_id (allocated on first match)
+    mov qword [rsp + 112], 0    ; off = 0
+.gm_l:
+    mov r14, [rsp + 112]
+    cmp r14, [r12 + PF_OBJ + VAL_LEN]
+    ja .gm_done
+    lea rax, [rsp + 100]
+    push rax
+    mov rdi, [rsp + 8 + VAL_DATA]
+    mov esi, [rsp + 8 + VAL_LEN]
+    mov rdx, [rsp + 8 + 88]
+    mov rcx, [r12 + PF_OBJ + VAL_DATA]
+    add rcx, r14
+    mov r8, [r12 + PF_OBJ + VAL_LEN]
+    sub r8, r14
+    lea r9, [rsp + 8 + 96]
+    call regex_find
+    add rsp, 8
+    test eax, eax
+    jz .gm_done
+    cmp dword [rsp + 104], 0
+    jge .gm_have_arr
+    mov rdi, rbx
+    mov esi, 8
+    call vm_harr_new
+    test eax, eax
+    js .done
+    mov [rsp + 104], eax
+    mov dword [r13 + VAL_TYPE], JVT_ARR
+    mov [r13 + VAL_DATA], rax
+.gm_have_arr:
+    mov eax, [rsp + 96]
+    mov ecx, [rsp + 100]
+    mov edx, ecx
+    sub edx, eax
+    mov rsi, [r12 + PF_OBJ + VAL_DATA]
+    add rsi, r14
+    add rsi, rax
+    push rcx
+    push rdx
+    mov rdi, rbx
+    call vm_arena_strdup
+    pop rdx
+    pop rcx
+    sub rsp, 32
+    mov dword [rsp + VAL_TYPE], JVT_STR
+    mov [rsp + VAL_DATA], rax
+    mov [rsp + VAL_LEN], rdx
+    mov rdi, rbx
+    mov esi, [rsp + 32 + 104]
+    mov rdx, rsp
+    call vm_harr_push
+    add rsp, 32
+    ; Advance off
+    mov eax, [rsp + 96]
+    mov ecx, [rsp + 100]
+    cmp ecx, eax
+    ja .gm_adv
+    inc ecx
+.gm_adv:
+    add [rsp + 112], rcx
+    jmp .gm_l
+.gm_done:
+
+.done:
+    add rsp, 128
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; vm_str_replace(rdi=vm, rsi=pf, rdx=out_val)
+vm_str_replace:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    ; [rsp..4095]=out_buf, [rsp+4096..4119]=pat_val, [rsp+4120]=repl_ptr, [rsp+4128]=repl_len, [rsp+4136]=flags
+    sub rsp, 4160
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+
+    ; Default: return original string
+    mov rdi, r13
+    lea rsi, [r12 + PF_OBJ]
+    call val_copy
+    cmp qword [r12 + PF_ARGC], 2
+    jb .done
+
+    ; Get replacement string
+    mov rdi, rbx
+    lea rsi, [r12 + PF_ARGS + VAL_SIZE]
+    lea rdx, [rsp + 4120]
+    lea rcx, [rsp + 4128]
+    call val_to_str
+
+    ; Check if arg0 is RegExp HOBJ
+    cmp dword [r12 + PF_ARGS + VAL_TYPE], JVT_HOBJ
+    jne .plain_replace
+    mov eax, [r12 + PF_ARGS + VAL_DATA]
+    cmp eax, VM_MAX_OBJS
+    jae .plain_replace
+    imul rcx, rax, HOBJ_SIZE
+    test dword [rbx + VM_OBJS_OFF + rcx + HOBJ_FLAGS], OBJF_REGEXP
+    jz .plain_replace
+    mov rdx, [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA]
+    mov [rsp + 4136], rdx
+    mov rdi, rbx
+    mov esi, eax
+    lea rdx, [rel s_source]
+    mov ecx, 6
+    lea r8, [rsp + 4096]
+    call vm_hobj_get
+
+    ; Call regex_replace(pat, pat_len, flags, str, str_len, repl_ptr, [rsp+8]=repl_len, [rsp+16]=out_buf, [rsp+24]=4096)
+    push 4096
+    lea rax, [rsp + 8]          ; out_buf
+    push rax
+    push qword [rsp + 16 + 4128] ; repl_len
+    mov rdi, [rsp + 24 + 4096 + VAL_DATA]
+    mov esi, [rsp + 24 + 4096 + VAL_LEN]
+    mov rdx, [rsp + 24 + 4136]
+    mov rcx, [r12 + PF_OBJ + VAL_DATA]
+    mov r8d, [r12 + PF_OBJ + VAL_LEN]
+    mov r9, [rsp + 24 + 4120]
+    call regex_replace
+    add rsp, 24
+    mov r14, rax                ; out_len
+    mov rdi, rbx
+    mov rsi, rsp
+    mov rdx, r14
+    call vm_arena_strdup
+    mov dword [r13 + VAL_TYPE], JVT_STR
+    mov [r13 + VAL_DATA], rax
+    mov [r13 + VAL_LEN], r14
+    jmp .done
+
+.plain_replace:
+    mov rdi, rbx
+    lea rsi, [r12 + PF_ARGS]
+    lea rdx, [rsp + 4096]       ; needle_ptr
+    lea rcx, [rsp + 4104]       ; needle_len
+    call val_to_str
+    mov rdi, [r12 + PF_OBJ + VAL_DATA]
+    mov rsi, [r12 + PF_OBJ + VAL_LEN]
+    mov rdx, [rsp + 4096]
+    mov rcx, [rsp + 4104]
+    call str_find_substr
+    test rax, rax
+    js .done
+    mov r14, rax                ; match pos
+    xor r15, r15                ; out_pos
+    ; Copy prefix [0..r14)
+    cmp r14, 4090
+    ja .done
+    mov rdi, rsp
+    mov rsi, [r12 + PF_OBJ + VAL_DATA]
+    mov rdx, r14
+    call mem_copy
+    add r15, r14
+    ; Copy repl
+    mov rdx, [rsp + 4128]
+    mov rcx, 4090
+    sub rcx, r15
+    cmp rdx, rcx
+    cmova rdx, rcx
+    lea rdi, [rsp + r15]
+    mov rsi, [rsp + 4120]
+    push rdx
+    call mem_copy
+    pop rdx
+    add r15, rdx
+    ; Copy tail [r14 + needle_len .. str_len)
+    mov rax, r14
+    add rax, [rsp + 4104]
+    mov rdx, [r12 + PF_OBJ + VAL_LEN]
+    cmp rax, rdx
+    jae .pr_fin
+    sub rdx, rax
+    mov rcx, 4090
+    sub rcx, r15
+    cmp rdx, rcx
+    cmova rdx, rcx
+    lea rdi, [rsp + r15]
+    mov rsi, [r12 + PF_OBJ + VAL_DATA]
+    add rsi, rax
+    push rdx
+    call mem_copy
+    pop rdx
+    add r15, rdx
+.pr_fin:
+    mov rdi, rbx
+    mov rsi, rsp
+    mov rdx, r15
+    call vm_arena_strdup
+    mov dword [r13 + VAL_TYPE], JVT_STR
+    mov [r13 + VAL_DATA], rax
+    mov [r13 + VAL_LEN], r15
+
+.done:
+    add rsp, 4160
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; ============================================================================
+; URL, URLSearchParams & FormData
+; ============================================================================
+
+; vm_urlsp_parse_into(rdi=vm, esi=keys_arr, edx=vals_arr, rcx=str_ptr, r8=str_len)
+vm_urlsp_parse_into:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 48                 ; [rsp..23]=kv_tmp, [rsp+24]=keys_arr, [rsp+28]=vals_arr
+    mov rbx, rdi
+    mov [rsp + 24], esi
+    mov [rsp + 28], edx
+    mov r12, rcx
+    mov r13, r8
+    test r13, r13
+    jz .done
+    cmp byte [r12], '?'
+    jne .loop
+    inc r12
+    dec r13
+
+.loop:
+    test r13, r13
+    jz .done
+    ; Find '&' or end
+    xor r14, r14
+.find_amp:
+    cmp r14, r13
+    jae .got_pair
+    cmp byte [r12 + r14], '&'
+    je .got_pair
+    inc r14
+    jmp .find_amp
+.got_pair:
+    test r14, r14
+    jz .next_pair
+    ; Find '=' inside [r12 .. r12+r14)
+    xor r15, r15
+.find_eq:
+    cmp r15, r14
+    jae .no_eq
+    cmp byte [r12 + r15], '='
+    je .has_eq
+    inc r15
+    jmp .find_eq
+.has_eq:
+    ; key = [r12, r15], val = [r12+r15+1, r14-r15-1]
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r15
+    call vm_arena_strdup
+    mov dword [rsp + VAL_TYPE], JVT_STR
+    mov [rsp + VAL_DATA], rax
+    mov [rsp + VAL_LEN], r15
+    mov rdi, rbx
+    mov esi, [rsp + 24]
+    mov rdx, rsp
+    call vm_harr_push
+
+    lea rsi, [r12 + r15 + 1]
+    mov rdx, r14
+    sub rdx, r15
+    dec rdx
+    push rdx
+    mov rdi, rbx
+    call vm_arena_strdup
+    pop rdx
+    mov dword [rsp + VAL_TYPE], JVT_STR
+    mov [rsp + VAL_DATA], rax
+    mov [rsp + VAL_LEN], rdx
+    mov rdi, rbx
+    mov esi, [rsp + 28]
+    mov rdx, rsp
+    call vm_harr_push
+    jmp .next_pair
+
+.no_eq:
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r14
+    call vm_arena_strdup
+    mov dword [rsp + VAL_TYPE], JVT_STR
+    mov [rsp + VAL_DATA], rax
+    mov [rsp + VAL_LEN], r14
+    mov rdi, rbx
+    mov esi, [rsp + 24]
+    mov rdx, rsp
+    call vm_harr_push
+    mov dword [rsp + VAL_TYPE], JVT_STR
+    lea rax, [rel s_empty_str]
+    mov [rsp + VAL_DATA], rax
+    mov qword [rsp + VAL_LEN], 0
+    mov rdi, rbx
+    mov esi, [rsp + 28]
+    mov rdx, rsp
+    call vm_harr_push
+
+.next_pair:
+    add r12, r14
+    sub r13, r14
+    test r13, r13
+    jz .done
+    inc r12                     ; skip '&'
+    dec r13
+    jmp .loop
+
+.done:
+    add rsp, 48
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; vm_exec_urlsp_ctor(rdi=vm, rsi=pf, rdx=out_val)
+vm_exec_urlsp_ctor:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 32
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .done
+    mov r14d, eax
+    mov rdi, rbx
+    mov esi, 8
+    call vm_harr_new
+    test eax, eax
+    js .done
+    mov r15d, eax
+    mov rdi, rbx
+    mov esi, 8
+    call vm_harr_new
+    test eax, eax
+    js .done
+    mov [rsp + 16], eax
+    imul rcx, r14, HOBJ_SIZE
+    or dword [rbx + VM_OBJS_OFF + rcx + HOBJ_FLAGS], OBJF_URLSP
+    mov [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA], r15
+    mov [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA2], rax
+    mov dword [r13 + VAL_TYPE], JVT_HOBJ
+    mov [r13 + VAL_DATA], r14
+    mov qword [r13 + VAL_LEN], 0
+
+    cmp qword [r12 + PF_ARGC], 1
+    jb .done
+    mov rdi, rbx
+    lea rsi, [r12 + PF_ARGS]
+    lea rdx, [rsp]
+    lea rcx, [rsp + 8]
+    call val_to_str
+    mov rdi, rbx
+    mov esi, r15d
+    mov edx, [rsp + 16]
+    mov rcx, [rsp]
+    mov r8, [rsp + 8]
+    call vm_urlsp_parse_into
+
+.done:
+    add rsp, 32
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; vm_exec_url_ctor(rdi=vm, rsi=pf, rdx=out_val)
+; Parses scheme://hostname[:port]/pathname?search into HOBJ properties + searchParams!
+vm_exec_url_ctor:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    ; [rsp..23]=val_tmp, [rsp+24]=url_ptr, [rsp+32]=url_len, [rsp+40]=obj_id, [rsp+48]=sp_ptr, [rsp+56]=sp_len
+    sub rsp, 64
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .done
+    mov [rsp + 40], eax
+    imul rcx, rax, HOBJ_SIZE
+    or dword [rbx + VM_OBJS_OFF + rcx + HOBJ_FLAGS], OBJF_URL
+    mov dword [r13 + VAL_TYPE], JVT_HOBJ
+    mov [r13 + VAL_DATA], rax
+    mov qword [r13 + VAL_LEN], 0
+
+    lea rax, [rel s_empty_str]
+    mov [rsp + 24], rax
+    mov qword [rsp + 32], 0
+    mov [rsp + 48], rax
+    mov qword [rsp + 56], 0
+    cmp qword [r12 + PF_ARGC], 1
+    jb .mk_sp
+    mov rdi, rbx
+    lea rsi, [r12 + PF_ARGS]
+    lea rdx, [rsp + 24]
+    lea rcx, [rsp + 32]
+    call val_to_str
+
+    ; Set .href
+    mov rdi, rbx
+    mov rsi, [rsp + 24]
+    mov rdx, [rsp + 32]
+    call vm_arena_strdup
+    mov dword [rsp + VAL_TYPE], JVT_STR
+    mov [rsp + VAL_DATA], rax
+    mov rcx, [rsp + 32]
+    mov [rsp + VAL_LEN], rcx
+    mov rdi, rbx
+    mov esi, [rsp + 40]
+    lea rdx, [rel s_href]
+    mov ecx, 4
+    mov r8, rsp
+    call vm_hobj_set
+
+    ; Parse protocol (up to ':' inclusive)
+    mov r14, [rsp + 24]         ; cur
+    mov r15, [rsp + 32]         ; rem
+    xor rcx, rcx
+.find_col:
+    cmp rcx, r15
+    jae .no_proto
+    cmp byte [r14 + rcx], ':'
+    je .got_proto
+    inc rcx
+    jmp .find_col
+.got_proto:
+    inc rcx                     ; include ':'
+    push rcx
+    mov rdi, rbx
+    mov rsi, r14
+    mov rdx, rcx
+    call vm_arena_strdup
+    pop rcx
+    mov dword [rsp + VAL_TYPE], JVT_STR
+    mov [rsp + VAL_DATA], rax
+    mov [rsp + VAL_LEN], rcx
+    push rcx
+    mov rdi, rbx
+    mov esi, [rsp + 48]
+    lea rdx, [rel s_protocol]
+    mov ecx, 8
+    lea r8, [rsp + 8]
+    call vm_hobj_set
+    pop rcx
+    add r14, rcx
+    sub r15, rcx
+    ; Skip '//'
+    cmp r15, 2
+    jb .no_proto
+    cmp byte [r14], '/'
+    jne .no_proto
+    cmp byte [r14 + 1], '/'
+    jne .no_proto
+    add r14, 2
+    sub r15, 2
+.no_proto:
+    ; Parse hostname (up to ':', '/', '?', '#', or end)
+    xor rcx, rcx
+.find_host:
+    cmp rcx, r15
+    jae .got_host
+    mov al, [r14 + rcx]
+    cmp al, ':'
+    je .got_host
+    cmp al, '/'
+    je .got_host
+    cmp al, '?'
+    je .got_host
+    cmp al, '#'
+    je .got_host
+    inc rcx
+    jmp .find_host
+.got_host:
+    push rcx
+    mov rdi, rbx
+    mov rsi, r14
+    mov rdx, rcx
+    call vm_arena_strdup
+    pop rcx
+    mov dword [rsp + VAL_TYPE], JVT_STR
+    mov [rsp + VAL_DATA], rax
+    mov [rsp + VAL_LEN], rcx
+    push rcx
+    mov rdi, rbx
+    mov esi, [rsp + 48]
+    lea rdx, [rel s_hostname]
+    mov ecx, 8
+    lea r8, [rsp + 8]
+    call vm_hobj_set
+    pop rcx
+    add r14, rcx
+    sub r15, rcx
+    ; Skip optional :port
+    test r15, r15
+    jz .set_def_path
+    cmp byte [r14], ':'
+    jne .parse_path
+.skip_port:
+    test r15, r15
+    jz .set_def_path
+    mov al, [r14]
+    cmp al, '/'
+    je .parse_path
+    cmp al, '?'
+    je .parse_path
+    cmp al, '#'
+    je .parse_path
+    inc r14
+    dec r15
+    jmp .skip_port
+
+.parse_path:
+    xor rcx, rcx
+.find_path:
+    cmp rcx, r15
+    jae .got_path
+    mov al, [r14 + rcx]
+    cmp al, '?'
+    je .got_path
+    cmp al, '#'
+    je .got_path
+    inc rcx
+    jmp .find_path
+.got_path:
+    test rcx, rcx
+    jz .set_def_path
+    push rcx
+    mov rdi, rbx
+    mov rsi, r14
+    mov rdx, rcx
+    call vm_arena_strdup
+    pop rcx
+    mov dword [rsp + VAL_TYPE], JVT_STR
+    mov [rsp + VAL_DATA], rax
+    mov [rsp + VAL_LEN], rcx
+    push rcx
+    mov rdi, rbx
+    mov esi, [rsp + 48]
+    lea rdx, [rel s_pathname]
+    mov ecx, 8
+    lea r8, [rsp + 8]
+    call vm_hobj_set
+    pop rcx
+    add r14, rcx
+    sub r15, rcx
+    jmp .parse_search
+
+.set_def_path:
+    mov dword [rsp + VAL_TYPE], JVT_STR
+    lea rax, [rel s_slash_root]
+    mov [rsp + VAL_DATA], rax
+    mov qword [rsp + VAL_LEN], 1
+    mov rdi, rbx
+    mov esi, [rsp + 40]
+    lea rdx, [rel s_pathname]
+    mov ecx, 8
+    mov r8, rsp
+    call vm_hobj_set
+
+.parse_search:
+    test r15, r15
+    jz .set_empty_search
+    cmp byte [r14], '?'
+    jne .set_empty_search
+    xor rcx, rcx
+.find_q:
+    cmp rcx, r15
+    jae .got_q
+    cmp byte [r14 + rcx], '#'
+    je .got_q
+    inc rcx
+    jmp .find_q
+.got_q:
+    mov [rsp + 48], r14
+    mov [rsp + 56], rcx
+    push rcx
+    mov rdi, rbx
+    mov rsi, r14
+    mov rdx, rcx
+    call vm_arena_strdup
+    pop rcx
+    mov dword [rsp + VAL_TYPE], JVT_STR
+    mov [rsp + VAL_DATA], rax
+    mov [rsp + VAL_LEN], rcx
+    mov rdi, rbx
+    mov esi, [rsp + 40]
+    lea rdx, [rel s_search]
+    mov ecx, 6
+    mov r8, rsp
+    call vm_hobj_set
+    jmp .mk_sp
+
+.set_empty_search:
+    mov dword [rsp + VAL_TYPE], JVT_STR
+    lea rax, [rel s_empty_str]
+    mov [rsp + VAL_DATA], rax
+    mov qword [rsp + VAL_LEN], 0
+    mov rdi, rbx
+    mov esi, [rsp + 40]
+    lea rdx, [rel s_search]
+    mov ecx, 6
+    mov r8, rsp
+    call vm_hobj_set
+
+.mk_sp:
+    ; Create searchParams HOBJ (OBJF_URLSP)
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .done
+    mov r14d, eax
+    mov rdi, rbx
+    mov esi, 8
+    call vm_harr_new
+    test eax, eax
+    js .done
+    mov r15d, eax
+    mov rdi, rbx
+    mov esi, 8
+    call vm_harr_new
+    test eax, eax
+    js .done
+    push rax
+    imul rcx, r14, HOBJ_SIZE
+    or dword [rbx + VM_OBJS_OFF + rcx + HOBJ_FLAGS], OBJF_URLSP
+    mov [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA], r15
+    mov [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA2], rax
+    pop rdx
+    mov rdi, rbx
+    mov esi, r15d
+    mov rcx, [rsp + 48]
+    mov r8, [rsp + 56]
+    call vm_urlsp_parse_into
+
+    mov dword [rsp + VAL_TYPE], JVT_HOBJ
+    mov [rsp + VAL_DATA], r14
+    mov qword [rsp + VAL_LEN], 0
+    mov rdi, rbx
+    mov esi, [rsp + 40]
+    lea rdx, [rel s_searchParams]
+    mov ecx, 12
+    mov r8, rsp
+    call vm_hobj_set
+
+.done:
+    add rsp, 64
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; vm_exec_urlsp_method(rdi=vm, rsi=pf, rdx=out_val, rcx=hobj_ptr)
+; Supports: get, set, append, has, delete, toString
+vm_exec_urlsp_method:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 1088               ; [rsp..1023]=str_buf, [rsp+1024..]=kv locals
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14d, [rcx + HOBJ_EXTRA]   ; keys arr
+    mov r15d, [rcx + HOBJ_EXTRA2]  ; vals arr
+
+    ; .toString()
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_toString]
+    mov ecx, 8
+    call str_eq
+    test eax, eax
+    jz .usp_append
+    xor r8, r8                  ; out_pos
+    mov rax, r14
+    shl rax, 5
+    lea r9, [rbx + VM_ARRS_OFF + rax]
+    mov rax, r15
+    shl rax, 5
+    lea r10, [rbx + VM_ARRS_OFF + rax]
+    xor r11d, r11d
+.ts_l:
+    cmp r11d, [r9 + HARR_LEN]
+    jae .ts_fin
+    test r11d, r11d
+    jz .ts_k
+    cmp r8, 1020
+    jae .ts_fin
+    mov byte [rsp + r8], '&'
+    inc r8
+.ts_k:
+    imul rax, r11, VAL_SIZE
+    mov rsi, [r9 + HARR_DATA]
+    mov rdx, [rsi + rax + VAL_LEN]
+    mov rsi, [rsi + rax + VAL_DATA]
+    mov rcx, 1018
+    sub rcx, r8
+    cmp rdx, rcx
+    cmova rdx, rcx
+    push r8
+    push r9
+    push r10
+    push r11
+    push rdx
+    lea rdi, [rsp + 40 + r8]
+    call mem_copy
+    pop rdx
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    add r8, rdx
+    mov byte [rsp + r8], '='
+    inc r8
+    imul rax, r11, VAL_SIZE
+    mov rsi, [r10 + HARR_DATA]
+    mov rdx, [rsi + rax + VAL_LEN]
+    mov rsi, [rsi + rax + VAL_DATA]
+    mov rcx, 1020
+    sub rcx, r8
+    cmp rdx, rcx
+    cmova rdx, rcx
+    push r8
+    push r9
+    push r10
+    push r11
+    push rdx
+    lea rdi, [rsp + 40 + r8]
+    call mem_copy
+    pop rdx
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    add r8, rdx
+    inc r11d
+    jmp .ts_l
+.ts_fin:
+    mov rdi, rbx
+    mov rsi, rsp
+    mov rdx, r8
+    push r8
+    call vm_arena_strdup
+    pop r8
+    mov dword [r13 + VAL_TYPE], JVT_STR
+    mov [r13 + VAL_DATA], rax
+    mov [r13 + VAL_LEN], r8
+    jmp .done
+
+.usp_append:
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_append]
+    mov ecx, 6
+    call str_eq
+    test eax, eax
+    jz .usp_map
+    cmp qword [r12 + PF_ARGC], 2
+    jb .done
+    ; Convert both args to string and push
+    mov rdi, rbx
+    lea rsi, [r12 + PF_ARGS]
+    lea rdx, [rsp + 1024]
+    lea rcx, [rsp + 1032]
+    call val_to_str
+    mov rdi, rbx
+    mov rsi, [rsp + 1024]
+    mov rdx, [rsp + 1032]
+    call vm_arena_strdup
+    mov dword [rsp + 1040 + VAL_TYPE], JVT_STR
+    mov [rsp + 1040 + VAL_DATA], rax
+    mov rax, [rsp + 1032]
+    mov [rsp + 1040 + VAL_LEN], rax
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [rsp + 1040]
+    call vm_harr_push
+
+    mov rdi, rbx
+    lea rsi, [r12 + PF_ARGS + VAL_SIZE]
+    lea rdx, [rsp + 1024]
+    lea rcx, [rsp + 1032]
+    call val_to_str
+    mov rdi, rbx
+    mov rsi, [rsp + 1024]
+    mov rdx, [rsp + 1032]
+    call vm_arena_strdup
+    mov dword [rsp + 1040 + VAL_TYPE], JVT_STR
+    mov [rsp + 1040 + VAL_DATA], rax
+    mov rax, [rsp + 1032]
+    mov [rsp + 1040 + VAL_LEN], rax
+    mov rdi, rbx
+    mov esi, r15d
+    lea rdx, [rsp + 1040]
+    call vm_harr_push
+    jmp .done
+
+.usp_map:
+    ; Delegate .get / .set / .has / .delete directly to vm_exec_map_method!
+    mov eax, [r12 + PF_OBJ + VAL_DATA]
+    imul rax, HOBJ_SIZE
+    lea rcx, [rbx + VM_OBJS_OFF + rax]
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    call vm_exec_map_method
+
+.done:
+    add rsp, 1088
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; vm_exec_formdata_method(rdi=vm, rsi=pf, rdx=out_val, rcx=hobj_ptr)
+; Reuses URLSearchParams/Map logic: .append, .set, .get, .has, .delete
+vm_exec_formdata_method:
+    jmp vm_exec_urlsp_method
+
+; ============================================================================
+; MutationObserver & ShadowDOM
+; ============================================================================
+
+; vm_exec_mutobs_method(rdi=vm, rsi=pf, rdx=out_val, rcx=hobj_ptr)
+vm_exec_mutobs_method:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_observe]
+    mov ecx, 7
+    call str_eq
+    test eax, eax
+    jz .mo_disc
+    cmp qword [r12 + PF_ARGC], 1
+    jb .done
+    cmp dword [r12 + PF_ARGS + VAL_TYPE], JVT_NODE
+    jne .done
+    ; Claim an observer slot in VM_OBS_OFF
+    xor ecx, ecx
+.find_slot:
+    cmp ecx, VM_OBS_CAP
+    jae .done
+    mov rax, rcx
+    shl rax, 4
+    cmp dword [rbx + VM_OBS_OFF + rax + OBS_ACTIVE], 0
+    je .claim
+    inc ecx
+    jmp .find_slot
+.claim:
+    mov dword [rbx + VM_OBS_OFF + rax + OBS_ACTIVE], 1
+    mov edx, [r12 + PF_ARGS + VAL_DATA]
+    mov [rbx + VM_OBS_OFF + rax + OBS_TARGET], edx
+    mov edx, [r14 + HOBJ_EXTRA]
+    mov [rbx + VM_OBS_OFF + rax + OBS_CB_FN], edx
+    mov edx, [r12 + PF_OBJ + VAL_DATA]
+    mov [rbx + VM_OBS_OFF + rax + OBS_OBJ_ID], edx
+    mov [r14 + HOBJ_EXTRA2], rcx
+    jmp .done
+
+.mo_disc:
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_disconnect]
+    mov ecx, 10
+    call str_eq
+    test eax, eax
+    jz .done
+    mov edx, [r12 + PF_OBJ + VAL_DATA]
+    xor ecx, ecx
+.disc_l:
+    cmp ecx, VM_OBS_CAP
+    jae .done
+    mov rax, rcx
+    shl rax, 4
+    cmp [rbx + VM_OBS_OFF + rax + OBS_OBJ_ID], edx
+    jne .disc_n
+    mov dword [rbx + VM_OBS_OFF + rax + OBS_ACTIVE], 0
+.disc_n:
+    inc ecx
+    jmp .disc_l
+
+.done:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; vm_notify_mutation(rdi=vm, esi=node_idx, rdx=type_str, ecx=type_len)
+vm_notify_mutation:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 48                 ; [rsp..23]=rec_val, [rsp+24..47]=arr_val
+    mov rbx, rdi
+    mov r12d, esi
+    mov r13, rdx
+    mov r14d, ecx
+
+    xor r15d, r15d
+.loop:
+    cmp r15d, VM_OBS_CAP
+    jae .done
+    mov rax, r15
+    shl rax, 4
+    cmp dword [rbx + VM_OBS_OFF + rax + OBS_ACTIVE], 0
+    je .next
+    mov ecx, [rbx + VM_OBS_OFF + rax + OBS_TARGET]
+    cmp ecx, r12d
+    je .fire
+    ; Also fire if target is immediate parent of mutated node
+    mov r8, [rbx + VM_DOC]
+    mov r9, [r8 + DOC_NODES_PTR]
+    movsxd r10, r12d
+    shl r10, 7
+    cmp [r9 + r10 + NODE_PARENT], ecx
+    jne .next
+.fire:
+    ; Build MutationRecord { type: type_str, target: node } inside 1-element array
+    push rax
+    mov rdi, rbx
+    call vm_hobj_new
+    pop rdx
+    test eax, eax
+    js .next
+    push rdx
+    push rax
+    mov dword [rsp + 16 + VAL_TYPE], JVT_STR
+    mov [rsp + 16 + VAL_DATA], r13
+    mov [rsp + 16 + VAL_LEN], r14
+    mov rdi, rbx
+    mov esi, eax
+    lea rdx, [rel s_type]
+    mov ecx, 4
+    lea r8, [rsp + 16]
+    call vm_hobj_set
+    mov eax, [rsp]
+    mov dword [rsp + 16 + VAL_TYPE], JVT_NODE
+    mov [rsp + 16 + VAL_DATA], r12
+    mov qword [rsp + 16 + VAL_LEN], 0
+    mov rdi, rbx
+    mov esi, eax
+    lea rdx, [rel s_target]
+    mov ecx, 6
+    lea r8, [rsp + 16]
+    call vm_hobj_set
+
+    mov rdi, rbx
+    mov esi, 4
+    call vm_harr_new
+    pop rcx                     ; rec obj_id
+    pop rdx                     ; obs offset
+    test eax, eax
+    js .next
+    push rdx
+    push rax
+    mov dword [rsp + 16 + VAL_TYPE], JVT_HOBJ
+    mov [rsp + 16 + VAL_DATA], rcx
+    mov qword [rsp + 16 + VAL_LEN], 0
+    mov rdi, rbx
+    mov esi, eax
+    lea rdx, [rsp + 16]
+    call vm_harr_push
+    pop rax                     ; arr_id
+    pop rdx                     ; obs offset
+    mov dword [rsp + 24 + VAL_TYPE], JVT_ARR
+    mov [rsp + 24 + VAL_DATA], rax
+    mov qword [rsp + 24 + VAL_LEN], 0
+    mov esi, [rbx + VM_OBS_OFF + rdx + OBS_CB_FN]
+    test esi, esi
+    js .next
+    mov rdi, rbx
+    mov edx, -1
+    lea rcx, [rsp + 24]
+    xor r8d, r8d
+    call vm_enqueue_mt
+.next:
+    inc r15d
+    jmp .loop
+
+.done:
+    add rsp, 48
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; vm_attach_shadow(rdi=vm, esi=host_node_idx, rdx=out_val)
+vm_attach_shadow:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov r12d, esi
+    mov r13, rdx
+
+    ; Return existing shadowRoot if already attached
+    mov rdi, rbx
+    mov esi, r12d
+    call vm_get_shadow_root
+    test eax, eax
+    jns .ret_sr
+
+    mov rdi, [rbx + VM_DOC]
+    mov esi, NODE_ELEMENT
+    mov edx, TAG_DIV
+    call dom_create_node
+    test rax, rax
+    js .done
+    push rax
+    mov rdi, [rbx + VM_DOC]
+    mov esi, r12d
+    mov edx, eax
+    call dom_append_child
+    pop rax
+    ; Mark host node with NFLAG_HAS_SHADOW
+    mov r8, [rbx + VM_DOC]
+    mov r9, [r8 + DOC_NODES_PTR]
+    movsxd rcx, r12d
+    shl rcx, 7
+    or dword [r9 + rcx + NODE_FLAGS], NFLAG_HAS_SHADOW
+    mov dword [r8 + DOC_DIRTY], 1
+    ; Record binding in VM_SHADOW_OFF
+    mov ecx, [rbx + VM_SHADOW_CNT]
+    cmp ecx, VM_SHADOW_CAP
+    jae .ret_sr
+    inc dword [rbx + VM_SHADOW_CNT]
+    mov [rbx + VM_SHADOW_OFF + rcx*8 + SHD_HOST], r12d
+    mov [rbx + VM_SHADOW_OFF + rcx*8 + SHD_ROOT], eax
+.ret_sr:
+    mov dword [r13 + VAL_TYPE], JVT_NODE
+    mov [r13 + VAL_DATA], rax
+    mov qword [r13 + VAL_LEN], 0
+.done:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; vm_get_shadow_root(rdi=vm, esi=host_node_idx) -> eax = shadow_node_idx or -1
+vm_get_shadow_root:
+    xor ecx, ecx
+.l:
+    cmp ecx, [rdi + VM_SHADOW_CNT]
+    jae .miss
+    cmp [rdi + VM_SHADOW_OFF + rcx*8 + SHD_HOST], esi
+    je .hit
+    inc ecx
+    jmp .l
+.hit:
+    mov eax, [rdi + VM_SHADOW_OFF + rcx*8 + SHD_ROOT]
+    ret
+.miss:
+    mov eax, -1
+    ret
+
+; ============================================================================
+; SPA Array & Object Helpers: .map/.filter/.forEach, Object.*, Array.isArray
+; ============================================================================
+
+; vm_arr_hof(rdi=vm, rsi=pf, rdx=out_val, ecx=mode: 0=map, 1=filter, 2=forEach)
+vm_arr_hof:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    ; [rsp..47]=cb_args[2], [rsp+48..71]=cb_ret, [rsp+72]=res_arr_id, [rsp+76]=mode, [rsp+80]=src_arr_id
+    sub rsp, 96
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov [rsp + 76], ecx
+    mov eax, [r12 + PF_OBJ + VAL_DATA]
+    mov [rsp + 80], eax
+    cmp qword [r12 + PF_ARGC], 1
+    jb .done
+    cmp dword [r12 + PF_ARGS + VAL_TYPE], JVT_FN
+    jne .done
+    mov r14d, [r12 + PF_ARGS + VAL_DATA] ; cb fn_idx
+
+    mov dword [rsp + 72], -1
+    cmp dword [rsp + 76], 2
+    je .loop_init
+    mov rdi, rbx
+    mov esi, 8
+    call vm_harr_new
+    test eax, eax
+    js .done
+    mov [rsp + 72], eax
+    mov dword [r13 + VAL_TYPE], JVT_ARR
+    mov [r13 + VAL_DATA], rax
+
+.loop_init:
+    xor r15d, r15d
+.loop:
+    mov eax, [rsp + 80]
+    cmp eax, VM_MAX_ARRS
+    jae .done
+    shl rax, 5
+    cmp r15d, [rbx + VM_ARRS_OFF + rax + HARR_LEN]
+    jae .done
+    ; cb_args[0] = arr[i], cb_args[1] = i
+    mov rdi, rbx
+    mov esi, [rsp + 80]
+    mov edx, r15d
+    mov rcx, rsp
+    call vm_harr_get
+    mov dword [rsp + VAL_SIZE + VAL_TYPE], JVT_INT
+    mov [rsp + VAL_SIZE + VAL_DATA], r15
+    mov qword [rsp + VAL_SIZE + VAL_LEN], 0
+
+    mov rdi, rbx
+    mov esi, r14d
+    mov rdx, rsp
+    mov ecx, 2
+    lea r8, [rsp + 48]
+    call js_call_fn
+    cmp dword [rbx + VM_ERROR], 0
+    jne .done
+
+    mov eax, [rsp + 76]
+    test eax, eax
+    jz .do_map
+    cmp eax, 1
+    jne .next
+    ; filter: push original elem if truthy
+    lea rdi, [rsp + 48]
+    call val_is_truthy
+    test eax, eax
+    jz .next
+    mov rdi, rbx
+    mov esi, [rsp + 72]
+    mov rdx, rsp
+    call vm_harr_push
+    jmp .next
+.do_map:
+    mov rdi, rbx
+    mov esi, [rsp + 72]
+    lea rdx, [rsp + 48]
+    call vm_harr_push
+.next:
+    inc r15d
+    jmp .loop
+
+.done:
+    add rsp, 96
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; vm_exec_object_ns(rdi=vm, rsi=pf, rdx=out_val)
+; Supports Object.keys(obj), Object.assign(dst, src), Object.create(proto)
+vm_exec_object_ns:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 32
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+
+    ; Object.keys(obj)
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_keys]
+    mov ecx, 4
+    call str_eq
+    test eax, eax
+    jz .obj_assign
+    mov rdi, rbx
+    mov esi, 8
+    call vm_harr_new
+    test eax, eax
+    js .done
+    mov r14d, eax
+    mov dword [r13 + VAL_TYPE], JVT_ARR
+    mov [r13 + VAL_DATA], rax
+    cmp qword [r12 + PF_ARGC], 1
+    jb .done
+    cmp dword [r12 + PF_ARGS + VAL_TYPE], JVT_HOBJ
+    jne .done
+    mov eax, [r12 + PF_ARGS + VAL_DATA]
+    cmp eax, VM_MAX_OBJS
+    jae .done
+    imul rax, HOBJ_SIZE
+    lea r15, [rbx + VM_OBJS_OFF + rax]
+    xor ecx, ecx
+.ok_l:
+    cmp ecx, [r15 + HOBJ_PROP_COUNT]
+    jae .done
+    imul rax, rcx, PROP_SIZE
+    ; Skip internal __* keys
+    mov r8, [r15 + HOBJ_PROPS + rax + PROP_KEY_PTR]
+    mov r9, [r15 + HOBJ_PROPS + rax + PROP_KEY_LEN]
+    cmp r9, 2
+    jb .ok_push
+    cmp word [r8], '__'
+    je .ok_n
+.ok_push:
+    push rcx
+    mov dword [rsp + 8 + VAL_TYPE], JVT_STR
+    mov [rsp + 8 + VAL_DATA], r8
+    mov [rsp + 8 + VAL_LEN], r9
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [rsp + 8]
+    call vm_harr_push
+    pop rcx
+.ok_n:
+    inc ecx
+    jmp .ok_l
+
+.obj_assign:
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_assign]
+    mov ecx, 6
+    call str_eq
+    test eax, eax
+    jz .obj_create
+    cmp qword [r12 + PF_ARGC], 1
+    jb .done
+    mov rdi, r13
+    lea rsi, [r12 + PF_ARGS]
+    call val_copy
+    cmp dword [r12 + PF_ARGS + VAL_TYPE], JVT_HOBJ
+    jne .done
+    mov r14d, [r12 + PF_ARGS + VAL_DATA]
+    mov r15d, 1
+.oa_arg:
+    cmp r15, [r12 + PF_ARGC]
+    jae .done
+    imul rax, r15, VAL_SIZE
+    cmp dword [r12 + PF_ARGS + rax + VAL_TYPE], JVT_HOBJ
+    jne .oa_na
+    mov eax, [r12 + PF_ARGS + rax + VAL_DATA]
+    cmp eax, VM_MAX_OBJS
+    jae .oa_na
+    imul rax, HOBJ_SIZE
+    lea r8, [rbx + VM_OBJS_OFF + rax]
+    xor ecx, ecx
+.oa_p:
+    cmp ecx, [r8 + HOBJ_PROP_COUNT]
+    jae .oa_na
+    imul rdx, rcx, PROP_SIZE
+    push rcx
+    push r8
+    mov rdi, rbx
+    mov esi, r14d
+    mov r9, rdx
+    mov rdx, [r8 + HOBJ_PROPS + r9 + PROP_KEY_PTR]
+    mov rcx, [r8 + HOBJ_PROPS + r9 + PROP_KEY_LEN]
+    lea r8, [r8 + HOBJ_PROPS + r9 + PROP_VAL]
+    call vm_hobj_set
+    pop r8
+    pop rcx
+    inc ecx
+    jmp .oa_p
+.oa_na:
+    inc r15d
+    jmp .oa_arg
+
+.obj_create:
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_create]
+    mov ecx, 6
+    call str_eq
+    test eax, eax
+    jz .done
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .done
+    mov r14d, eax
+    mov dword [r13 + VAL_TYPE], JVT_HOBJ
+    mov [r13 + VAL_DATA], r14
+    cmp qword [r12 + PF_ARGC], 1
+    jb .done
+    cmp dword [r12 + PF_ARGS + VAL_TYPE], JVT_HOBJ
+    jne .done
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [rel s_dunder_proto]
+    mov ecx, 9
+    lea r8, [r12 + PF_ARGS]
+    call vm_hobj_set
+
+.done:
+    add rsp, 32
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; vm_exec_array_ns(rdi=vm, rsi=pf, rdx=out_val)
+; Supports Array.isArray(v)
+vm_exec_array_ns:
+    push r12
+    push r13
+    mov r12, rsi
+    mov r13, rdx
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_isArray]
+    mov ecx, 7
+    call str_eq
+    test eax, eax
+    jz .done
+    xor eax, eax
+    cmp qword [r12 + PF_ARGC], 1
+    jb .ret_b
+    cmp dword [r12 + PF_ARGS + VAL_TYPE], JVT_ARR
+    sete al
+.ret_b:
+    mov dword [r13 + VAL_TYPE], JVT_BOOL
+    mov [r13 + VAL_DATA], rax
+.done:
+    pop r13
+    pop r12
     ret

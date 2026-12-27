@@ -5,7 +5,7 @@
 %include "abi.inc"
 
 extern dom_get_attr, dom_tag_from_name, dom_node_matches_simple
-extern arena_strdup
+extern arena_strdup, mem_copy, mem_zero
 extern str_casecmp, str_eq_ci, dec_to_i64, hex_to_u64
 
 ; Reserved slot in DomDoc (bytes 136..255) tracking external stylesheet rules
@@ -18,7 +18,46 @@ extern str_casecmp, str_eq_ci, dec_to_i64, hex_to_u64
 %define RULE_DECL_PTR       16
 %define RULE_DECL_LEN       24
 %define RULE_ORDER          28
+%define RULE_PSEUDO         32      ; dword: 0=none, 1=::before, 2=::after
 %define RULE_SIZE           96
+
+; CSS3 Extended per-node properties (64 bytes each in .bss)
+%define CSS_EXT_MAX_NODES   4096
+%define CE_WIDTH            0       ; dword
+%define CE_HEIGHT           4       ; dword
+%define CE_BORDER_W         8       ; dword
+%define CE_Z_INDEX          12      ; dword (signed)
+%define CE_SHADOW_X         16      ; dword (signed)
+%define CE_SHADOW_Y         20      ; dword (signed)
+%define CE_SHADOW_BLUR      24      ; dword
+%define CE_SHADOW_COL       28      ; dword (ARGB)
+%define CE_TX               32      ; dword (signed)
+%define CE_TY               36      ; dword (signed)
+%define CE_BEFORE_PTR       40      ; qword
+%define CE_BEFORE_LEN       48      ; dword
+%define CE_AFTER_LEN        52      ; dword
+%define CE_AFTER_PTR        56      ; qword
+%define CE_SIZE             64
+
+; CSS Custom Properties (--var: val), up to 32 entries * 128 bytes
+%define CSS_MAX_VARS        32
+%define CVAR_NAME_LEN       0       ; dword
+%define CVAR_VAL_LEN        4       ; dword
+%define CVAR_NAME           8       ; 32 bytes
+%define CVAR_VAL            40      ; 88 bytes
+%define CVAR_SIZE           128
+
+section .bss
+align 8
+g_css_ext:          resb (CSS_EXT_MAX_NODES * CE_SIZE)
+g_css_vars:         resb (CSS_MAX_VARS * CVAR_SIZE)
+g_css_var_count:    resd 1
+g_css_cur_node:     resd 1
+g_css_cur_ext:      resq 1
+g_css_vp_width:     resd 1
+g_css_keyframes:    resd 1
+g_fontface_url_len: resd 1
+g_fontface_url:     resb 512
 
 section .rodata
 
@@ -65,6 +104,44 @@ cp_col_gap:         db "column-gap", 0
 cp_row_gap:         db "row-gap", 0
 cp_grid_cols:       db "grid-template-columns", 0
 cp_position:        db "position", 0
+cp_width:           db "width", 0
+cp_max_width:       db "max-width", 0
+cp_height:          db "height", 0
+cp_min_height:      db "min-height", 0
+cp_border_w:        db "border-width", 0
+cp_z_index:         db "z-index", 0
+cp_opacity:         db "opacity", 0
+cp_box_shadow:      db "box-shadow", 0
+cp_box_sizing:      db "box-sizing", 0
+cp_transform:       db "transform", 0
+cp_float:           db "float", 0
+cp_clear:           db "clear", 0
+cp_content:         db "content", 0
+
+; CSS3 keywords & at-rules
+cv_border_box:      db "border-box", 0
+cv_content_box:     db "content-box", 0
+cv_both:            db "both", 0
+cv_calc_lp:         db "calc(", 0
+cv_var_lp:          db "var(", 0
+cv_translate_lp:    db "translate(", 0
+cv_translatex_lp:   db "translatex(", 0
+cv_translatey_lp:   db "translatey(", 0
+cv_at_media:        db "@media", 0
+cv_at_fontface:     db "@font-face", 0
+cv_at_keyframes:    db "@keyframes", 0
+cv_max_width_c:     db "max-width", 0
+cv_min_width_c:     db "min-width", 0
+cv_prefers_cs:      db "prefers-color-scheme", 0
+cv_dark:            db "dark", 0
+cv_light:           db "light", 0
+cv_print:           db "print", 0
+cv_url_lp:          db "url(", 0
+cv_root:            db ":root", 0
+cv_before2:         db "::before", 0
+cv_before1:         db ":before", 0
+cv_after2:          db "::after", 0
+cv_after1:          db ":after", 0
 
 ; CSS keyword values
 cv_none:            db "none", 0
@@ -136,6 +213,9 @@ cn_gold:            db "gold", 0
 cn_indigo:          db "indigo", 0
 cn_coral:           db "coral", 0
 cn_crimson:         db "crimson", 0
+cn_aqua:            db "aqua", 0
+cn_lime:            db "lime", 0
+cn_fuchsia:         db "fuchsia", 0
 cn_transparent:     db "transparent", 0
 
 ; Color table entry (16 bytes): {qword name_ptr, dword argb, dword name_len}
@@ -195,13 +275,327 @@ named_colors:
     dd 0xFFFF7F50, 5
     dq cn_crimson
     dd 0xFFDC143C, 7
+    dq cn_aqua
+    dd 0xFF00FFFF, 4
+    dq cn_lime
+    dd 0xFF00FF00, 4
+    dq cn_fuchsia
+    dd 0xFFFF00FF, 7
     dq cn_transparent
     dd 0x00000000, 11
-%define NAMED_COLOR_COUNT 28
+%define NAMED_COLOR_COUNT 31
 
 section .text
 
 global css_apply_document, css_parse_inline_prop, css_parse_color, css_parse_external_sheet
+global css_get_ext, css_get_fontface_url
+
+; ============================================================================
+; css_get_ext(edi=node_idx) -> rax = CssExt* (or 0 if out of range)
+; ============================================================================
+css_get_ext:
+    test edi, edi
+    js .null
+    cmp edi, CSS_EXT_MAX_NODES
+    jae .null
+    movsxd rax, edi
+    shl rax, 6                  ; * CE_SIZE (64)
+    lea rcx, [rel g_css_ext]
+    add rax, rcx
+    ret
+.null:
+    xor eax, eax
+    ret
+
+; ============================================================================
+; css_get_fontface_url(rdi=out_ptr, rsi=out_len) -> eax = length (0 if none)
+; ============================================================================
+css_get_fontface_url:
+    mov eax, [rel g_fontface_url_len]
+    test eax, eax
+    jle .none
+    test rdi, rdi
+    jz .ret_len
+    cmp rsi, 2
+    jb .none
+    dec rsi                     ; leave room for NUL
+    mov ecx, eax
+    cmp rcx, rsi
+    jbe .cp
+    mov ecx, esi
+.cp:
+    push rcx
+    push rdi
+    lea rsi, [rel g_fontface_url]
+    mov edx, ecx
+    call mem_copy
+    pop rdi
+    pop rcx
+    mov byte [rdi + rcx], 0
+    mov eax, ecx
+    ret
+.ret_len:
+    ret
+.none:
+    xor eax, eax
+    ret
+
+; ============================================================================
+; Internal: css_set_var(rdi=name, rsi=name_len, rdx=val, rcx=val_len)
+; Stores or updates a CSS custom property (--foo: bar) in g_css_vars[32].
+; ============================================================================
+css_set_var:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12, rdi                ; name
+    mov r13, rsi                ; name_len
+    mov r14, rdx                ; val
+    mov r15, rcx                ; val_len
+    cmp r13, 31
+    jbe .nl_ok
+    mov r13, 31
+.nl_ok:
+    cmp r15, 87
+    jbe .vl_ok
+    mov r15, 87
+.vl_ok:
+    ; Search existing vars for update
+    xor ebx, ebx
+    mov r8d, [rel g_css_var_count]
+.find_loop:
+    cmp ebx, r8d
+    jae .add_new
+    imul rax, rbx, CVAR_SIZE
+    lea r9, [rel g_css_vars]
+    add r9, rax
+    cmp [r9 + CVAR_NAME_LEN], r13d
+    jne .f_next
+    push r8
+    push r9
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [r9 + CVAR_NAME]
+    mov rcx, r13
+    call str_eq_ci
+    pop r9
+    pop r8
+    test eax, eax
+    jnz .store_at_r9
+.f_next:
+    inc ebx
+    jmp .find_loop
+.add_new:
+    cmp r8d, CSS_MAX_VARS
+    jae .done
+    imul rax, r8, CVAR_SIZE
+    lea r9, [rel g_css_vars]
+    add r9, rax
+    inc dword [rel g_css_var_count]
+.store_at_r9:
+    mov [r9 + CVAR_NAME_LEN], r13d
+    mov [r9 + CVAR_VAL_LEN], r15d
+    push r9
+    lea rdi, [r9 + CVAR_NAME]
+    mov rsi, r12
+    mov rdx, r13
+    call mem_copy
+    pop r9
+    lea rdi, [r9 + CVAR_VAL]
+    mov rsi, r14
+    mov rdx, r15
+    call mem_copy
+.done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; Internal: css_lookup_var(rdi=name, rsi=name_len, rdx=out_val_ptr) -> eax = val_len (-1 miss)
+; ============================================================================
+css_lookup_var:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov r12, rdi
+    mov r13, rsi
+    mov r14, rdx
+    xor ebx, ebx
+.loop:
+    cmp ebx, [rel g_css_var_count]
+    jae .miss
+    imul rax, rbx, CVAR_SIZE
+    lea r9, [rel g_css_vars]
+    add r9, rax
+    cmp [r9 + CVAR_NAME_LEN], r13d
+    jne .next
+    push r9
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [r9 + CVAR_NAME]
+    mov rcx, r13
+    call str_eq_ci
+    pop r9
+    test eax, eax
+    jnz .hit
+.next:
+    inc ebx
+    jmp .loop
+.hit:
+    lea rax, [r9 + CVAR_VAL]
+    mov [r14], rax
+    mov eax, [r9 + CVAR_VAL_LEN]
+    jmp .ret
+.miss:
+    mov eax, -1
+.ret:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; Internal: css_expand_vars(rdi=src, rsi=src_len, rdx=dst, rcx=dst_cap) -> rax = out_len
+; Expands any var(--name[, fallback]) occurrences into dst.
+; ============================================================================
+css_expand_vars:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 24                 ; [rsp]=dst_cap, [rsp+8]=tmp_val_ptr
+    mov r12, rdi                ; src
+    mov r13, rsi                ; src_len
+    mov r14, rdx                ; dst
+    mov [rsp + 0], rcx          ; dst_cap
+    xor r15, r15                ; out_len = 0
+    xor rbx, rbx                ; i = 0
+
+.loop:
+    cmp rbx, r13
+    jae .done
+    ; Check for "var(" (4 chars remaining)
+    lea rax, [rbx + 4]
+    cmp rax, r13
+    ja .copy_byte
+    lea rdi, [r12 + rbx]
+    lea rsi, [rel cv_var_lp]
+    mov edx, 4
+    call str_casecmp
+    test rax, rax
+    jnz .copy_byte
+
+    ; Find matching ')'
+    lea r8, [rbx + 4]           ; inner_start
+    mov r9, r8
+.find_rp:
+    cmp r9, r13
+    jae .copy_byte
+    cmp byte [r12 + r9], ')'
+    je .got_rp
+    inc r9
+    jmp .find_rp
+.got_rp:
+    ; Split inner [r8..r9) on optional ',' for fallback
+    mov r10, r8
+.find_cm:
+    cmp r10, r9
+    jae .no_fb
+    cmp byte [r12 + r10], ','
+    je .has_fb
+    inc r10
+    jmp .find_cm
+.has_fb:
+    ; var name = trim([r8..r10)), fallback = trim([r10+1..r9))
+    push r9
+    push r10
+    lea rdi, [r12 + r8]
+    mov rsi, r10
+    sub rsi, r8
+    call trim_ws
+    mov rdi, rax
+    mov rsi, rdx
+    lea rdx, [rsp + 8 + 16]
+    call css_lookup_var
+    pop r10
+    pop r9
+    test eax, eax
+    jns .emit_var
+    ; Use fallback
+    lea rdi, [r12 + r10 + 1]
+    mov rsi, r9
+    sub rsi, r10
+    dec rsi
+    push r9
+    call trim_ws
+    pop r9
+    mov [rsp + 8], rax
+    mov eax, edx
+    jmp .emit_var
+.no_fb:
+    push r9
+    lea rdi, [r12 + r8]
+    mov rsi, r9
+    sub rsi, r8
+    call trim_ws
+    mov rdi, rax
+    mov rsi, rdx
+    lea rdx, [rsp + 8 + 8]
+    call css_lookup_var
+    pop r9
+    test eax, eax
+    js .skip_var
+
+.emit_var:
+    ; Copy eax bytes from [rsp+8] into dst + r15
+    mov rcx, [rsp + 0]
+    sub rcx, r15
+    cmp rax, rcx
+    jbe .ev_ok
+    mov rax, rcx
+.ev_ok:
+    test rax, rax
+    jz .skip_var
+    push r9
+    push rax
+    lea rdi, [r14 + r15]
+    mov rsi, [rsp + 8 + 16]
+    mov rdx, rax
+    call mem_copy
+    pop rax
+    pop r9
+    add r15, rax
+.skip_var:
+    lea rbx, [r9 + 1]
+    jmp .loop
+
+.copy_byte:
+    cmp r15, [rsp + 0]
+    jae .cb_inc
+    mov al, [r12 + rbx]
+    mov [r14 + r15], al
+    inc r15
+.cb_inc:
+    inc rbx
+    jmp .loop
+
+.done:
+    mov rax, r15
+    add rsp, 24
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
 
 ; ============================================================================
 ; Internal: trim_ws(rdi=ptr, rsi=len) -> rax=new_ptr, rdx=new_len
@@ -504,10 +898,10 @@ css_parse_color:
     ret
 
 ; ============================================================================
-; Internal: css_parse_length(rdi=ptr, rsi=len) -> eax = px (clamped 0..200)
-; Supports px, em (*16), rem (*16), fractional like 1.5em, bare numbers, auto (->0).
+; Internal: css_parse_atom_len(rdi=ptr, rsi=len) -> rax = signed px (unclamped)
+; Parses a single numeric length (px, em *16, rem *16, bare int/float).
 ; ============================================================================
-css_parse_length:
+css_parse_atom_len:
     push rbx
     push r12
     push r13
@@ -518,14 +912,13 @@ css_parse_length:
     test r13, r13
     jz .zero
 
-    ; Parse integer part
     mov rdi, r12
     mov rsi, r13
     mov rdx, rsp
     call dec_to_i64
     test rax, rax
     jz .zero
-    mov rbx, [rsp]              ; integer part
+    mov rbx, [rsp]              ; integer part (signed)
     mov rcx, rax                ; consumed
 
     ; Optional fractional digit (.d)
@@ -553,14 +946,13 @@ css_parse_length:
     jmp .skip_frac
 
 .chk_unit:
-    ; Check unit at r12 + rcx (len = r13 - rcx)
     mov rdx, r13
     sub rdx, rcx
     cmp rdx, 2
     je .chk_em
     cmp rdx, 3
     je .chk_rem
-    jmp .clamp
+    jmp .ret
 
 .chk_em:
     lea rdi, [r12 + rcx]
@@ -571,7 +963,7 @@ css_parse_length:
     pop r8
     test rax, rax
     jz .scale_em
-    jmp .clamp
+    jmp .ret
 
 .chk_rem:
     lea rdi, [r12 + rcx]
@@ -581,7 +973,7 @@ css_parse_length:
     call str_casecmp
     pop r8
     test rax, rax
-    jnz .clamp
+    jnz .ret
 
 .scale_em:
     imul rbx, 16
@@ -590,18 +982,14 @@ css_parse_length:
     xor edx, edx
     mov ecx, 10
     div ecx
-    add rbx, rax
-
-.clamp:
     test rbx, rbx
-    jns .c_max
-    xor ebx, ebx
-.c_max:
-    cmp rbx, 200
-    jbe .ret
-    mov ebx, 200
+    jns .em_add
+    sub rbx, rax
+    jmp .ret
+.em_add:
+    add rbx, rax
 .ret:
-    mov eax, ebx
+    mov rax, rbx
     add rsp, 16
     pop r13
     pop r12
@@ -613,6 +1001,206 @@ css_parse_length:
     pop r13
     pop r12
     pop rbx
+    ret
+
+; ============================================================================
+; Internal: css_parse_signed_length(rdi=ptr, rsi=len) -> rax = signed px
+; Supports calc(a + b), calc(a - b), calc(a * b), calc(a / b) and plain lengths!
+; ============================================================================
+css_parse_signed_length:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    call trim_ws
+    mov r12, rax
+    mov r13, rdx
+    test r13, r13
+    jz .zero
+
+    cmp r13, 6
+    jb .plain
+    mov rdi, r12
+    lea rsi, [rel cv_calc_lp]
+    mov edx, 5
+    call str_casecmp
+    test rax, rax
+    jnz .plain
+
+    ; Inside calc(...): strip "calc(" and trailing ')'
+    add r12, 5
+    sub r13, 5
+    cmp r13, 0
+    jle .zero
+    cmp byte [r12 + r13 - 1], ')'
+    jne .calc_go
+    dec r13
+.calc_go:
+    ; Parse first operand up to operator (+, -, *, /) preceded by whitespace or after digit/unit
+    xor r14, r14                ; pos = 0
+.c_ws1:
+    cmp r14, r13
+    jae .zero
+    cmp byte [r12 + r14], ' '
+    ja .c_op1
+    inc r14
+    jmp .c_ws1
+.c_op1:
+    mov r15, r14                ; tok1 start
+    ; Skip optional leading sign
+    cmp byte [r12 + r14], '-'
+    je .c_op1_inc
+    cmp byte [r12 + r14], '+'
+    jne .c_op1_scan
+.c_op1_inc:
+    inc r14
+.c_op1_scan:
+    cmp r14, r13
+    jae .c_eval1
+    movzx eax, byte [r12 + r14]
+    cmp al, ' '
+    jbe .c_eval1
+    cmp al, '+'
+    je .c_eval1
+    cmp al, '*'
+    je .c_eval1
+    cmp al, '/'
+    je .c_eval1
+    inc r14
+    jmp .c_op1_scan
+.c_eval1:
+    lea rdi, [r12 + r15]
+    mov rsi, r14
+    sub rsi, r15
+    call css_parse_atom_len
+    mov rbx, rax                ; acc = lhs
+
+.c_next_op:
+    ; Skip whitespace to find operator
+    cmp r14, r13
+    jae .ret_acc
+    cmp byte [r12 + r14], ' '
+    ja .c_got_op
+    inc r14
+    jmp .c_next_op
+.c_got_op:
+    movzx r8d, byte [r12 + r14] ; op char
+    cmp r8b, '+'
+    je .c_op_ok
+    cmp r8b, '-'
+    je .c_op_ok
+    cmp r8b, '*'
+    je .c_op_ok
+    cmp r8b, '/'
+    jne .ret_acc
+.c_op_ok:
+    inc r14
+.c_ws2:
+    cmp r14, r13
+    jae .ret_acc
+    cmp byte [r12 + r14], ' '
+    ja .c_op2
+    inc r14
+    jmp .c_ws2
+.c_op2:
+    mov r15, r14
+    cmp byte [r12 + r14], '-'
+    jne .c_op2_scan
+    inc r14
+.c_op2_scan:
+    cmp r14, r13
+    jae .c_eval2
+    movzx eax, byte [r12 + r14]
+    cmp al, ' '
+    jbe .c_eval2
+    cmp al, '+'
+    je .c_eval2
+    cmp al, '*'
+    je .c_eval2
+    cmp al, '/'
+    je .c_eval2
+    inc r14
+    jmp .c_op2_scan
+.c_eval2:
+    push r8
+    lea rdi, [r12 + r15]
+    mov rsi, r14
+    sub rsi, r15
+    call css_parse_atom_len
+    pop r8
+    cmp r8b, '+'
+    je .do_add
+    cmp r8b, '-'
+    je .do_sub
+    cmp r8b, '*'
+    je .do_mul
+    test rax, rax
+    jz .c_next_op
+    mov rcx, rax
+    mov rax, rbx
+    cqo
+    idiv rcx
+    mov rbx, rax
+    jmp .c_next_op
+.do_add:
+    add rbx, rax
+    jmp .c_next_op
+.do_sub:
+    sub rbx, rax
+    jmp .c_next_op
+.do_mul:
+    imul rbx, rax
+    jmp .c_next_op
+
+.ret_acc:
+    mov rax, rbx
+    jmp .done
+.plain:
+    mov rdi, r12
+    mov rsi, r13
+    call css_parse_atom_len
+    jmp .done
+.zero:
+    xor eax, eax
+.done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; Internal: css_parse_length(rdi=ptr, rsi=len) -> eax = px (clamped 0..200)
+; ============================================================================
+css_parse_length:
+    call css_parse_signed_length
+    test rax, rax
+    jns .c_max
+    xor eax, eax
+    ret
+.c_max:
+    cmp rax, 200
+    jbe .ok
+    mov eax, 200
+.ok:
+    ret
+
+; ============================================================================
+; Internal: css_parse_dim_px(rdi=ptr, rsi=len) -> eax = px (clamped 0..2048)
+; ============================================================================
+css_parse_dim_px:
+    call css_parse_signed_length
+    test rax, rax
+    jns .c_max
+    xor eax, eax
+    ret
+.c_max:
+    cmp rax, 2048
+    jbe .ok
+    mov eax, 2048
+.ok:
     ret
 
 ; ============================================================================
@@ -800,7 +1388,7 @@ css_parse_inline_prop:
     push r13
     push r14
     push r15
-    sub rsp, 24                 ; [rsp]=tmp_col/num
+    sub rsp, 280                ; [rsp..23]=tmp, [rsp+24..279]=var_expand_buf[256]
     mov rbx, rdi                ; node_ptr
 
     ; Trim prop
@@ -825,6 +1413,40 @@ css_parse_inline_prop:
     jz .done
     test r15, r15
     jz .done
+
+    ; CSS Custom Property definition: "--name: value"
+    cmp r13, 3
+    jb .chk_var_expand
+    cmp byte [r12], '-'
+    jne .chk_var_expand
+    cmp byte [r12 + 1], '-'
+    jne .chk_var_expand
+    mov rdi, r12
+    mov rsi, r13
+    mov rdx, r14
+    mov rcx, r15
+    call css_set_var
+    jmp .done
+
+.chk_var_expand:
+    ; Expand any var(--...) references into stack buffer [rsp+24..279]
+    cmp r15, 5
+    jb .after_var_expand
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rsp + 24]
+    mov ecx, 255
+    call css_expand_vars
+    lea r14, [rsp + 24]
+    mov r15, rax
+    mov rdi, r14
+    mov rsi, r15
+    call trim_ws
+    mov r14, rax
+    mov r15, rdx
+    test r15, r15
+    jz .done
+.after_var_expand:
 
     ; --- color ---
     mov rdi, r12
@@ -1073,6 +1695,92 @@ css_parse_inline_prop:
     call str_eq_ci
     test eax, eax
     jnz .do_position
+
+    ; --- CSS3 properties (width, height, border-width, z-index, opacity, box-shadow, box-sizing, transform, float, clear) ---
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel cp_width]
+    mov ecx, 5
+    call str_eq_ci
+    test eax, eax
+    jnz .do_width
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel cp_max_width]
+    mov ecx, 9
+    call str_eq_ci
+    test eax, eax
+    jnz .do_width
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel cp_height]
+    mov ecx, 6
+    call str_eq_ci
+    test eax, eax
+    jnz .do_height
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel cp_min_height]
+    mov ecx, 10
+    call str_eq_ci
+    test eax, eax
+    jnz .do_height
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel cp_border_w]
+    mov ecx, 12
+    call str_eq_ci
+    test eax, eax
+    jnz .do_border_w
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel cp_z_index]
+    mov ecx, 7
+    call str_eq_ci
+    test eax, eax
+    jnz .do_z_index
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel cp_opacity]
+    mov ecx, 7
+    call str_eq_ci
+    test eax, eax
+    jnz .do_opacity
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel cp_box_shadow]
+    mov ecx, 10
+    call str_eq_ci
+    test eax, eax
+    jnz .do_box_shadow
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel cp_box_sizing]
+    mov ecx, 10
+    call str_eq_ci
+    test eax, eax
+    jnz .do_box_sizing
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel cp_transform]
+    mov ecx, 9
+    call str_eq_ci
+    test eax, eax
+    jnz .do_transform
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel cp_float]
+    mov ecx, 5
+    call str_eq_ci
+    test eax, eax
+    jnz .do_float
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel cp_clear]
+    mov ecx, 5
+    call str_eq_ci
+    test eax, eax
+    jnz .do_clear
     jmp .done
 
 .do_color:
@@ -1363,6 +2071,27 @@ css_parse_inline_prop:
 .border_set:
     or byte [rbx + NODE_STYLE_FLAGS], SFLAG_HAS_BORDER
     mov dword [rbx + NODE_STYLE_BORDER_COL], 0xFFCCCCCC
+    ; Extract optional border width from first token (e.g. "4px solid #333")
+    mov r8, [rel g_css_cur_ext]
+    test r8, r8
+    jz .bdr_color
+    mov rdi, r14
+    mov rsi, r15
+    mov rdx, rsp
+    push r8
+    call dec_to_i64
+    pop r8
+    test rax, rax
+    jz .bdr_color
+    mov rax, [rsp]
+    cmp rax, 1
+    jl .bdr_color
+    cmp rax, 32
+    jle .bdr_w_ok
+    mov eax, 32
+.bdr_w_ok:
+    mov [r8 + CE_BORDER_W], eax
+.bdr_color:
     mov rdi, r14
     mov rsi, r15
     mov rdx, rsp
@@ -1718,9 +2447,401 @@ css_parse_inline_prop:
 .pos_sticky:
     and dword [rbx + NODE_FLAGS], ~NFLAG_POS_FIXED
     or dword [rbx + NODE_FLAGS], NFLAG_POS_STICKY
+    jmp .done
+
+.do_width:
+    mov r8, [rel g_css_cur_ext]
+    test r8, r8
+    jz .done
+    mov rdi, r14
+    mov rsi, r15
+    push r8
+    call css_parse_dim_px
+    pop r8
+    test eax, eax
+    jz .done
+    mov [r8 + CE_WIDTH], eax
+    jmp .done
+
+.do_height:
+    mov r8, [rel g_css_cur_ext]
+    test r8, r8
+    jz .done
+    mov rdi, r14
+    mov rsi, r15
+    push r8
+    call css_parse_dim_px
+    pop r8
+    test eax, eax
+    jz .done
+    mov [r8 + CE_HEIGHT], eax
+    jmp .done
+
+.do_border_w:
+    mov r8, [rel g_css_cur_ext]
+    test r8, r8
+    jz .done
+    mov rdi, r14
+    mov rsi, r15
+    push r8
+    call css_parse_length
+    pop r8
+    cmp eax, 32
+    jle .dbw_ok
+    mov eax, 32
+.dbw_ok:
+    mov [r8 + CE_BORDER_W], eax
+    test eax, eax
+    jz .done
+    or byte [rbx + NODE_STYLE_FLAGS], SFLAG_HAS_BORDER
+    jmp .done
+
+.do_z_index:
+    mov r8, [rel g_css_cur_ext]
+    test r8, r8
+    jz .done
+    mov rdi, r14
+    mov rsi, r15
+    mov rdx, rsp
+    push r8
+    call dec_to_i64
+    pop r8
+    test rax, rax
+    jz .done
+    mov eax, [rsp]
+    mov [r8 + CE_Z_INDEX], eax
+    jmp .done
+
+.do_opacity:
+    ; Parse 0..1 float -> store 0 for 1.0 (full opacity), 1..254 for translucent
+    mov rdi, r14
+    mov rsi, r15
+    mov rdx, rsp
+    call dec_to_i64
+    test rax, rax
+    jz .done
+    mov r8, [rsp]               ; integer part
+    cmp r8, 1
+    jge .op_full
+    test r8, r8
+    js .op_min
+    ; Integer part == 0: check decimal point for tenths/hundredths
+    xor r9d, r9d                ; hundredths (0..99)
+    cmp rax, r15
+    jae .op_min
+    cmp byte [r14 + rax], '.'
+    jne .op_min
+    inc rax
+    cmp rax, r15
+    jae .op_min
+    movzx ecx, byte [r14 + rax]
+    sub ecx, '0'
+    cmp ecx, 9
+    ja .op_min
+    imul r9d, ecx, 10
+    inc rax
+    cmp rax, r15
+    jae .op_scale
+    movzx ecx, byte [r14 + rax]
+    sub ecx, '0'
+    cmp ecx, 9
+    ja .op_scale
+    add r9d, ecx
+.op_scale:
+    ; alpha = (hundredths * 255) / 100
+    imul eax, r9d, 255
+    xor edx, edx
+    mov ecx, 100
+    div ecx
+    cmp eax, 1
+    jge .op_hi
+    mov eax, 1
+.op_hi:
+    cmp eax, 254
+    jle .op_store
+    mov eax, 254
+.op_store:
+    mov [rbx + NODE_OPACITY_OFF], al
+    jmp .done
+.op_min:
+    mov byte [rbx + NODE_OPACITY_OFF], 1
+    jmp .done
+.op_full:
+    mov byte [rbx + NODE_OPACITY_OFF], 0
+    jmp .done
+
+.do_box_shadow:
+    mov r8, [rel g_css_cur_ext]
+    test r8, r8
+    jz .done
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_none]
+    mov ecx, 4
+    push r8
+    call str_eq_ci
+    pop r8
+    test eax, eax
+    jz .bs_parse
+    and dword [rbx + NODE_FLAGS], ~NFLAG_HAS_SHADOW
+    jmp .done
+.bs_parse:
+    or dword [rbx + NODE_FLAGS], NFLAG_HAS_SHADOW
+    mov dword [r8 + CE_SHADOW_X], 3
+    mov dword [r8 + CE_SHADOW_Y], 4
+    mov dword [r8 + CE_SHADOW_BLUR], 6
+    mov dword [r8 + CE_SHADOW_COL], 0x40000000
+    ; Extract dx, dy, optional blur from leading numeric tokens
+    xor r9, r9                  ; pos
+    xor r10d, r10d              ; num_idx (0=dx, 1=dy, 2=blur)
+.bs_loop:
+    cmp r10d, 3
+    jae .bs_color
+.bs_ws:
+    cmp r9, r15
+    jae .bs_color
+    cmp byte [r14 + r9], ' '
+    ja .bs_tok
+    inc r9
+    jmp .bs_ws
+.bs_tok:
+    mov r11, r9
+.bs_scan:
+    cmp r9, r15
+    jae .bs_tend
+    cmp byte [r14 + r9], ' '
+    jbe .bs_tend
+    inc r9
+    jmp .bs_scan
+.bs_tend:
+    movzx eax, byte [r14 + r11]
+    cmp al, '-'
+    je .bs_num
+    cmp al, '0'
+    jb .bs_color
+    cmp al, '9'
+    ja .bs_color
+.bs_num:
+    push r8
+    push r9
+    push r10
+    lea rdi, [r14 + r11]
+    mov rsi, r9
+    sub rsi, r11
+    call css_parse_signed_length
+    pop r10
+    pop r9
+    pop r8
+    mov [r8 + CE_SHADOW_X + r10*4], eax
+    inc r10d
+    jmp .bs_loop
+.bs_color:
+    push r8
+    mov rdi, r14
+    mov rsi, r15
+    mov rdx, rsp
+    add rdx, 8
+    call scan_shorthand_color
+    pop r8
+    test eax, eax
+    jz .done
+    mov eax, [rsp]
+    mov [r8 + CE_SHADOW_COL], eax
+    jmp .done
+
+.do_box_sizing:
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_border_box]
+    mov ecx, 10
+    call str_eq_ci
+    test eax, eax
+    jz .bsz_content
+    or dword [rbx + NODE_FLAGS], NFLAG_BOX_BORDER
+    jmp .done
+.bsz_content:
+    and dword [rbx + NODE_FLAGS], ~NFLAG_BOX_BORDER
+    jmp .done
+
+.do_transform:
+    mov r8, [rel g_css_cur_ext]
+    test r8, r8
+    jz .done
+    ; Scan for translate(x,y), translateX(x), translateY(y)
+    xor r9, r9
+.tr_scan:
+    lea rax, [r9 + 10]
+    cmp rax, r15
+    ja .done
+    push r8
+    push r9
+    lea rdi, [r14 + r9]
+    lea rsi, [rel cv_translate_lp]
+    mov edx, 10
+    call str_casecmp
+    pop r9
+    pop r8
+    test rax, rax
+    jz .tr_xy
+    lea rax, [r9 + 11]
+    cmp rax, r15
+    ja .tr_next
+    push r8
+    push r9
+    lea rdi, [r14 + r9]
+    lea rsi, [rel cv_translatex_lp]
+    mov edx, 11
+    call str_casecmp
+    pop r9
+    pop r8
+    test rax, rax
+    jz .tr_x
+    push r8
+    push r9
+    lea rdi, [r14 + r9]
+    lea rsi, [rel cv_translatey_lp]
+    mov edx, 11
+    call str_casecmp
+    pop r9
+    pop r8
+    test rax, rax
+    jz .tr_y
+.tr_next:
+    inc r9
+    jmp .tr_scan
+
+.tr_xy:
+    add r9, 10
+    mov r10, r9
+.tr_fcm:
+    cmp r10, r15
+    jae .done
+    mov al, [r14 + r10]
+    cmp al, ','
+    je .tr_got_cm
+    cmp al, ')'
+    je .tr_only_x
+    inc r10
+    jmp .tr_fcm
+.tr_only_x:
+    push r8
+    lea rdi, [r14 + r9]
+    mov rsi, r10
+    sub rsi, r9
+    call css_parse_signed_length
+    pop r8
+    mov [r8 + CE_TX], eax
+    jmp .done
+.tr_got_cm:
+    push r8
+    push r10
+    lea rdi, [r14 + r9]
+    mov rsi, r10
+    sub rsi, r9
+    call css_parse_signed_length
+    pop r10
+    pop r8
+    mov [r8 + CE_TX], eax
+    lea r9, [r10 + 1]
+    mov r10, r9
+.tr_frp:
+    cmp r10, r15
+    jae .tr_eval_y
+    cmp byte [r14 + r10], ')'
+    je .tr_eval_y
+    inc r10
+    jmp .tr_frp
+.tr_eval_y:
+    push r8
+    lea rdi, [r14 + r9]
+    mov rsi, r10
+    sub rsi, r9
+    call css_parse_signed_length
+    pop r8
+    mov [r8 + CE_TY], eax
+    jmp .done
+
+.tr_x:
+    add r9, 11
+    mov r10, r9
+.trx_rp:
+    cmp r10, r15
+    jae .trx_ev
+    cmp byte [r14 + r10], ')'
+    je .trx_ev
+    inc r10
+    jmp .trx_rp
+.trx_ev:
+    push r8
+    lea rdi, [r14 + r9]
+    mov rsi, r10
+    sub rsi, r9
+    call css_parse_signed_length
+    pop r8
+    mov [r8 + CE_TX], eax
+    jmp .done
+
+.tr_y:
+    add r9, 11
+    mov r10, r9
+.try_rp:
+    cmp r10, r15
+    jae .try_ev
+    cmp byte [r14 + r10], ')'
+    je .try_ev
+    inc r10
+    jmp .try_rp
+.try_ev:
+    push r8
+    lea rdi, [r14 + r9]
+    mov rsi, r10
+    sub rsi, r9
+    call css_parse_signed_length
+    pop r8
+    mov [r8 + CE_TY], eax
+    jmp .done
+
+.do_float:
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_left]
+    mov ecx, 4
+    call str_eq_ci
+    test eax, eax
+    jnz .fl_left
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_right]
+    mov ecx, 5
+    call str_eq_ci
+    test eax, eax
+    jnz .fl_right
+    and dword [rbx + NODE_FLAGS], ~(NFLAG_FLOAT_LEFT | NFLAG_FLOAT_RIGHT)
+    jmp .done
+.fl_left:
+    and dword [rbx + NODE_FLAGS], ~NFLAG_FLOAT_RIGHT
+    or dword [rbx + NODE_FLAGS], NFLAG_FLOAT_LEFT
+    jmp .done
+.fl_right:
+    and dword [rbx + NODE_FLAGS], ~NFLAG_FLOAT_LEFT
+    or dword [rbx + NODE_FLAGS], NFLAG_FLOAT_RIGHT
+    jmp .done
+
+.do_clear:
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_none]
+    mov ecx, 4
+    call str_eq_ci
+    test eax, eax
+    jnz .cl_none
+    or dword [rbx + NODE_FLAGS], NFLAG_CLEAR_BOTH
+    jmp .done
+.cl_none:
+    and dword [rbx + NODE_FLAGS], ~NFLAG_CLEAR_BOTH
 
 .done:
-    add rsp, 24
+    add rsp, 280
     pop r15
     pop r14
     pop r13
@@ -1824,10 +2945,379 @@ css_apply_decls:
     ret
 
 ; ============================================================================
+; Internal: css_strip_pseudo(rdi=sel_ptr, rsi=sel_len) -> eax=pseudo(0|1|2), rdx=new_len
+; Strips trailing ::before / :before (->1) or ::after / :after (->2).
+; ============================================================================
+css_strip_pseudo:
+    push rbx
+    push r12
+    mov rbx, rdi
+    mov r12, rsi
+    cmp r12, 8
+    jb .chk_b1
+    lea rdi, [rbx + r12 - 8]
+    lea rsi, [rel cv_before2]
+    mov edx, 8
+    call str_casecmp
+    test rax, rax
+    jnz .chk_b1
+    sub r12, 8
+    mov eax, 1
+    jmp .ret
+.chk_b1:
+    cmp r12, 7
+    jb .chk_a1
+    lea rdi, [rbx + r12 - 7]
+    lea rsi, [rel cv_before1]
+    mov edx, 7
+    call str_casecmp
+    test rax, rax
+    jnz .chk_a2
+    sub r12, 7
+    mov eax, 1
+    jmp .ret
+.chk_a2:
+    lea rdi, [rbx + r12 - 7]
+    lea rsi, [rel cv_after2]
+    mov edx, 7
+    call str_casecmp
+    test rax, rax
+    jnz .chk_a1
+    sub r12, 7
+    mov eax, 2
+    jmp .ret
+.chk_a1:
+    cmp r12, 6
+    jb .none
+    lea rdi, [rbx + r12 - 6]
+    lea rsi, [rel cv_after1]
+    mov edx, 6
+    call str_casecmp
+    test rax, rax
+    jnz .none
+    sub r12, 6
+    mov eax, 2
+    jmp .ret
+.none:
+    xor eax, eax
+.ret:
+    mov rdx, r12
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; Internal: css_eval_media(rdi=cond_ptr, rsi=cond_len) -> eax = 1 match, 0 skip
+; Evaluates @media (max-width: Npx), (min-width: Npx), (prefers-color-scheme: light|dark), print.
+; ============================================================================
+css_eval_media:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov r12, rdi
+    mov r13, rsi
+    mov ebx, [rel g_css_vp_width]
+    test ebx, ebx
+    jnz .vp_ok
+    mov ebx, ASSEMBLIUM_DEFAULT_W
+.vp_ok:
+    xor r14, r14
+.scan:
+    cmp r14, r13
+    jae .match
+    ; Check "print"
+    lea rax, [r14 + 5]
+    cmp rax, r13
+    ja .chk_mw
+    lea rdi, [r12 + r14]
+    lea rsi, [rel cv_print]
+    mov edx, 5
+    call str_casecmp
+    test rax, rax
+    jz .no_match
+.chk_mw:
+    ; Check "max-width"
+    lea rax, [r14 + 9]
+    cmp rax, r13
+    ja .chk_pcs
+    lea rdi, [r12 + r14]
+    lea rsi, [rel cv_max_width_c]
+    mov edx, 9
+    call str_casecmp
+    test rax, rax
+    jz .eval_maxw
+    lea rdi, [r12 + r14]
+    lea rsi, [rel cv_min_width_c]
+    mov edx, 9
+    call str_casecmp
+    test rax, rax
+    jz .eval_minw
+.chk_pcs:
+    ; Check "prefers-color-scheme"
+    lea rax, [r14 + 20]
+    cmp rax, r13
+    ja .next
+    lea rdi, [r12 + r14]
+    lea rsi, [rel cv_prefers_cs]
+    mov edx, 20
+    call str_casecmp
+    test rax, rax
+    jz .eval_pcs
+.next:
+    inc r14
+    jmp .scan
+
+.eval_maxw:
+    add r14, 9
+    call .find_colon_val
+    cmp ebx, eax
+    jg .no_match                ; viewport > max-width -> skip!
+    jmp .scan
+
+.eval_minw:
+    add r14, 9
+    call .find_colon_val
+    cmp ebx, eax
+    jl .no_match                ; viewport < min-width -> skip!
+    jmp .scan
+
+.eval_pcs:
+    ; Default color scheme is light; "dark" skips, "light" matches
+    add r14, 20
+.pcs_loop:
+    cmp r14, r13
+    jae .match
+    cmp byte [r12 + r14], ')'
+    je .next
+    lea rax, [r14 + 4]
+    cmp rax, r13
+    ja .pcs_inc
+    lea rdi, [r12 + r14]
+    lea rsi, [rel cv_dark]
+    mov edx, 4
+    call str_casecmp
+    test rax, rax
+    jz .no_match
+.pcs_inc:
+    inc r14
+    jmp .pcs_loop
+
+; Local helper: scan after r14 for ':' then parse length up to ')'
+.find_colon_val:
+.fc_c:
+    cmp r14, r13
+    jae .fc_zero
+    cmp byte [r12 + r14], ':'
+    je .fc_val
+    inc r14
+    jmp .fc_c
+.fc_val:
+    inc r14
+    mov r8, r14
+.fc_rp:
+    cmp r14, r13
+    jae .fc_parse
+    cmp byte [r12 + r14], ')'
+    je .fc_parse
+    inc r14
+    jmp .fc_rp
+.fc_parse:
+    lea rdi, [r12 + r8]
+    mov rsi, r14
+    sub rsi, r8
+    call css_parse_dim_px
+    ret
+.fc_zero:
+    xor eax, eax
+    ret
+
+.match:
+    mov eax, 1
+    jmp .done
+.no_match:
+    xor eax, eax
+.done:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; Internal: css_parse_fontface_body(rdi=body_ptr, rsi=body_len)
+; Extracts first url(...) from @font-face { src: url(...); } into g_fontface_url.
+; ============================================================================
+css_parse_fontface_body:
+    push rbx
+    push r12
+    push r13
+    mov r12, rdi
+    mov r13, rsi
+    xor rbx, rbx
+.scan:
+    lea rax, [rbx + 4]
+    cmp rax, r13
+    ja .done
+    lea rdi, [r12 + rbx]
+    lea rsi, [rel cv_url_lp]
+    mov edx, 4
+    call str_casecmp
+    test rax, rax
+    jz .found_url
+    inc rbx
+    jmp .scan
+.found_url:
+    add rbx, 4
+    mov r8, rbx
+.find_rp:
+    cmp rbx, r13
+    jae .done
+    cmp byte [r12 + rbx], ')'
+    je .got_rp
+    inc rbx
+    jmp .find_rp
+.got_rp:
+    lea rdi, [r12 + r8]
+    mov rsi, rbx
+    sub rsi, r8
+    call trim_ws
+    mov r8, rax
+    mov r9, rdx
+    ; Strip optional matching quotes ('...' or "...")
+    cmp r9, 2
+    jb .store
+    mov al, [r8]
+    cmp al, '"'
+    je .strip_q
+    cmp al, "'"
+    jne .store
+.strip_q:
+    cmp [r8 + r9 - 1], al
+    jne .store
+    inc r8
+    sub r9, 2
+.store:
+    test r9, r9
+    jz .done
+    cmp r9, 511
+    jbe .len_ok
+    mov r9, 511
+.len_ok:
+    lea rdi, [rel g_fontface_url]
+    mov rsi, r8
+    mov rdx, r9
+    push r9
+    call mem_copy
+    pop r9
+    lea rax, [rel g_fontface_url]
+    mov byte [rax + r9], 0
+    mov [rel g_fontface_url_len], r9d
+.done:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; Internal: css_extract_content(rdi=decl_ptr, rsi=decl_len, rdx=out_ptr_ptr, rcx=out_len_ptr) -> eax=1/0
+; Extracts quoted string from content: "..." or content: '...' for ::before/::after.
+; ============================================================================
+css_extract_content:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12, rdi
+    mov r13, rsi
+    mov r14, rdx
+    mov r15, rcx
+    xor rbx, rbx
+.scan:
+    lea rax, [rbx + 7]
+    cmp rax, r13
+    ja .miss
+    lea rdi, [r12 + rbx]
+    lea rsi, [rel cp_content]
+    mov edx, 7
+    call str_casecmp
+    test rax, rax
+    jz .found_key
+    inc rbx
+    jmp .scan
+.found_key:
+    add rbx, 7
+.f_colon:
+    cmp rbx, r13
+    jae .miss
+    cmp byte [r12 + rbx], ':'
+    je .f_quote
+    inc rbx
+    jmp .f_colon
+.f_quote:
+    inc rbx
+.fq_loop:
+    cmp rbx, r13
+    jae .miss
+    movzx eax, byte [r12 + rbx]
+    cmp al, ';'
+    je .miss
+    cmp al, '"'
+    je .got_q
+    cmp al, "'"
+    je .got_q
+    inc rbx
+    jmp .fq_loop
+.got_q:
+    mov dl, al                  ; quote char
+    inc rbx
+    mov r8, rbx                 ; str_start
+.fq_end:
+    cmp rbx, r13
+    jae .miss
+    cmp [r12 + rbx], dl
+    je .got_str
+    inc rbx
+    jmp .fq_end
+.got_str:
+    lea rax, [r12 + r8]
+    mov [r14], rax
+    mov rax, rbx
+    sub rax, r8
+    mov [r15], eax
+    mov eax, 1
+    jmp .ret
+.miss:
+    xor eax, eax
+.ret:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
 ; Internal: css_calc_specificity(rdi=sel_ptr, rsi=sel_len) -> eax = spec (or -1 if unsupported)
-; Rejects pseudo-selectors containing ':' so :hover/:before don't apply statically.
+; Allows :root (spec=10); rejects other pseudo-selectors (:hover, :focus, etc.).
 ; ============================================================================
 css_calc_specificity:
+    ; Allow exact ":root" selector -> spec 10
+    cmp rsi, 5
+    jne .norm
+    push rdi
+    push rsi
+    lea rsi, [rel cv_root]
+    mov edx, 5
+    call str_casecmp
+    pop rsi
+    pop rdi
+    test rax, rax
+    jnz .norm
+    mov eax, 10
+    ret
+.norm:
     xor eax, eax                ; spec = 0
     xor ecx, ecx                ; i = 0
     mov edx, 1                  ; expect_tag_start = 1
@@ -1933,7 +3423,8 @@ css_parse_stylesheet:
 .chk_at:
     cmp al, '@'
     jne .read_rule
-    ; Skip @-rule: scan to ';' or balanced '{ ... }'
+    ; Handle @media, @font-face, @keyframes, and skip other @-rules cleanly
+    mov r15, r14                ; at_start
 .at_scan:
     cmp r14, r13
     jae .done
@@ -1945,10 +3436,13 @@ css_parse_stylesheet:
     je .at_block
     jmp .at_scan
 .at_block:
+    ; Header is [r15 .. r14-1), body starts at r14
+    lea r8, [r14 - 1]           ; hdr_end
+    mov r9, r14                 ; body_start
     mov ecx, 1                  ; brace depth
 .at_bloop:
     cmp r14, r13
-    jae .done
+    jae .at_body_ready
     movzx eax, byte [r12 + r14]
     inc r14
     cmp al, '{'
@@ -1960,6 +3454,75 @@ css_parse_stylesheet:
     jne .at_bloop
     dec ecx
     jnz .at_bloop
+.at_body_ready:
+    lea r10, [r14 - 1]          ; body_end
+    mov r11, r8
+    sub r11, r15                ; hdr_len
+
+    ; Check @media
+    cmp r11, 6
+    jb .top_loop
+    push r8
+    push r9
+    push r10
+    push r11
+    lea rdi, [r12 + r15]
+    lea rsi, [rel cv_at_media]
+    mov edx, 6
+    call str_casecmp
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    test rax, rax
+    jnz .chk_at_ff
+    ; Evaluate @media condition [r15+6 .. r8)
+    push r9
+    push r10
+    lea rdi, [r12 + r15 + 6]
+    lea rsi, [r11 - 6]
+    call css_eval_media
+    pop r10
+    pop r9
+    test eax, eax
+    jz .top_loop
+    ; Condition matched -> recursively parse inner stylesheet [r9 .. r10)
+    mov rdi, rbx
+    lea rsi, [r12 + r9]
+    mov rdx, r10
+    sub rdx, r9
+    call css_parse_stylesheet
+    jmp .top_loop
+
+.chk_at_ff:
+    cmp r11, 10
+    jb .top_loop
+    push r9
+    push r10
+    push r11
+    lea rdi, [r12 + r15]
+    lea rsi, [rel cv_at_fontface]
+    mov edx, 10
+    call str_casecmp
+    pop r11
+    pop r10
+    pop r9
+    test rax, rax
+    jnz .chk_at_kf
+    lea rdi, [r12 + r9]
+    mov rsi, r10
+    sub rsi, r9
+    call css_parse_fontface_body
+    jmp .top_loop
+
+.chk_at_kf:
+    lea rdi, [r12 + r15]
+    lea rsi, [rel cv_at_keyframes]
+    mov edx, 10
+    call str_casecmp
+    test rax, rax
+    jnz .top_loop
+    inc dword [rel g_css_keyframes]
     jmp .top_loop
 
 .read_rule:
@@ -2021,13 +3584,23 @@ css_parse_stylesheet:
     call trim_ws
     test rdx, rdx
     jz .comma_loop
+    ; Strip optional ::before / ::after pseudo-element suffix
     push rax
-    push rdx
     mov rdi, rax
+    mov rsi, rdx
+    call css_strip_pseudo       ; eax=pseudo(0|1|2), rdx=stripped_len
+    pop rcx                     ; sel_ptr
+    test rdx, rdx
+    jz .comma_loop
+    push rax                    ; save pseudo
+    push rcx                    ; save sel_ptr
+    push rdx                    ; save sel_len
+    mov rdi, rcx
     mov rsi, rdx
     call css_calc_specificity
     pop rdx
     pop rcx                     ; sel_ptr
+    pop r11                     ; pseudo
     test eax, eax
     js .comma_loop              ; rejected selector (:hover etc.)
 
@@ -2046,6 +3619,7 @@ css_parse_stylesheet:
     mov eax, [rsp + 24]
     mov [r9 + RULE_DECL_LEN], eax
     mov [r9 + RULE_ORDER], r8d
+    mov [r9 + RULE_PSEUDO], r11d
     inc r8d
     mov [rbx + DOC_CSS_RULE_COUNT], r8d
     jmp .comma_loop
@@ -2094,6 +3668,22 @@ css_selector_matches:
     jmp .find_sep
 
 .simple_only:
+    ; Handle ":root" matching TAG_HTML
+    cmp r13, 5
+    jne .so_dom
+    mov rdi, r12
+    lea rsi, [rel cv_root]
+    mov edx, 5
+    call str_casecmp
+    test rax, rax
+    jnz .so_dom
+    mov rax, [rbx + DOC_NODES_PTR]
+    mov rcx, [rsp]
+    shl rcx, 7
+    cmp dword [rax + rcx + NODE_TAG_ID], TAG_HTML
+    je .yes
+    jmp .no
+.so_dom:
     mov rdi, rbx
     mov rsi, [rsp]
     mov rdx, r12
@@ -2239,6 +3829,8 @@ css_apply_ua_defaults:
     je .ua_inline
     cmp eax, TAG_SVG
     je .ua_inline
+    cmp eax, TAG_VIDEO
+    je .ua_video
     cmp eax, TAG_INPUT
     je .ua_input
     cmp eax, TAG_BUTTON
@@ -2298,6 +3890,10 @@ css_apply_ua_defaults:
 
 .ua_inline:
     mov byte [r13 + NODE_STYLE_DISPLAY], DISPLAY_INLINE
+    jmp .done
+
+.ua_video:
+    mov byte [r13 + NODE_STYLE_DISPLAY], DISPLAY_INLINE_BLOCK
     jmp .done
 
 .ua_a:
@@ -2498,10 +4094,31 @@ css_apply_rules_tier:
     call css_selector_matches
     test eax, eax
     jz .next
+    ; Handle ::before / ::after pseudo-element rules
+    mov eax, [r15 + RULE_PSEUDO]
+    test eax, eax
+    jnz .pseudo_rule
     mov rdi, [rsp + 16]
     mov rsi, [r15 + RULE_DECL_PTR]
     mov edx, [r15 + RULE_DECL_LEN]
     call css_apply_decls
+    jmp .next
+.pseudo_rule:
+    mov r8, [rel g_css_cur_ext]
+    test r8, r8
+    jz .next
+    cmp eax, 1
+    jne .pr_after
+    lea rdx, [r8 + CE_BEFORE_PTR]
+    lea rcx, [r8 + CE_BEFORE_LEN]
+    jmp .pr_extract
+.pr_after:
+    lea rdx, [r8 + CE_AFTER_PTR]
+    lea rcx, [r8 + CE_AFTER_LEN]
+.pr_extract:
+    mov rdi, [r15 + RULE_DECL_PTR]
+    mov esi, [r15 + RULE_DECL_LEN]
+    call css_extract_content
 .next:
     inc r14d
     jmp .loop
@@ -2564,8 +4181,16 @@ css_style_subtree:
     mov dword [r14 + NODE_STYLE_P_BOT], 0
     mov dword [r14 + NODE_STYLE_P_LEFT], 0
     mov dword [r14 + NODE_STYLE_P_RIGHT], 0
-    and dword [r14 + NODE_FLAGS], ~(NFLAG_HIDDEN | NFLAG_POS_FIXED | NFLAG_POS_STICKY)
+    and dword [r14 + NODE_FLAGS], ~(NFLAG_HIDDEN | NFLAG_POS_FIXED | NFLAG_POS_STICKY | NFLAG_BOX_BORDER | NFLAG_HAS_SHADOW | NFLAG_FLOAT_LEFT | NFLAG_FLOAT_RIGHT | NFLAG_CLEAR_BOTH)
     mov byte [r14 + NODE_GRID_COLS_OFF], 0
+    mov byte [r14 + NODE_OPACITY_OFF], 0
+
+    ; Set active CssExt pointer for this node during property parsing
+    mov [rel g_css_cur_node], r12d
+    mov edi, r12d
+    call css_get_ext
+    mov [rel g_css_cur_ext], rax
+    mov rax, [rbx + DOC_NODES_PTR]
 
     ; 1. Inherit from parent (fg, weight, italic, align, scale, underline, display:none)
     test r13d, r13d
@@ -2796,6 +4421,23 @@ css_apply_document:
     push r13
     push r14
     mov rbx, rdi
+
+    mov dword [rel g_css_var_count], 0
+    mov dword [rel g_css_keyframes], 0
+    mov dword [rel g_fontface_url_len], 0
+    mov qword [rel g_css_cur_ext], 0
+    mov eax, [rbx + DOC_NODE_COUNT]
+    cmp eax, CSS_EXT_MAX_NODES
+    jbe .ext_clr_cnt
+    mov eax, CSS_EXT_MAX_NODES
+.ext_clr_cnt:
+    shl eax, 6                  ; * CE_SIZE (64)
+    test eax, eax
+    jz .ext_clr_done
+    lea rdi, [rel g_css_ext]
+    mov esi, eax
+    call mem_zero
+.ext_clr_done:
 
     mov eax, [rbx + DOC_EXT_CSS_COUNT]
     mov [rbx + DOC_CSS_RULE_COUNT], eax

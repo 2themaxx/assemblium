@@ -13,10 +13,13 @@ SRCS := \
 	src/main.asm \
 	src/sys.asm \
 	src/sys/threads.asm \
+	src/sys/ipc.asm \
+	src/sys/isolation.asm \
 	src/mem.asm \
 	src/util.asm \
 	src/net/dns.asm \
 	src/net/x509.asm \
+	src/net/mlkem768.asm \
 	src/net/tls13.asm \
 	src/net/quic.asm \
 	src/net/h3.asm \
@@ -27,6 +30,7 @@ SRCS := \
 	src/net/mcp.asm \
 	src/dom/html.asm \
 	src/dom/css.asm \
+	src/js/regex.asm \
 	src/js/vm.asm \
 	src/js/jit.asm \
 	src/js/wasm.asm \
@@ -35,6 +39,8 @@ SRCS := \
 	src/render/jpeg.asm \
 	src/render/gif.asm \
 	src/render/svg.asm \
+	src/render/vp8.asm \
+	src/render/woff.asm \
 	src/render/font.asm \
 	src/render/ttf.asm \
 	src/render/fb.asm \
@@ -44,6 +50,7 @@ SRCS := \
 	src/render/layout.asm \
 	src/render/devtools.asm \
 	src/render/x11.asm \
+	src/render/wayland.asm \
 	src/media/audio.asm \
 	src/cli/markdown.asm
 

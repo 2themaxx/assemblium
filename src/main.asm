@@ -1,6 +1,6 @@
-; src/main.asm - Assemblium v0.4 Entry Point, CLI, --mcp, --pdf, --audio-out,
-;                --sandbox (seccomp-bpf), assemblium://about, Multi-Tab Chrome,
-;                Ctrl+F Find Bar, F12 DevTools (5 tabs), 60 FPS rAF & HTTP/3
+; src/main.asm - Assemblium v0.5 Entry Point, Multi-Process Site Isolation,
+;                Post-Quantum X25519MLKEM768 + HTTP/3, Raw X11/Wayland,
+;                VP8 WebP/WebM, WOFF @font-face, Playwright CDP, MCP & DevTools
 ; Pure x86-64 Linux Assembly (authored directly in NASM, zero libc)
 
 %include "syscall.inc"
@@ -10,6 +10,9 @@ extern sys_openat, sys_close, sys_write_all, sys_exit
 extern sys_now_us, sys_get_rss_kb, sys_get_self_size, sys_stat
 extern sys_install_seccomp_sandbox, sys_test_seccomp_violation, g_sys_sandbox_active
 extern threads_init, threads_shutdown, threads_get_count
+extern iso_init_browser, iso_spawn_renderer, iso_renderer_ping
+extern iso_renderer_render_html, iso_renderer_inject_crash, iso_renderer_test_sandbox
+extern iso_get_info, iso_get_shm_pixels, iso_kill_renderer, iso_shutdown_all
 extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero
 extern str_len, str_cmp, str_ncmp, str_casecmp, str_eq_ci
 extern u64_to_dec, dec_to_i64, url_parse, url_resolve, url_encode
@@ -18,7 +21,7 @@ extern print_str, print_cstr, print_u64
 extern g_tls_insecure
 extern http_fetch, http_fetch_batch_same_origin, http_response_free, http_set_prefer_h3
 extern dom_init, dom_reset, dom_free, html_parse, dom_get_attr
-extern css_apply_document, css_parse_external_sheet
+extern css_apply_document, css_parse_external_sheet, css_get_fontface_url
 extern js_vm_init, js_vm_free, js_run_scripts, js_trigger_click, js_vm_get_jit_used
 extern js_has_raf, js_tick_timers, js_dispatch_key
 extern js_jit_bench, js_jit_reset_wasm
@@ -26,6 +29,8 @@ extern cli_render_markdown, cli_render_text, cli_render_links
 extern png_decode, png_encode, jpeg_decode
 extern gif_decode, gif_tick_animations, gif_reset_animations
 extern svg_decode_xml, svg_render_dom_node
+extern webp_decode, webm_decode, webm_tick_videos, webm_reset_videos
+extern woff_load
 extern ttf_init, ttf_is_active
 extern canvas_reset_all
 extern webgl_reset
@@ -35,6 +40,7 @@ extern fb_init, fb_resize, fb_free
 extern layout_init, layout_free, layout_build, layout_paint, layout_hit_test
 extern devtools_handle_click, devtools_handle_key
 extern x11_connect, x11_set_title, x11_present, x11_poll_event, x11_close
+extern wl_is_available, wl_connect, wl_set_title, wl_present, wl_poll_event, wl_close
 extern cdp_init, cdp_close, cdp_serve_once
 extern mcp_serve_loop
 
@@ -42,17 +48,17 @@ extern mcp_serve_loop
 
 section .rodata
 str_version:
-    db "Assemblium 0.4.0 (Linux x86-64, pure NASM assembly, 0 shared libraries)", 10, 0
+    db "Assemblium 0.5.0 (Linux x86-64, pure NASM assembly, 0 shared libraries)", 10, 0
 str_usage:
     db "Usage: assemblium [OPTIONS] [URL]", 10
     db "Options:", 10
     db "  --version                     Print version and exit", 10
     db "  --help                        Show this help message", 10
-    db "  --headless                    Run without X11 GUI", 10
+    db "  --headless                    Run without GUI", 10
     db "  --markdown                    Output page as Markdown (headless)", 10
     db "  --text                        Output page as plain text (headless)", 10
     db "  --links                       Output extracted links (headless)", 10
-    db "  --stats                       Output fetch/TLS/HTTP3/HTTP2/memory telemetry", 10
+    db "  --stats                       Output fetch/PQ/HTTP3/Isolation/memory telemetry", 10
     db "  --screenshot <file.png>       Render software framebuffer to PNG", 10
     db "  --pdf <file.pdf>              Export laid-out page to PDF 1.4", 10
     db "  --audio-out <file.wav>        Export Web Audio DSP synthesis to 16-bit PCM WAV", 10
@@ -61,6 +67,8 @@ str_usage:
     db "  --height <px>                 Viewport height (default 800)", 10
     db "  --http3                       Prefer HTTP/3 over QUIC v1 (default: auto)", 10
     db "  --no-http3                    Disable HTTP/3 QUIC v1, use HTTP/2 or HTTP/1.1", 10
+    db "  --isolate                     Enable Chrome multi-process site isolation (Landlock+seccomp+memfd)", 10
+    db "  --display <auto|x11|wayland>  Select raw display wire protocol backend", 10
     db "  --sandbox                     Install strict 30-syscall seccomp-bpf filter", 10
     db "  --insecure                    Disable X.509 cert verification (opt-in)", 10
     db "  --js-bench                    Benchmark pure-ASM JS interpreter vs x86-64 JIT", 10
@@ -68,7 +76,7 @@ str_usage:
     db "  --devtools-tab <0..4>         Initial DevTools tab (0=Elem 1=Net 2=Con 3=JIT 4=Sys)", 10
     db "  --find <query>                Open Ctrl+F Find Bar with query", 10
     db "  --mcp                         Run stdio Model Context Protocol (MCP) server", 10
-    db "  --remote-debugging-port=<N>   Start CDP WebSocket server on 127.0.0.1:N", 10, 0
+    db "  --remote-debugging-port=<N>   Start Playwright-compatible CDP server on 127.0.0.1:N", 10, 0
 
 opt_version:    db "--version", 0
 opt_help:       db "--help", 0
@@ -85,6 +93,11 @@ opt_width:      db "--width", 0
 opt_height:     db "--height", 0
 opt_http3:      db "--http3", 0
 opt_no_http3:   db "--no-http3", 0
+opt_isolate:    db "--isolate", 0
+opt_test_iso:   db "--test-isolation", 0
+opt_display:    db "--display", 0
+opt_disp_wl:    db "wayland", 0
+opt_disp_x11:   db "x11", 0
 opt_sandbox:    db "--sandbox", 0
 opt_sec_test:   db "--test-seccomp-violation", 0
 opt_insecure:   db "--insecure", 0
@@ -96,15 +109,18 @@ opt_mcp:        db "--mcp", 0
 opt_cdp_eq:     db "--remote-debugging-port=", 0
 opt_cdp:        db "--remote-debugging-port", 0
 
+str_iso_ok:     db "ISOLATION_TEST_PASS: 2 isolated renderers (Landlock+seccomp+memfd), Tab 0 ud2 crash caught, Tab 1 alive", 10, 0
+str_iso_fail:   db "ISOLATION_TEST_FAIL", 10, 0
+
 str_err_fetch:  db "assemblium: failed to fetch URL (TLS/X.509 or network error)", 10, 0
-str_err_x11:    db "assemblium: failed to connect to X11 display (use --headless for CLI)", 10, 0
+str_err_x11:    db "assemblium: failed to connect to X11/Wayland display (use --headless for CLI)", 10, 0
 str_err_cdp:    db "assemblium: failed to bind CDP port on 127.0.0.1", 10, 0
 str_err_png:    db "assemblium: failed to write screenshot PNG", 10, 0
 str_err_pdf:    db "assemblium: failed to write PDF 1.4 file", 10, 0
 str_err_wav:    db "assemblium: failed to write WAV audio file", 10, 0
 str_err_sbx:    db "assemblium: failed to install seccomp-bpf sandbox", 10, 0
 str_cdp_ready:  db "DevTools listening on ws://127.0.0.1:", 0
-str_cdp_tail:   db "/devtools/page/1", 10, 0
+str_cdp_tail:   db "/devtools/browser/1", 10, 0
 
 str_bench_hdr:  db "=== Assemblium Pure-ASM x86-64 JS JIT Benchmark ===", 10, 0
 str_bench_int:  db "Interpreter (ASM): ", 0
@@ -125,6 +141,9 @@ str_proto_h1:   db "HTTP/1.1", 10, 0
 str_stats_tls:  db "TLS 1.3:  ", 0
 str_stats_yes:  db "yes (pure ASM X25519 + AES-128-GCM / ChaCha20-Poly1305)", 10, 0
 str_stats_no:   db "no", 10, 0
+str_stats_pq:   db "PQ KEM:   ", 0
+str_pq_yes:     db "X25519MLKEM768 (FIPS 203 Post-Quantum Hybrid)", 10, 0
+str_pq_no:      db "X25519 (classical)", 10, 0
 str_stats_x509: db "X.509:    ", 0
 str_x509_ok:    db "verified (host CA store, fail-closed)", 10, 0
 str_x509_skip:  db "unverified (--insecure or non-HTTPS)", 10, 0
@@ -145,6 +164,9 @@ str_thr_sfx:    db " raw clone+futex workers (0 libpthread)", 10, 0
 str_stats_sbx:  db "Sandbox:  ", 0
 str_sbx_yes:    db "seccomp-bpf ACTIVE (30-syscall allowlist)", 10, 0
 str_sbx_no:     db "inactive (pass --sandbox to enable)", 10, 0
+str_stats_iso:  db "Isolate:  ", 0
+str_iso_yes:    db "Multi-process Site Isolation (Landlock + seccomp + memfd)", 10, 0
+str_iso_no:     db "Single-process (pass --isolate to enable)", 10, 0
 str_nl:         db 10, 0
 
 attr_href:      db "href"
@@ -161,25 +183,26 @@ str_post:       db "post"
 str_https_pre:  db "https://"
 str_file_pre:   db "file://"
 str_about_url:  db "assemblium://about", 0
-str_console_wel:db "Assemblium v0.4 JS Console (ASM + W^X x86-64 JS/WASM JIT + WebGL + Audio)", 10, 0
+str_console_wel:db "Assemblium v0.5 JS Console (SPA JS + NFA RegExp + W^X JS/WASM JIT + WebGL)", 10, 0
 str_err_html_1: db "<html><body style='background:#fff;color:#1f2328;padding:32px'><h1>Connection / TLS Error</h1><p>Assemblium could not load: <b>", 0
 str_err_html_2: db "</b></p><p>Possible cause: TLS X.509 certificate verification failed (fail-closed), DNS error, or network unreachable.</p></body></html>", 0
 
-; Built-in assemblium://about v0.4 page template
+; Built-in assemblium://about v0.5 page template
 about_html_p1:
     db "<!DOCTYPE html><html><head><title>assemblium://about</title><style>"
-    db "body{background-color:#0d1117;color:#e6edf3;margin:16px;padding:10px;}"
-    db ".hero{background-color:#161b22;border-color:#30363d;border-radius:12px;padding:18px;margin-bottom:12px;}"
-    db ".grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px;}"
-    db ".card{background-color:#161b22;border-color:#30363d;border-radius:10px;padding:13px;}"
+    db "body{background-color:#0d1117;color:#e6edf3;margin:14px;padding:8px;}"
+    db ".hero{background-color:#161b22;border-color:#30363d;border-radius:12px;padding:16px;margin-bottom:10px;}"
+    db ".grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px;}"
+    db ".card{background-color:#161b22;border-color:#30363d;border-radius:10px;padding:12px;}"
     db ".ok{color:#7ee787;font-weight:bold;}"
+    db ".pq{color:#d2a8ff;font-weight:bold;}"
     db ".cy{color:#79c0ff;font-weight:bold;}"
     db ".dim{color:#8b949e;}"
     db "a{color:#58a6ff;}"
     db "</style></head><body>"
     db "<div class='hero'><center>"
-    db "<h1>Assemblium v0.4 &mdash; Extreme Edition</h1>"
-    db "<p class='dim'>Pure x86-64 NASM Assembly Web Browser &mdash; Zero C/Rust, Zero libc, Zero Shared Libraries</p>"
+    db "<h1>Assemblium v0.5</h1>"
+    db "<p class='dim'>Chrome-Class Architecture in 100% Pure x86-64 NASM Assembly &mdash; Zero C/Rust, Zero libc, Zero Shared Libraries</p>"
     db "<p class='ok'>Static ELF: ", 0
 about_html_p2:
     db " KB (", 0
@@ -193,30 +216,30 @@ about_html_p3b:
 about_html_p3c:
     db " raw clone+futex</p></center></div>"
     db "<div class='grid'>"
-    db "<div class='card'><h2>Networking &amp; Security</h2>"
-    db "<p><span class='ok'>HTTP/3 &amp; QUIC v1:</span> RFC 9000/9114 + QPACK + Hardware AES-NI/PCLMULQDQ</p>"
-    db "<p><span class='ok'>TLS 1.3 &amp; X.509:</span> Fail-closed ECDSA P-256/P-384 &amp; RSA PKCS1/PSS</p>"
-    db "<p><span class='ok'>HTTP/2 &amp; Sockets:</span> RFC 7540 multiplexing + Cookie jar + JS WebSocket</p>"
-    db "<p><span class='ok'>Sandbox &amp; Tools:</span> Pure-syscall seccomp-bpf (--sandbox), MCP &amp; CDP</p>"
+    db "<div class='card'><h2>Security, Isolation &amp; Post-Quantum Net</h2>"
+    db "<p><span class='pq'>Post-Quantum TLS 1.3:</span> FIPS 203 ML-KEM-768 + X25519 (0x11EC) over QUIC v1 / HTTP/3</p>"
+    db "<p><span class='ok'>Site Isolation:</span> Multi-process Browser/Renderer + Landlock LSM + seccomp-bpf + memfd SHM</p>"
+    db "<p><span class='ok'>X.509 &amp; HTTP/2:</span> Fail-closed ECDSA P-256/P-384 &amp; RSA + Cookies + JS WebSocket</p>"
+    db "<p><span class='ok'>Automation &amp; Display:</span> Stock Playwright CDP, MCP stdio, Raw X11 &amp; Raw Wayland</p>"
     db "</div>"
-    db "<div class='card'><h2>JIT, Media &amp; Rendering</h2>"
-    db "<p><span class='cy'>W^X x86-64 JIT:</span> Compiles JS &amp; WebAssembly (wasm32) to native PROT_RX</p>"
-    db "<p><span class='cy'>Vector &amp; Media:</span> TrueType (.ttf) Bezier AA, SVG, PNG, JPEG &amp; Animated GIF</p>"
-    db "<p><span class='cy'>3D, Audio &amp; PDF:</span> SSE2 3D WebGL Z-Buffer, Web Audio DSP/WAV, PDF 1.4</p>"
-    db "<p><span class='cy'>Layout &amp; UI:</span> CSS Grid &amp; Flexbox, Ctrl+F Find, F12 5-Tab DevTools (Sys)</p>"
+    db "<div class='card'><h2>SPA JS, Full WASM JIT &amp; Modern Media</h2>"
+    db "<p><span class='cy'>SPA JS Engine:</span> class/extends, Promise/async-await, Map/Set, TypedArrays, NFA RegExp, ShadowDOM</p>"
+    db "<p><span class='cy'>W^X x86-64 JIT:</span> Native PROT_RX compiler for JS &amp; Full wasm32 MVP (call_indirect, f32, DOOM)</p>"
+    db "<p><span class='cy'>Media &amp; Fonts:</span> TrueType (.ttf), WOFF @font-face, VP8 WebP &amp; WebM video, SVG, PNG, JPEG, GIF</p>"
+    db "<p><span class='cy'>CSS3, 3D &amp; PDF:</span> CSS Grid/Flexbox/var()/calc()/Acid1, SSE2 3D WebGL, Web Audio, PDF 1.4</p>"
     db "</div></div>"
     db "<div class='grid'>"
-    db "<div class='card'><h2>Live Verified HTTPS / HTTP/3 Sites</h2>"
-    db "<p><a href='https://www.google.com/?hl=en'>Google Search (Live HTTP/3 QUIC v1 + X.509 + TrueType)</a></p>"
-    db "<p><a href='https://news.ycombinator.com/'>Hacker News (External CSS + Horizontal Table + Ctrl+F)</a></p>"
-    db "<p><a href='https://en.wikipedia.org/wiki/X86-64'>Wikipedia: x86-64 (Inline JPEG + SVG + TrueType)</a></p>"
-    db "<p><a href='https://cloudflare.com/'>Cloudflare (Live HTTP/3 QUIC v1 + Redirect)</a></p>"
+    db "<div class='card'><h2>Live Post-Quantum HTTPS / HTTP/3 Sites</h2>"
+    db "<p><a href='https://www.google.com/?hl=en'>Google Search (Live PQ X25519MLKEM768 + HTTP/3 + X.509)</a></p>"
+    db "<p><a href='https://cloudflare.com/'>Cloudflare (Live PQ X25519MLKEM768 + HTTP/3 + Redirect)</a></p>"
+    db "<p><a href='https://news.ycombinator.com/'>Hacker News (Live PQ HTTP/2 + Horizontal Table + Ctrl+F)</a></p>"
+    db "<p><a href='https://en.wikipedia.org/wiki/X86-64'>Wikipedia: x86-64 (JPEG + SVG + TrueType + F12 Network)</a></p>"
     db "</div>"
-    db "<div class='card'><h2>Built-In Pure-ASM Extreme Demos</h2>"
-    db "<p><a href='file://demo/webgl.html'>60 FPS SSE2 3D WebGL Torus &amp; Icosahedron (Z-Buffer)</a></p>"
-    db "<p><a href='file://demo/wasm_demo.html'>WebAssembly Mandelbrot (wasm32 -&gt; x86-64 W^X JIT)</a></p>"
-    db "<p><a href='file://demo/raycaster.html'>3D Wolfenstein Raycaster (Canvas 2D + JS W^X JIT)</a></p>"
-    db "<p><a href='file://demo/audio.html'>Web Audio DSP Synthesizer &amp; Live Oscilloscope</a> &middot; <a href='file://demo/interactive.html'>JS+Flexbox</a></p>"
+    db "<div class='card'><h2>Built-In Pure-ASM Flagship Demos</h2>"
+    db "<p><a href='file://demo/doom.html'>Playable 60 FPS DOOM E1M1 (Full wasm32 -> x86-64 W^X JIT)</a></p>"
+    db "<p><a href='file://demo/spa_app.html'>Preact/React-Arch TodoMVC SPA (VDOM + async/await + RegExp)</a></p>"
+    db "<p><a href='file://demo/acid1.html'>W3C Acid1 CSS Test</a> &middot; <a href='file://demo/video.html'>VP8 WebM Video</a> &middot; <a href='file://demo/webgl.html'>SSE2 3D WebGL</a></p>"
+    db "<p><a href='file://demo/wasm_demo.html'>WASM Mandelbrot</a> &middot; <a href='file://demo/raycaster.html'>3D Raycaster</a> &middot; <a href='file://demo/audio.html'>Web Audio DSP</a></p>"
     db "</div></div></body></html>", 0
 
 section .bss
@@ -237,6 +260,9 @@ g_opt_dt_tab:   resd 1
 g_opt_mcp:      resd 1
 g_opt_sandbox:  resd 1
 g_opt_sec_test: resd 1
+g_opt_isolate:  resd 1
+g_opt_test_iso: resd 1
+g_opt_disp_mode:resd 1          ; 0=auto, 1=x11, 2=wayland
 g_opt_h3_mode:  resd 1
 g_opt_shot:     resq 1
 g_opt_pdf:      resq 1
@@ -398,8 +424,51 @@ _start:
     lea rsi, [rel opt_no_http3]
     call str_cmp
     test rax, rax
-    jnz .chk_sandbox
+    jnz .chk_isolate
     mov dword [rel g_opt_h3_mode], 0
+    jmp .arg_next
+
+.chk_isolate:
+    mov rdi, r15
+    lea rsi, [rel opt_isolate]
+    call str_cmp
+    test rax, rax
+    jnz .chk_test_iso
+    mov dword [rel g_opt_isolate], 1
+    jmp .arg_next
+
+.chk_test_iso:
+    mov rdi, r15
+    lea rsi, [rel opt_test_iso]
+    call str_cmp
+    test rax, rax
+    jnz .chk_display
+    mov dword [rel g_opt_test_iso], 1
+    jmp .arg_next
+
+.chk_display:
+    mov rdi, r15
+    lea rsi, [rel opt_display]
+    call str_cmp
+    test rax, rax
+    jnz .chk_sandbox
+    inc rbx
+    cmp rbx, r12
+    jae .args_done
+    mov rdi, [r13 + rbx*8]
+    lea rsi, [rel opt_disp_wl]
+    call str_cmp
+    test rax, rax
+    jnz .chk_disp_x11
+    mov dword [rel g_opt_disp_mode], 2
+    jmp .arg_next
+.chk_disp_x11:
+    mov rdi, [r13 + rbx*8]
+    lea rsi, [rel opt_disp_x11]
+    call str_cmp
+    test rax, rax
+    jnz .arg_next
+    mov dword [rel g_opt_disp_mode], 1
     jmp .arg_next
 
 .chk_sandbox:
@@ -751,6 +820,42 @@ _start:
     mov [rel g_state + BS_THREAD_COUNT], eax
 .skip_thr:
 
+    ; Handle --test-isolation self-test (spawns 2 isolated renderers, checks Landlock, crashes Tab 0, verifies Tab 1 alive!)
+    cmp dword [rel g_opt_test_iso], 0
+    je .chk_iso_flag
+    call run_isolation_self_test
+    mov edi, eax
+    call sys_exit
+
+.chk_iso_flag:
+    cmp dword [rel g_opt_isolate], 0
+    je .after_iso_init
+    call iso_init_browser
+    xor edi, edi
+    mov esi, [rel g_opt_width]
+    mov edx, [rel g_opt_height]
+    call iso_spawn_renderer
+    test rax, rax
+    js .after_iso_init
+    mov dword [rel g_state + BS_ISOLATION_ACTIVE], 1
+    sub rsp, 32
+    xor edi, edi
+    lea rsi, [rsp]              ; pid_out
+    lea rdx, [rsp + 8]          ; crashed_out
+    lea rcx, [rsp + 16]         ; memfd_bytes_out
+    lea r8,  [rsp + 24]         ; landlock_out
+    call iso_get_info
+    mov eax, [rsp]
+    mov [rel g_state + BS_RENDERER_PID], eax
+    mov eax, [rsp + 8]
+    mov [rel g_state + BS_RENDERER_CRASHED], eax
+    mov rax, [rsp + 16]
+    mov [rel g_state + BS_MEMFD_BYTES], rax
+    mov eax, [rsp + 24]
+    mov [rel g_state + BS_LANDLOCK_ACTIVE], eax
+    add rsp, 32
+.after_iso_init:
+
     ; Install pure-syscall seccomp-bpf sandbox if --sandbox was requested
     cmp dword [rel g_opt_sandbox], 0
     je .after_sandbox
@@ -909,14 +1014,14 @@ _start:
     jmp .run_headless_cdp
 
 ; ============================================================================
-; Interactive Raw X11 GUI Mode (Multi-Tab + F12 DevTools + 60 FPS rAF Loop)
+; Interactive Raw X11 / Raw Wayland GUI Mode
 ; ============================================================================
 .run_gui:
     lea rdi, [rel g_state + BS_X11]
     mov esi, [rel g_opt_width]
     mov edx, [rel g_opt_height]
     mov rcx, [rel g_envp]
-    call x11_connect
+    call disp_connect
     test rax, rax
     js .x11_err
 
@@ -926,16 +1031,24 @@ _start:
     mov dword [rel g_state + BS_NEEDS_REPAINT], 1
 
 .gui_loop:
-    ; Tick animated GIFs if present
+    ; Tick animated GIFs and VP8 WebM <video> elements if present
     cmp dword [rel g_state + BS_DOC + DOC_IMAGE_COUNT], 0
     je .gui_chk_raf
     call sys_now_us
     xor edx, edx
     mov rcx, 1000
     div rcx
+    push rax
     mov rsi, rax
     lea rdi, [rel g_state + BS_DOC]
     call gif_tick_animations
+    test eax, eax
+    jz .tick_webm
+    mov dword [rel g_state + BS_NEEDS_REPAINT], 1
+.tick_webm:
+    pop rsi
+    lea rdi, [rel g_state + BS_DOC]
+    call webm_tick_videos
     test eax, eax
     jz .gui_chk_raf
     mov dword [rel g_state + BS_NEEDS_REPAINT], 1
@@ -983,7 +1096,7 @@ _start:
     call layout_paint
     lea rdi, [rel g_state + BS_X11]
     lea rsi, [rel g_state + BS_FB]
-    call x11_present
+    call disp_present
     mov dword [rel g_state + BS_NEEDS_REPAINT], 0
 
 .gui_poll:
@@ -1003,7 +1116,7 @@ _start:
     sub rsp, EV_SIZE
     lea rdi, [rel g_state + BS_X11]
     mov rcx, rsp
-    call x11_poll_event
+    call disp_poll_event
     cmp rax, 0
     jl .gui_quit_pop
     je .gui_timeout_pop
@@ -1038,8 +1151,12 @@ _start:
 .gui_quit_pop:
     add rsp, EV_SIZE
 .gui_quit:
+    cmp dword [rel g_state + BS_ISOLATION_ACTIVE], 0
+    je .no_iso_down
+    call iso_shutdown_all
+.no_iso_down:
     lea rdi, [rel g_state + BS_X11]
-    call x11_close
+    call disp_close
     cmp dword [rel g_state + BS_CDP + CDP_LISTEN_FD], 0
     jl .clean_exit
     lea rdi, [rel g_state + BS_CDP]
@@ -1072,6 +1189,126 @@ _start:
 .fatal_exit:
     mov edi, 1
     call sys_exit
+
+; ============================================================================
+; Display Backend Dispatch (Raw X11 vs Raw Wayland)
+; ============================================================================
+disp_connect:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rbx, rdi
+    mov r12d, esi
+    mov r13d, edx
+    mov r14, rcx
+    mov eax, [rel g_opt_disp_mode]
+    cmp eax, 1
+    je .use_x11
+    cmp eax, 2
+    je .use_wl
+    ; Auto: try Wayland if available, else X11
+    mov rdi, r14
+    call wl_is_available
+    test eax, eax
+    jz .use_x11
+    mov rdi, rbx
+    mov esi, r12d
+    mov edx, r13d
+    mov rcx, r14
+    call wl_connect
+    test rax, rax
+    jns .wl_ok
+.use_x11:
+    mov dword [rel g_state + BS_DISPLAY_BACKEND], 0
+    mov rdi, rbx
+    mov esi, r12d
+    mov edx, r13d
+    mov rcx, r14
+    call x11_connect
+    jmp .d_ret
+.use_wl:
+    mov rdi, rbx
+    mov esi, r12d
+    mov edx, r13d
+    mov rcx, r14
+    call wl_connect
+    test rax, rax
+    js .d_ret
+.wl_ok:
+    mov dword [rel g_state + BS_DISPLAY_BACKEND], 1
+.d_ret:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+disp_set_title:
+    cmp dword [rel g_state + BS_DISPLAY_BACKEND], 1
+    je wl_set_title
+    jmp x11_set_title
+
+disp_present:
+    cmp dword [rel g_state + BS_DISPLAY_BACKEND], 1
+    je wl_present
+    jmp x11_present
+
+disp_poll_event:
+    cmp dword [rel g_state + BS_DISPLAY_BACKEND], 1
+    je wl_poll_event
+    jmp x11_poll_event
+
+disp_close:
+    cmp dword [rel g_state + BS_DISPLAY_BACKEND], 1
+    je wl_close
+    jmp x11_close
+
+; ============================================================================
+; run_isolation_self_test() -> eax (0 pass, 1 fail)
+; ============================================================================
+run_isolation_self_test:
+    call iso_init_browser
+    xor edi, edi
+    mov esi, 320
+    mov edx, 240
+    call iso_spawn_renderer
+    test rax, rax
+    js .iso_fail
+    mov edi, 1
+    mov esi, 320
+    mov edx, 240
+    call iso_spawn_renderer
+    test rax, rax
+    js .iso_fail
+    ; Verify Landlock + seccomp sandbox blocks /etc/shadow inside Tab 0
+    xor edi, edi
+    call iso_renderer_test_sandbox
+    test rax, rax
+    js .iso_fail
+    ; Inject ud2 crash into Tab 0 -> must isolate cleanly!
+    xor edi, edi
+    call iso_renderer_inject_crash
+    test rax, rax
+    js .iso_fail
+    ; Verify Tab 1 is still alive!
+    mov edi, 1
+    call iso_renderer_ping
+    test rax, rax
+    js .iso_fail
+    call iso_shutdown_all
+    mov edi, STDOUT_FD
+    lea rsi, [rel str_iso_ok]
+    call print_cstr
+    xor eax, eax
+    ret
+.iso_fail:
+    call iso_shutdown_all
+    mov edi, STDERR_FD
+    lea rsi, [rel str_iso_fail]
+    call print_cstr
+    mov eax, 1
+    ret
 
 ; ============================================================================
 ; detect_cpu_features() -> eax = bit0:AVX2, bit1:AES-NI+PCLMULQDQ
@@ -1320,6 +1557,10 @@ netlog_record:
 .proto_set:
     mov [r13 + NLOG_USED_H2], eax
     mov eax, [r12 + RESP_CERT_VERIFIED]
+    cmp dword [r12 + RESP_USED_PQ], 0
+    je .cert_flags_ok
+    or eax, 2                   ; bit1 = PQ X25519MLKEM768
+.cert_flags_ok:
     mov [r13 + NLOG_CERT_OK], eax
     mov eax, [r12 + RESP_DNS_US]
     mov [r13 + NLOG_DNS_US], eax
@@ -1563,6 +1804,7 @@ browser_navigate_ex:
     mov dword [rbx + BS_USED_TLS], 0
     mov dword [rbx + BS_USED_H2], 0
     mov dword [rbx + BS_USED_H3], 0
+    mov dword [rbx + BS_USED_PQ], 0
     mov dword [rbx + BS_CERT_VERIFIED], 0
     mov qword [rbx + BS_LOAD_US], 10
     cmp qword [rsp + RESP_SIZE], 0
@@ -1572,6 +1814,7 @@ browser_navigate_ex:
 .about_no_hist:
     call canvas_reset_all
     call gif_reset_animations
+    call webm_reset_videos
     call webgl_reset
     call audio_reset
     call js_jit_reset_wasm
@@ -1625,6 +1868,8 @@ browser_navigate_ex:
     mov [rbx + BS_USED_H2], eax
     mov eax, [rsp + RESP_USED_H3]
     mov [rbx + BS_USED_H3], eax
+    mov eax, [rsp + RESP_USED_PQ]
+    mov [rbx + BS_USED_PQ], eax
     mov eax, [rsp + RESP_CERT_VERIFIED]
     mov [rbx + BS_CERT_VERIFIED], eax
     mov rax, [rsp + RESP_ELAPSED_US]
@@ -1659,6 +1904,7 @@ browser_navigate_ex:
 
     call canvas_reset_all
     call gif_reset_animations
+    call webm_reset_videos
     call webgl_reset
     call audio_reset
     call js_jit_reset_wasm
@@ -1719,6 +1965,44 @@ browser_navigate_ex:
     lea rdi, [rbx + BS_DOC]
     call css_apply_document
     mov dword [rbx + BS_DOC + DOC_DIRTY], 0
+
+    ; Load @font-face WOFF/TTF web font if declared in CSS
+    sub rsp, URL_MAX_LEN + RESP_SIZE + 32
+    lea rdi, [rsp + URL_MAX_LEN + RESP_SIZE]
+    lea rsi, [rsp + URL_MAX_LEN + RESP_SIZE + 8]
+    call css_get_fontface_url
+    test eax, eax
+    jz .no_webfont
+    lea rdi, [rbx + BS_CUR_URL]
+    mov rsi, [rsp + URL_MAX_LEN + RESP_SIZE]
+    mov rdx, [rsp + URL_MAX_LEN + RESP_SIZE + 8]
+    mov rcx, rsp
+    mov r8d, URL_MAX_LEN
+    call url_resolve
+    test rax, rax
+    jle .no_webfont
+    mov rdi, rsp
+    mov rsi, rax
+    mov edx, HTTP_GET
+    xor ecx, ecx
+    xor r8d, r8d
+    lea r9, [rsp + URL_MAX_LEN]
+    call http_fetch
+    test rax, rax
+    js .no_webfont
+    cmp dword [rsp + URL_MAX_LEN + RESP_STATUS], 200
+    jne .wf_free
+    mov rdi, [rsp + URL_MAX_LEN + RESP_BODY_PTR]
+    mov rsi, [rsp + URL_MAX_LEN + RESP_BODY_LEN]
+    call woff_load
+    test rax, rax
+    jz .wf_free
+    mov dword [rbx + BS_TTF_ACTIVE], 1
+.wf_free:
+    lea rdi, [rsp + URL_MAX_LEN]
+    call http_response_free
+.no_webfont:
+    add rsp, URL_MAX_LEN + RESP_SIZE + 32
 
     mov dword [rbx + BS_SCROLL_Y], 0
     mov dword [rbx + BS_FOCUSED_NODE], -1
@@ -1784,9 +2068,26 @@ browser_load_subresources:
     je .is_link
     cmp ecx, TAG_IMG
     je .is_img
+    cmp ecx, TAG_VIDEO
+    je .is_video
     cmp ecx, TAG_SVG
     je .is_inline_svg
     jmp .scan_next
+
+.is_video:
+    cmp dword [rsp + URL_SIZE + 20], 12
+    jae .scan_next
+    mov rdi, r12
+    mov esi, r13d
+    lea rdx, [rel attr_src]
+    mov ecx, 3
+    lea r8, [rsp + URL_SIZE]
+    lea r9, [rsp + URL_SIZE + 8]
+    call dom_get_attr
+    test rax, rax
+    jz .scan_next
+    mov r15d, 3                 ; kind 3 = video (WebM VP8)
+    jmp .queue_res
 
 .is_inline_svg:
     cmp dword [r12 + DOC_IMAGE_COUNT], DOM_MAX_IMAGES
@@ -2026,6 +2327,8 @@ browser_load_subresources:
     lea r8, [rel g_sub_kinds]
     cmp dword [r8 + r13*4], 1
     je .handle_css
+    cmp dword [r8 + r13*4], 3
+    je .handle_video
 
     cmp dword [r12 + DOC_IMAGE_COUNT], DOM_MAX_IMAGES
     jae .proc_free
@@ -2040,6 +2343,13 @@ browser_load_subresources:
     je .try_jpeg
     cmp dword [rdi], 0x38464947 ; "GIF8"
     je .try_gif
+    cmp dword [rdi], "RIFF"
+    jne .chk_svg_sig
+    cmp qword [r15 + RESP_BODY_LEN], 16
+    jb .chk_svg_sig
+    cmp dword [rdi + 8], "WEBP"
+    je .try_webp
+.chk_svg_sig:
     ; Check for SVG XML ("<svg" or "<?xml")
     cmp dword [rdi], "<svg"
     je .try_svg
@@ -2049,6 +2359,26 @@ browser_load_subresources:
     je .try_svg
     pop rax
     jmp .proc_free
+
+.handle_video:
+    cmp dword [r12 + DOC_IMAGE_COUNT], DOM_MAX_IMAGES
+    jae .proc_free
+    mov rdi, [r15 + RESP_BODY_PTR]
+    mov eax, [r12 + DOC_IMAGE_COUNT]
+    imul rax, IMG_SIZE
+    add rax, [r12 + DOC_IMAGES_PTR]
+    push rax
+    mov rsi, [r15 + RESP_BODY_LEN]
+    mov rdx, rax
+    mov ecx, [r12 + DOC_IMAGE_COUNT]
+    call webm_decode
+    jmp .img_decoded
+
+.try_webp:
+    mov rsi, [r15 + RESP_BODY_LEN]
+    mov rdx, rax
+    call webp_decode
+    jmp .img_decoded
 
 .try_png:
     mov rsi, [r15 + RESP_BODY_LEN]
@@ -2175,6 +2505,8 @@ tab_save_active:
     mov [r12 + TAB_USED_H2], eax
     mov eax, [rbx + BS_USED_H3]
     mov [r12 + TAB_USED_H3], eax
+    mov eax, [rbx + BS_USED_PQ]
+    mov [r12 + TAB_USED_PQ], eax
     mov eax, [rbx + BS_CERT_VERIFIED]
     mov [r12 + TAB_CERT_VERIFIED], eax
     mov eax, [rbx + BS_HTTP_STATUS]
@@ -2235,6 +2567,8 @@ tab_switch:
     mov [rbx + BS_USED_H2], eax
     mov eax, [r12 + TAB_USED_H3]
     mov [rbx + BS_USED_H3], eax
+    mov eax, [r12 + TAB_USED_PQ]
+    mov [rbx + BS_USED_PQ], eax
     mov eax, [r12 + TAB_CERT_VERIFIED]
     mov [rbx + BS_CERT_VERIFIED], eax
     mov eax, [r12 + TAB_HTTP_STATUS]
@@ -2393,6 +2727,8 @@ tab_close:
     mov [rbx + BS_USED_H2], edx
     mov edx, [r13 + TAB_USED_H3]
     mov [rbx + BS_USED_H3], edx
+    mov edx, [r13 + TAB_USED_PQ]
+    mov [rbx + BS_USED_PQ], edx
     mov edx, [r13 + TAB_CERT_VERIFIED]
     mov [rbx + BS_CERT_VERIFIED], edx
     mov edx, [r13 + TAB_HTTP_STATUS]
@@ -3395,7 +3731,7 @@ gui_update_title:
     test edx, edx
     jz .ret
     add rdi, BS_X11
-    jmp x11_set_title
+    jmp disp_set_title
 .ret:
     ret
 
@@ -3519,6 +3855,17 @@ print_stats_stdout:
     call print_cstr
 
     mov edi, STDOUT_FD
+    lea rsi, [rel str_stats_pq]
+    call print_cstr
+    mov edi, STDOUT_FD
+    lea rsi, [rel str_pq_yes]
+    cmp dword [rbx + BS_USED_PQ], 0
+    jne .p_pq
+    lea rsi, [rel str_pq_no]
+.p_pq:
+    call print_cstr
+
+    mov edi, STDOUT_FD
     lea rsi, [rel str_stats_x509]
     call print_cstr
     mov edi, STDOUT_FD
@@ -3609,6 +3956,17 @@ print_stats_stdout:
     jne .p_sbx
     lea rsi, [rel str_sbx_no]
 .p_sbx:
+    call print_cstr
+
+    mov edi, STDOUT_FD
+    lea rsi, [rel str_stats_iso]
+    call print_cstr
+    mov edi, STDOUT_FD
+    lea rsi, [rel str_iso_yes]
+    cmp dword [rbx + BS_ISOLATION_ACTIVE], 0
+    jne .p_iso
+    lea rsi, [rel str_iso_no]
+.p_iso:
     call print_cstr
 
     pop rbx

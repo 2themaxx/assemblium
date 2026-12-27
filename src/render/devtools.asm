@@ -16,6 +16,7 @@ extern g_mem_mmap_count, g_mem_mmap_bytes
 extern threads_get_count
 extern ttf_is_active, ttf_get_cache_stats
 extern layout_build
+extern iso_get_info, sys_getpid
 
 ; ============================================================================
 ; Dark DevTools Color Palette (0xAARRGGBB)
@@ -84,6 +85,7 @@ s_proto_h2:         db "h2"
 s_proto_h1:         db "h1.1"
 s_proto_file:       db "file"
 s_sec_ok:           db "X.509 OK"
+s_sec_pq:           db "PQ+X.509"
 s_sec_local:        db "Local"
 s_sec_insec:        db "Insecure"
 s_arrow:            db "->"
@@ -121,7 +123,9 @@ s_sys_l1:           db "Memory (mmap)"
 s_sys_l2:           db "OS Thread Pool"
 s_sys_l3:           db "W^X JIT Pages"
 s_sys_l4:           db "TrueType (.ttf)"
-s_sys_l5:           db "Security (BPF)"
+s_sys_l_iso:        db "Site Isolation"
+s_sys_l5:           db "Sandbox / LSM"
+s_sys_l_dsp:        db "Display Wire"
 s_sys_l6:           db "CPU SIMD/Crypto"
 s_sys_b_raw:        db "RAW ABI"
 s_sys_b_mmap:       db "ARENAS"
@@ -130,6 +134,10 @@ s_sys_b_wx:         db "PROT_RX"
 s_sys_b_act:        db "ACTIVE"
 s_sys_b_fb:         db "FALLBACK"
 s_sys_b_inact:      db "INACTIVE"
+s_sys_b_sgl:        db "SINGLE"
+s_sys_b_cr:         db "CRASHED"
+s_sys_b_x11:        db "X11"
+s_sys_b_wl:         db "WAYLAND"
 s_sys_b_cpu:        db "CPUID"
 s_sys_sc_suf:       db " syscalls (direct syscall ABI, 0 libc)"
 s_sys_m_mid1:       db " arenas, "
@@ -141,8 +149,18 @@ s_sys_wx_suf:       db " B emitted"
 s_sys_ttf_on:       db "Bezier scanline AA | cache hits: "
 s_sys_ttf_ms:       db ", misses: "
 s_sys_ttf_off:      db "Embedded bitmap AA (no .ttf loaded)"
-s_sys_bpf_on:       db "30-syscall BPF allowlist (0 libseccomp)"
-s_sys_bpf_off:      db "pass --sandbox for 30-syscall BPF allowlist"
+s_sys_iso_pre:      db "ACTIVE | Browser PID "
+s_sys_iso_mid1:     db " -> Renderer PID "
+s_sys_iso_mid2:     db " ("
+s_sys_iso_mid3:     db " tabs) | memfd "
+s_sys_iso_suf:      db " KB zero-copy"
+s_sys_iso_off:      db "Single-Process (pass --isolate)"
+s_sys_lsm_both:     db "seccomp-bpf + Landlock LSM ACTIVE (0 libseccomp)"
+s_sys_lsm_only:     db "seccomp-bpf + Landlock LSM ACTIVE"
+s_sys_bpf_on:       db "seccomp-bpf ACTIVE (30-syscall BPF allowlist)"
+s_sys_bpf_off:      db "pass --sandbox / --isolate for seccomp-bpf + Landlock"
+s_sys_dsp_x11:      db "Raw X11 (AF_UNIX, 0 libX11)"
+s_sys_dsp_wl:       db "Raw Wayland (wl_shm, 0 libwayland)"
 s_cpu_sse2:         db "SSE2"
 s_cpu_avx2:         db "AVX2"
 s_cpu_aes:          db "AES-NI"
@@ -1199,30 +1217,51 @@ dt_paint_network:
     call fb_draw_text
     add rsp, 16
 
-    ; 3. Security (x = 128)
+    ; 3. Security (x = 128): PQ+X.509 violet/cyan badge (bit1), X.509 OK green (bit0), Local, Insecure
     cmp dword [r15 + NLOG_USED_H2], 2
     je .sec_loc
-    cmp dword [r15 + NLOG_CERT_OK], 0
-    jne .sec_v
+    mov eax, [r15 + NLOG_CERT_OK]
+    test eax, 2
+    jnz .sec_pq
+    test eax, 1
+    jnz .sec_v
     lea rcx, [rel s_sec_insec]
     mov r8d, 8
     mov r9d, DT_WARN_YELLOW
+    mov r10d, LFLAG_MONO
     jmp .draw_sec
 .sec_loc:
     lea rcx, [rel s_sec_local]
     mov r8d, 5
     mov r9d, DT_MUTED
+    mov r10d, LFLAG_MONO
+    jmp .draw_sec
+.sec_pq:
+    ; Bright violet/cyan pill badge for Post-Quantum X25519MLKEM768 + X.509
+    mov rdi, r12
+    mov esi, 124
+    mov edx, [rbp - 88]
+    sub edx, 1
+    mov ecx, 72
+    mov r8d, 17
+    mov r9d, DT_PURPLE_BG
+    call fb_fill_rect
+    lea rcx, [rel s_sec_pq]
+    mov r8d, 8
+    mov r9d, DT_CYAN
+    mov r10d, LFLAG_MONO | LFLAG_BOLD
     jmp .draw_sec
 .sec_v:
     lea rcx, [rel s_sec_ok]
     mov r8d, 8
     mov r9d, DT_ATTR_GREEN
+    mov r10d, LFLAG_MONO
 .draw_sec:
     mov rdi, r12
     mov esi, 128
     mov edx, [rbp - 88]
     sub rsp, 16
-    mov qword [rsp], LFLAG_MONO
+    mov [rsp], r10
     call fb_draw_text
     add rsp, 16
 
@@ -4363,7 +4402,7 @@ dt_paint_sys:
     push r13
     push r14
     push r15
-    sub rsp, 264                ; 6 pushes + 264 + ret = 320 (16-byte aligned!)
+    sub rsp, 328                ; 6 pushes + 328 + ret = 384 (16-byte aligned!)
 
     ; Locals:
     ; [rbp - 48]  = state_ptr
@@ -4374,7 +4413,13 @@ dt_paint_sys:
     ; [rbp - 80]  = stat_b (qword)
     ; [rbp - 84]  = cpu_flags (dword: bit0=SSE2, bit1=AVX2, bit2=AES-NI, bit3=PCLMULQDQ)
     ; [rbp - 88]  = max_val_cols
-    ; [rbp - 280] = fmt_buf[192]
+    ; [rbp - 96]  = iso_pid (qword)
+    ; [rbp - 104] = iso_crashed (qword)
+    ; [rbp - 112] = iso_memfd (qword)
+    ; [rbp - 120] = iso_landlock (qword)
+    ; [rbp - 128] = iso_active (qword)
+    ; [rbp - 136] = browser_pid (qword)
+    ; [rbp - 328] = fmt_buf[192]
     mov [rbp - 48], rdi
     mov [rbp - 60], esi
     mov rbx, rdi
@@ -4389,6 +4434,21 @@ dt_paint_sys:
     mov eax, 8
 .mc_ok:
     mov [rbp - 88], eax
+
+    ; Query Chrome Multi-Process Site Isolation & Browser PID upfront
+    mov qword [rbp - 96], 0
+    mov qword [rbp - 104], 0
+    mov qword [rbp - 112], 0
+    mov qword [rbp - 120], 0
+    mov edi, [rbx + BS_ACTIVE_TAB]
+    lea rsi, [rbp - 96]
+    lea rdx, [rbp - 104]
+    lea rcx, [rbp - 112]
+    lea r8, [rbp - 120]
+    call iso_get_info
+    mov [rbp - 128], rax
+    call sys_getpid
+    mov [rbp - 136], rax
 
     ; Sub-header row at y0 + 35
     mov rdi, r12
@@ -4435,10 +4495,10 @@ dt_paint_sys:
     call fb_draw_hline
 
     ; ========================================================================
-    ; Row 0: Linux Syscalls (y0 + 60)
+    ; Row 0: Linux Syscalls (y0 + 58)
     ; ========================================================================
     mov r13d, [rbp - 60]
-    add r13d, 60
+    add r13d, 58
     mov [rbp - 64], r13d
 
     mov rdi, r12
@@ -4454,9 +4514,9 @@ dt_paint_sys:
 
     mov rdi, r12
     mov esi, 156
-    lea edx, [r13d - 2]
+    lea edx, [r13d - 1]
     mov ecx, 82
-    mov r8d, 19
+    mov r8d, 17
     mov r9d, DT_BADGE_BG
     call fb_fill_rect
 
@@ -4471,7 +4531,7 @@ dt_paint_sys:
     call fb_draw_text
     add rsp, 16
 
-    lea r15, [rbp - 280]
+    lea r15, [rbp - 328]
     mov rdi, [rel g_sys_syscall_count]
     mov rsi, r15
     call u64_to_dec
@@ -4481,7 +4541,7 @@ dt_paint_sys:
     mov edx, 38
     call mem_copy
     add r15, 38
-    lea rcx, [rbp - 280]
+    lea rcx, [rbp - 328]
     sub r15, rcx
     cmp r15d, [rbp - 88]
     jle .r0_len_ok
@@ -4490,7 +4550,7 @@ dt_paint_sys:
     mov rdi, r12
     mov esi, 252
     mov edx, r13d
-    lea rcx, [rbp - 280]
+    lea rcx, [rbp - 328]
     mov r8d, r15d
     mov r9d, DT_TEXT
     sub rsp, 16
@@ -4499,16 +4559,16 @@ dt_paint_sys:
     add rsp, 16
 
     ; ========================================================================
-    ; Row 1: Memory (mmap Arenas) (y0 + 89)
+    ; Row 1: Memory (mmap Arenas) (y0 + 82)
     ; ========================================================================
-    add r13d, 29
+    add r13d, 24
     mov [rbp - 64], r13d
 
     mov rdi, r12
     xor esi, esi
-    lea edx, [r13d - 4]
+    lea edx, [r13d - 3]
     mov ecx, [r12 + FB_WIDTH]
-    mov r8d, 28
+    mov r8d, 23
     mov r9d, DT_ROW_ALT
     call fb_fill_rect
 
@@ -4525,9 +4585,9 @@ dt_paint_sys:
 
     mov rdi, r12
     mov esi, 156
-    lea edx, [r13d - 2]
+    lea edx, [r13d - 1]
     mov ecx, 82
-    mov r8d, 19
+    mov r8d, 17
     mov r9d, DT_SEL_BG
     call fb_fill_rect
 
@@ -4542,7 +4602,7 @@ dt_paint_sys:
     call fb_draw_text
     add rsp, 16
 
-    lea r15, [rbp - 280]
+    lea r15, [rbp - 328]
     mov rdi, [rel g_mem_mmap_count]
     mov rsi, r15
     call u64_to_dec
@@ -4571,7 +4631,7 @@ dt_paint_sys:
     mov edx, 3
     call mem_copy
     add r15, 3
-    lea rcx, [rbp - 280]
+    lea rcx, [rbp - 328]
     sub r15, rcx
     cmp r15d, [rbp - 88]
     jle .r1_len_ok
@@ -4580,7 +4640,7 @@ dt_paint_sys:
     mov rdi, r12
     mov esi, 252
     mov edx, r13d
-    lea rcx, [rbp - 280]
+    lea rcx, [rbp - 328]
     mov r8d, r15d
     mov r9d, DT_TEXT
     sub rsp, 16
@@ -4589,9 +4649,9 @@ dt_paint_sys:
     add rsp, 16
 
     ; ========================================================================
-    ; Row 2: OS Thread Pool (y0 + 118)
+    ; Row 2: OS Thread Pool (y0 + 106)
     ; ========================================================================
-    add r13d, 29
+    add r13d, 24
     mov [rbp - 64], r13d
 
     mov rdi, r12
@@ -4607,9 +4667,9 @@ dt_paint_sys:
 
     mov rdi, r12
     mov esi, 156
-    lea edx, [r13d - 2]
+    lea edx, [r13d - 1]
     mov ecx, 82
-    mov r8d, 19
+    mov r8d, 17
     mov r9d, DT_CYAN_BG
     call fb_fill_rect
 
@@ -4626,7 +4686,7 @@ dt_paint_sys:
 
     call threads_get_count
     mov edi, eax
-    lea r15, [rbp - 280]
+    lea r15, [rbp - 328]
     mov rsi, r15
     call u64_to_dec
     add r15, rax
@@ -4635,7 +4695,7 @@ dt_paint_sys:
     mov edx, 42
     call mem_copy
     add r15, 42
-    lea rcx, [rbp - 280]
+    lea rcx, [rbp - 328]
     sub r15, rcx
     cmp r15d, [rbp - 88]
     jle .r2_len_ok
@@ -4644,7 +4704,7 @@ dt_paint_sys:
     mov rdi, r12
     mov esi, 252
     mov edx, r13d
-    lea rcx, [rbp - 280]
+    lea rcx, [rbp - 328]
     mov r8d, r15d
     mov r9d, DT_TEXT
     sub rsp, 16
@@ -4653,16 +4713,16 @@ dt_paint_sys:
     add rsp, 16
 
     ; ========================================================================
-    ; Row 3: W^X JIT Pages (y0 + 147)
+    ; Row 3: W^X JIT Pages (y0 + 130)
     ; ========================================================================
-    add r13d, 29
+    add r13d, 24
     mov [rbp - 64], r13d
 
     mov rdi, r12
     xor esi, esi
-    lea edx, [r13d - 4]
+    lea edx, [r13d - 3]
     mov ecx, [r12 + FB_WIDTH]
-    mov r8d, 28
+    mov r8d, 23
     mov r9d, DT_ROW_ALT
     call fb_fill_rect
 
@@ -4679,9 +4739,9 @@ dt_paint_sys:
 
     mov rdi, r12
     mov esi, 156
-    lea edx, [r13d - 2]
+    lea edx, [r13d - 1]
     mov ecx, 82
-    mov r8d, 19
+    mov r8d, 17
     mov r9d, DT_BADGE_BG
     call fb_fill_rect
 
@@ -4702,7 +4762,7 @@ dt_paint_sys:
     lea rsi, [rbp - 80]
     call js_jit_get_page_stats
 
-    lea r15, [rbp - 280]
+    lea r15, [rbp - 328]
     mov rdi, [rbp - 72]
     mov rsi, r15
     call u64_to_dec
@@ -4721,7 +4781,7 @@ dt_paint_sys:
     mov edx, 10
     call mem_copy
     add r15, 10
-    lea rcx, [rbp - 280]
+    lea rcx, [rbp - 328]
     sub r15, rcx
     cmp r15d, [rbp - 88]
     jle .r3_len_ok
@@ -4730,7 +4790,7 @@ dt_paint_sys:
     mov rdi, r12
     mov esi, 252
     mov edx, r13d
-    lea rcx, [rbp - 280]
+    lea rcx, [rbp - 328]
     mov r8d, r15d
     mov r9d, DT_TEXT
     sub rsp, 16
@@ -4739,9 +4799,9 @@ dt_paint_sys:
     add rsp, 16
 
     ; ========================================================================
-    ; Row 4: TrueType (.ttf) Engine (y0 + 176)
+    ; Row 4: TrueType (.ttf) Engine (y0 + 154)
     ; ========================================================================
-    add r13d, 29
+    add r13d, 24
     mov [rbp - 64], r13d
 
     mov rdi, r12
@@ -4762,9 +4822,9 @@ dt_paint_sys:
     ; Active TrueType engine
     mov rdi, r12
     mov esi, 156
-    lea edx, [r13d - 2]
+    lea edx, [r13d - 1]
     mov ecx, 82
-    mov r8d, 19
+    mov r8d, 17
     mov r9d, DT_BADGE_BG
     call fb_fill_rect
 
@@ -4785,7 +4845,7 @@ dt_paint_sys:
     lea rsi, [rbp - 80]
     call ttf_get_cache_stats
 
-    lea r15, [rbp - 280]
+    lea r15, [rbp - 328]
     mov rdi, r15
     lea rsi, [rel s_sys_ttf_on]
     mov edx, 33
@@ -4804,7 +4864,7 @@ dt_paint_sys:
     mov rsi, r15
     call u64_to_dec
     add r15, rax
-    lea rcx, [rbp - 280]
+    lea rcx, [rbp - 328]
     sub r15, rcx
     cmp r15d, [rbp - 88]
     jle .r4_on_ok
@@ -4813,21 +4873,21 @@ dt_paint_sys:
     mov rdi, r12
     mov esi, 252
     mov edx, r13d
-    lea rcx, [rbp - 280]
+    lea rcx, [rbp - 328]
     mov r8d, r15d
     mov r9d, DT_TEXT
     sub rsp, 16
     mov qword [rsp], LFLAG_MONO
     call fb_draw_text
     add rsp, 16
-    jmp .row5_bpf
+    jmp .row5_iso
 
 .ttf_fallback:
     mov rdi, r12
     mov esi, 156
-    lea edx, [r13d - 2]
+    lea edx, [r13d - 1]
     mov ecx, 82
-    mov r8d, 19
+    mov r8d, 17
     mov r9d, DT_WARN_BG
     call fb_fill_rect
 
@@ -4858,24 +4918,24 @@ dt_paint_sys:
     add rsp, 16
 
     ; ========================================================================
-    ; Row 5: Security (seccomp-bpf) (y0 + 205)
+    ; Row 5: Site Isolation (Chrome Multi-Process + memfd) (y0 + 178)
     ; ========================================================================
-.row5_bpf:
-    add r13d, 29
+.row5_iso:
+    add r13d, 24
     mov [rbp - 64], r13d
 
     mov rdi, r12
     xor esi, esi
-    lea edx, [r13d - 4]
+    lea edx, [r13d - 3]
     mov ecx, [r12 + FB_WIDTH]
-    mov r8d, 28
+    mov r8d, 23
     mov r9d, DT_ROW_ALT
     call fb_fill_rect
 
     mov rdi, r12
     mov esi, 14
     mov edx, r13d
-    lea rcx, [rel s_sys_l5]
+    lea rcx, [rel s_sys_l_iso]
     mov r8d, 14
     mov r9d, DT_TAG_BLUE
     sub rsp, 16
@@ -4883,14 +4943,60 @@ dt_paint_sys:
     call fb_draw_text
     add rsp, 16
 
-    cmp dword [rel g_sys_sandbox_active], 0
-    je .bpf_off
+    mov rax, [rbp - 128]        ; iso_active count
+    test rax, rax
+    jg .iso_on
+    cmp dword [rbx + BS_ISOLATION_ACTIVE], 0
+    jne .iso_on
+
+    ; Single-process mode
+    mov rdi, r12
+    mov esi, 156
+    lea edx, [r13d - 1]
+    mov ecx, 82
+    mov r8d, 17
+    mov r9d, DT_WARN_BG
+    call fb_fill_rect
+
+    mov rdi, r12
+    mov esi, 172
+    mov edx, r13d
+    lea rcx, [rel s_sys_b_sgl]
+    mov r8d, 6
+    mov r9d, DT_WARN_YELLOW
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+    mov r8d, 31
+    cmp r8d, [rbp - 88]
+    jle .iso_off_ok
+    mov r8d, [rbp - 88]
+.iso_off_ok:
+    mov rdi, r12
+    mov esi, 252
+    mov edx, r13d
+    lea rcx, [rel s_sys_iso_off]
+    mov r9d, DT_MUTED
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO
+    call fb_draw_text
+    add rsp, 16
+    jmp .row6_bpf
+
+.iso_on:
+    ; Check crashed flag
+    mov eax, [rbp - 104]
+    or eax, [rbx + BS_RENDERER_CRASHED]
+    test eax, eax
+    jnz .iso_crashed
 
     mov rdi, r12
     mov esi, 156
-    lea edx, [r13d - 2]
+    lea edx, [r13d - 1]
     mov ecx, 82
-    mov r8d, 19
+    mov r8d, 17
     mov r9d, DT_BADGE_BG
     call fb_fill_rect
 
@@ -4904,29 +5010,196 @@ dt_paint_sys:
     mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
     call fb_draw_text
     add rsp, 16
+    jmp .iso_fmt
 
-    mov r8d, 39
-    cmp r8d, [rbp - 88]
-    jle .r5_on_ok
-    mov r8d, [rbp - 88]
-.r5_on_ok:
+.iso_crashed:
+    mov rdi, r12
+    mov esi, 156
+    lea edx, [r13d - 1]
+    mov ecx, 82
+    mov r8d, 17
+    mov r9d, DT_MAGENTA_BG
+    call fb_fill_rect
+
+    mov rdi, r12
+    mov esi, 168
+    mov edx, r13d
+    lea rcx, [rel s_sys_b_cr]
+    mov r8d, 7
+    mov r9d, DT_ERR_RED
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+.iso_fmt:
+    ; "ACTIVE | Browser PID <B> -> Renderer PID <R> (<N> tabs) | memfd <KB> KB zero-copy"
+    lea r15, [rbp - 328]
+    mov rdi, r15
+    lea rsi, [rel s_sys_iso_pre]
+    mov edx, 21
+    call mem_copy
+    add r15, 21
+
+    mov rdi, [rbp - 136]        ; browser_pid
+    mov rsi, r15
+    call u64_to_dec
+    add r15, rax
+
+    mov rdi, r15
+    lea rsi, [rel s_sys_iso_mid1]
+    mov edx, 17
+    call mem_copy
+    add r15, 17
+
+    mov edi, [rbp - 96]         ; iso_pid
+    test edi, edi
+    jnz .iso_pid_ok
+    mov edi, [rbx + BS_RENDERER_PID]
+.iso_pid_ok:
+    mov rsi, r15
+    call u64_to_dec
+    add r15, rax
+
+    mov rdi, r15
+    lea rsi, [rel s_sys_iso_mid2]
+    mov edx, 2
+    call mem_copy
+    add r15, 2
+
+    mov rdi, [rbp - 128]        ; active_count
+    test rdi, rdi
+    jg .iso_cnt_ok
+    mov edi, [rbx + BS_TAB_COUNT]
+.iso_cnt_ok:
+    mov rsi, r15
+    call u64_to_dec
+    add r15, rax
+
+    mov rdi, r15
+    lea rsi, [rel s_sys_iso_mid3]
+    mov edx, 15
+    call mem_copy
+    add r15, 15
+
+    mov rdi, [rbp - 112]        ; iso_memfd bytes
+    test rdi, rdi
+    jnz .iso_mfd_ok
+    mov rdi, [rbx + BS_MEMFD_BYTES]
+.iso_mfd_ok:
+    shr rdi, 10                 ; KB
+    mov rsi, r15
+    call u64_to_dec
+    add r15, rax
+
+    mov rdi, r15
+    lea rsi, [rel s_sys_iso_suf]
+    mov edx, 13
+    call mem_copy
+    add r15, 13
+
+    lea rcx, [rbp - 328]
+    sub r15, rcx
+    cmp r15d, [rbp - 88]
+    jle .r5_iso_ok
+    mov r15d, [rbp - 88]
+.r5_iso_ok:
     mov rdi, r12
     mov esi, 252
     mov edx, r13d
-    lea rcx, [rel s_sys_bpf_on]
+    lea rcx, [rbp - 328]
+    mov r8d, r15d
     mov r9d, DT_ATTR_GREEN
     sub rsp, 16
     mov qword [rsp], LFLAG_MONO
     call fb_draw_text
     add rsp, 16
-    jmp .row6_cpu
+
+    ; ========================================================================
+    ; Row 6: Sandbox / LSM (seccomp-bpf + Landlock LSM) (y0 + 202)
+    ; ========================================================================
+.row6_bpf:
+    add r13d, 24
+    mov [rbp - 64], r13d
+
+    mov rdi, r12
+    mov esi, 14
+    mov edx, r13d
+    lea rcx, [rel s_sys_l5]
+    mov r8d, 13
+    mov r9d, DT_TAG_BLUE
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+    mov eax, [rbx + BS_LANDLOCK_ACTIVE]
+    or eax, [rbp - 120]         ; iso_landlock
+    mov ecx, [rel g_sys_sandbox_active]
+    or ecx, [rbx + BS_SANDBOX_ACTIVE]
+    mov edx, eax
+    or edx, ecx
+    test edx, edx
+    jz .bpf_off
+
+    push rax
+    push rcx
+    mov rdi, r12
+    mov esi, 156
+    lea edx, [r13d - 1]
+    mov ecx, 82
+    mov r8d, 17
+    mov r9d, DT_BADGE_BG
+    call fb_fill_rect
+
+    mov rdi, r12
+    mov esi, 172
+    mov edx, r13d
+    lea rcx, [rel s_sys_b_act]
+    mov r8d, 6
+    mov r9d, DT_ATTR_GREEN
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+    pop rcx
+    pop rax
+
+    test eax, eax
+    jz .bpf_only
+    test ecx, ecx
+    jz .lsm_only
+    lea rcx, [rel s_sys_lsm_both]
+    mov r8d, 48
+    jmp .r6_draw
+.lsm_only:
+    lea rcx, [rel s_sys_lsm_only]
+    mov r8d, 33
+    jmp .r6_draw
+.bpf_only:
+    lea rcx, [rel s_sys_bpf_on]
+    mov r8d, 45
+.r6_draw:
+    cmp r8d, [rbp - 88]
+    jle .r6_on_ok
+    mov r8d, [rbp - 88]
+.r6_on_ok:
+    mov rdi, r12
+    mov esi, 252
+    mov edx, r13d
+    mov r9d, DT_ATTR_GREEN
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO
+    call fb_draw_text
+    add rsp, 16
+    jmp .row7_dsp
 
 .bpf_off:
     mov rdi, r12
     mov esi, 156
-    lea edx, [r13d - 2]
+    lea edx, [r13d - 1]
     mov ecx, 82
-    mov r8d, 19
+    mov r8d, 17
     mov r9d, DT_WARN_BG
     call fb_fill_rect
 
@@ -4941,11 +5214,11 @@ dt_paint_sys:
     call fb_draw_text
     add rsp, 16
 
-    mov r8d, 43
+    mov r8d, 53
     cmp r8d, [rbp - 88]
-    jle .r5_off_ok
+    jle .r6_off_ok
     mov r8d, [rbp - 88]
-.r5_off_ok:
+.r6_off_ok:
     mov rdi, r12
     mov esi, 252
     mov edx, r13d
@@ -4957,10 +5230,111 @@ dt_paint_sys:
     add rsp, 16
 
     ; ========================================================================
-    ; Row 6: CPU Hardware SIMD / Crypto (live cpuid) (y0 + 234)
+    ; Row 7: Display Wire (Raw X11 / Raw Wayland) (y0 + 226)
     ; ========================================================================
-.row6_cpu:
-    add r13d, 29
+.row7_dsp:
+    add r13d, 24
+    mov [rbp - 64], r13d
+
+    mov rdi, r12
+    xor esi, esi
+    lea edx, [r13d - 3]
+    mov ecx, [r12 + FB_WIDTH]
+    mov r8d, 23
+    mov r9d, DT_ROW_ALT
+    call fb_fill_rect
+
+    mov rdi, r12
+    mov esi, 14
+    mov edx, r13d
+    lea rcx, [rel s_sys_l_dsp]
+    mov r8d, 12
+    mov r9d, DT_TAG_BLUE
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+    cmp dword [rbx + BS_DISPLAY_BACKEND], 1
+    je .dsp_wl
+
+    ; Raw X11 backend
+    mov rdi, r12
+    mov esi, 156
+    lea edx, [r13d - 1]
+    mov ecx, 82
+    mov r8d, 17
+    mov r9d, DT_SEL_BG
+    call fb_fill_rect
+
+    mov rdi, r12
+    mov esi, 184
+    mov edx, r13d
+    lea rcx, [rel s_sys_b_x11]
+    mov r8d, 3
+    mov r9d, DT_ACCENT
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+    mov r8d, 27
+    cmp r8d, [rbp - 88]
+    jle .dsp_x11_ok
+    mov r8d, [rbp - 88]
+.dsp_x11_ok:
+    mov rdi, r12
+    mov esi, 252
+    mov edx, r13d
+    lea rcx, [rel s_sys_dsp_x11]
+    mov r9d, DT_TEXT
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO
+    call fb_draw_text
+    add rsp, 16
+    jmp .row8_cpu
+
+.dsp_wl:
+    ; Raw Wayland backend
+    mov rdi, r12
+    mov esi, 156
+    lea edx, [r13d - 1]
+    mov ecx, 82
+    mov r8d, 17
+    mov r9d, DT_CYAN_BG
+    call fb_fill_rect
+
+    mov rdi, r12
+    mov esi, 168
+    mov edx, r13d
+    lea rcx, [rel s_sys_b_wl]
+    mov r8d, 7
+    mov r9d, DT_CYAN
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+    mov r8d, 34
+    cmp r8d, [rbp - 88]
+    jle .dsp_wl_ok
+    mov r8d, [rbp - 88]
+.dsp_wl_ok:
+    mov rdi, r12
+    mov esi, 252
+    mov edx, r13d
+    lea rcx, [rel s_sys_dsp_wl]
+    mov r9d, DT_CYAN
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO
+    call fb_draw_text
+    add rsp, 16
+
+    ; ========================================================================
+    ; Row 8: CPU Hardware SIMD / Crypto (live cpuid) (y0 + 250)
+    ; ========================================================================
+.row8_cpu:
+    add r13d, 24
     mov [rbp - 64], r13d
 
     mov rdi, r12
@@ -4976,9 +5350,9 @@ dt_paint_sys:
 
     mov rdi, r12
     mov esi, 156
-    lea edx, [r13d - 2]
+    lea edx, [r13d - 1]
     mov ecx, 82
-    mov r8d, 19
+    mov r8d, 17
     mov r9d, DT_PURPLE_BG
     call fb_fill_rect
 
@@ -5036,9 +5410,9 @@ dt_paint_sys:
 .p_sse2_bg:
     mov rdi, r12
     mov esi, 252
-    lea edx, [r13d - 2]
+    lea edx, [r13d - 1]
     mov ecx, 54
-    mov r8d, 19
+    mov r8d, 17
     call fb_fill_rect
     mov r9d, DT_DIM
     mov eax, LFLAG_MONO
@@ -5065,9 +5439,9 @@ dt_paint_sys:
 .p_avx2_bg:
     mov rdi, r12
     mov esi, 316
-    lea edx, [r13d - 2]
+    lea edx, [r13d - 1]
     mov ecx, 54
-    mov r8d, 19
+    mov r8d, 17
     call fb_fill_rect
     mov r9d, DT_DIM
     mov eax, LFLAG_MONO
@@ -5094,9 +5468,9 @@ dt_paint_sys:
 .p_aes_bg:
     mov rdi, r12
     mov esi, 380
-    lea edx, [r13d - 2]
+    lea edx, [r13d - 1]
     mov ecx, 70
-    mov r8d, 19
+    mov r8d, 17
     call fb_fill_rect
     mov r9d, DT_DIM
     mov eax, LFLAG_MONO
@@ -5123,9 +5497,9 @@ dt_paint_sys:
 .p_pcl_bg:
     mov rdi, r12
     mov esi, 460
-    lea edx, [r13d - 2]
+    lea edx, [r13d - 1]
     mov ecx, 94
-    mov r8d, 19
+    mov r8d, 17
     call fb_fill_rect
     mov r9d, DT_DIM
     mov eax, LFLAG_MONO
@@ -5144,7 +5518,7 @@ dt_paint_sys:
     call fb_draw_text
     add rsp, 16
 
-    add rsp, 264
+    add rsp, 328
     pop r15
     pop r14
     pop r13
@@ -5390,14 +5764,12 @@ devtools_paint:
     lea rcx, [rbp - 152]
     sub r15, rcx                ; total summary len
 
-    ; Measure summary width proportionally
-    lea rdi, [rbp - 152]
-    mov esi, r15d
-    xor edx, edx
-    call font_measure_text
+    ; Measure summary width in fixed-width monospace (8px/char, immune to TTF metrics)
+    mov eax, r15d
+    shl eax, 3                  ; text_w = len * 8
     mov esi, [r12 + FB_WIDTH]
     sub esi, eax
-    sub esi, 14
+    sub esi, 18                 ; 18px right margin -> never clips at right edge
     cmp esi, 444
     jl .dispatch_tab
 
@@ -5407,7 +5779,7 @@ devtools_paint:
     mov r8d, r15d
     mov r9d, DT_MUTED
     sub rsp, 16
-    mov qword [rsp], 0
+    mov qword [rsp], LFLAG_MONO
     call fb_draw_text
     add rsp, 16
 

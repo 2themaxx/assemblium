@@ -14,7 +14,7 @@ extern inflate_gzip, inflate_zlib, inflate_raw
 extern hpack_huffman_decode
 extern quic_varint_encode, quic_varint_decode
 extern quic_connect, quic_stream_send, quic_stream_recv
-extern quic_is_cert_verified, quic_get_hs_us, quic_close
+extern quic_is_cert_verified, quic_is_pq, quic_get_hs_us, quic_close
 extern http_cookie_set, http_cookie_get
 
 %define H3_INIT_CAP     (256 * 1024)
@@ -1231,6 +1231,10 @@ h3_fetch:
     mov rdi, [rbp - H3_QCONN]
     call quic_is_cert_verified
     mov [r15 + RESP_CERT_VERIFIED], eax
+
+    mov rdi, [rbp - H3_QCONN]
+    call quic_is_pq
+    mov [r15 + RESP_USED_PQ], eax
 
     mov rdi, [rbp - H3_QCONN]
     call quic_get_hs_us

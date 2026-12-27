@@ -83,6 +83,9 @@ global sys_bind, sys_listen, sys_setsockopt, sys_shutdown
 global sys_exit, sys_exit_group, sys_clock_gettime, sys_getrandom
 global sys_stat, sys_fstat, sys_fcntl, sys_nanosleep, sys_getpid
 global sys_prctl, sys_seccomp, sys_futex, sys_sched_yield
+global sys_socketpair, sys_sendmsg, sys_recvmsg, sys_fork, sys_wait4, sys_kill
+global sys_ftruncate, sys_memfd_create, sys_unshare
+global sys_landlock_create_ruleset, sys_landlock_add_rule, sys_landlock_restrict_self
 global sys_install_seccomp_sandbox, sys_test_seccomp_violation
 global g_sys_syscall_count, g_sys_sandbox_active
 global sys_write_all, sys_read_full
@@ -277,6 +280,81 @@ sys_futex:
 sys_sched_yield:
     lock inc qword [rel g_sys_syscall_count]
     mov eax, SYS_sched_yield
+    syscall
+    ret
+
+sys_socketpair:
+    lock inc qword [rel g_sys_syscall_count]
+    mov eax, SYS_socketpair
+    mov r10, rcx
+    syscall
+    ret
+
+sys_sendmsg:
+    lock inc qword [rel g_sys_syscall_count]
+    mov eax, SYS_sendmsg
+    syscall
+    ret
+
+sys_recvmsg:
+    lock inc qword [rel g_sys_syscall_count]
+    mov eax, SYS_recvmsg
+    syscall
+    ret
+
+sys_fork:
+    lock inc qword [rel g_sys_syscall_count]
+    mov eax, SYS_fork
+    syscall
+    ret
+
+sys_wait4:
+    lock inc qword [rel g_sys_syscall_count]
+    mov eax, SYS_wait4
+    mov r10, rcx
+    syscall
+    ret
+
+sys_kill:
+    lock inc qword [rel g_sys_syscall_count]
+    mov eax, SYS_kill
+    syscall
+    ret
+
+sys_ftruncate:
+    lock inc qword [rel g_sys_syscall_count]
+    mov eax, SYS_ftruncate
+    syscall
+    ret
+
+sys_memfd_create:
+    lock inc qword [rel g_sys_syscall_count]
+    mov eax, SYS_memfd_create
+    syscall
+    ret
+
+sys_unshare:
+    lock inc qword [rel g_sys_syscall_count]
+    mov eax, SYS_unshare
+    syscall
+    ret
+
+sys_landlock_create_ruleset:
+    lock inc qword [rel g_sys_syscall_count]
+    mov eax, SYS_landlock_create_ruleset
+    syscall
+    ret
+
+sys_landlock_add_rule:
+    lock inc qword [rel g_sys_syscall_count]
+    mov eax, SYS_landlock_add_rule
+    mov r10, rcx
+    syscall
+    ret
+
+sys_landlock_restrict_self:
+    lock inc qword [rel g_sys_syscall_count]
+    mov eax, SYS_landlock_restrict_self
     syscall
     ret
 

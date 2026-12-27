@@ -12,6 +12,8 @@ extern chacha20_block, poly1305_mac, aead_chacha20_poly1305_encrypt, aead_chacha
 extern sha1_oneshot, base64_encode
 extern crc32_compute, adler32_compute
 extern aes128_gcm_encrypt, aes128_gcm_decrypt, quic_derive_initial_secrets
+extern sha3_256, sha3_512, shake128, shake256
+extern mlkem768_keygen, mlkem768_encaps, mlkem768_decaps
 
 section .rodata
 hex_tbl:    db "0123456789abcdef"
@@ -45,6 +47,15 @@ lbl_q_chp:      db "QUIC_CHP=", 0
 lbl_q_skey:     db "QUIC_SKEY=", 0
 lbl_q_siv:      db "QUIC_SIV=", 0
 lbl_q_shp:      db "QUIC_SHP=", 0
+lbl_sha3_256:   db "SHA3_256_ABC=", 0
+lbl_sha3_512:   db "SHA3_512_ABC=", 0
+lbl_shake128:   db "SHAKE128_ABC=", 0
+lbl_shake256:   db "SHAKE256_ABC=", 0
+lbl_mlkem_hek:  db "MLKEM_HEK=", 0
+lbl_mlkem_hct:  db "MLKEM_HCT=", 0
+lbl_mlkem_ss:   db "MLKEM_SS=", 0
+lbl_mlkem_dec:  db "MLKEM_DEC_OK=", 0
+lbl_mlkem_rej:  db "MLKEM_REJ=", 0
 vec_hpack_huff: db 0xf1,0xe3,0xc2,0xe5,0xf2,0x3a,0x6b,0xa0,0xab,0x90,0xf4,0xff
 
 ; NIST SP 800-38D AES-128-GCM Test Case 4 (60B PT + 20B AAD)
@@ -112,6 +123,13 @@ out_buf:        resb 256
 out_buf2:       resb 256
 tag_buf:        resb 32
 hex_out:        resb 512
+mlkem_seed:     resb 64
+mlkem_m:        resb 32
+mlkem_ek:       resb 1184
+mlkem_dk:       resb 2400
+mlkem_ct:       resb 1088
+mlkem_ss1:      resb 32
+mlkem_ss2:      resb 32
 
 section .text
 global _start, browser_navigate
@@ -546,6 +564,141 @@ _start:
     lea rdi, [rel lbl_q_shp]
     lea rsi, [rel out_buf + 80]
     mov edx, 16
+    call print_hex_line
+
+    ; 14. FIPS 202 SHA3-256, SHA3-512, SHAKE128, SHAKE256 ("abc")
+    lea rdi, [rel vec_abc]
+    mov esi, 3
+    lea rdx, [rel out_buf]
+    call sha3_256
+    lea rdi, [rel lbl_sha3_256]
+    lea rsi, [rel out_buf]
+    mov edx, 32
+    call print_hex_line
+
+    lea rdi, [rel vec_abc]
+    mov esi, 3
+    lea rdx, [rel out_buf]
+    call sha3_512
+    lea rdi, [rel lbl_sha3_512]
+    lea rsi, [rel out_buf]
+    mov edx, 64
+    call print_hex_line
+
+    lea rdi, [rel vec_abc]
+    mov esi, 3
+    lea rdx, [rel out_buf]
+    mov ecx, 32
+    call shake128
+    lea rdi, [rel lbl_shake128]
+    lea rsi, [rel out_buf]
+    mov edx, 32
+    call print_hex_line
+
+    lea rdi, [rel vec_abc]
+    mov esi, 3
+    lea rdx, [rel out_buf]
+    mov ecx, 32
+    call shake256
+    lea rdi, [rel lbl_shake256]
+    lea rsi, [rel out_buf]
+    mov edx, 32
+    call print_hex_line
+
+    ; 15. NIST FIPS 203 ML-KEM-768 KAT (d=0..31, z=32..63, m=0..31)
+    xor ecx, ecx
+.init_seed:
+    cmp ecx, 64
+    jae .init_m
+    lea rax, [rel mlkem_seed]
+    mov [rax + rcx], cl
+    inc ecx
+    jmp .init_seed
+.init_m:
+    xor ecx, ecx
+.im_loop:
+    cmp ecx, 32
+    jae .run_mlkem
+    lea rax, [rel mlkem_m]
+    mov [rax + rcx], cl
+    inc ecx
+    jmp .im_loop
+.run_mlkem:
+    lea rdi, [rel mlkem_seed]
+    lea rsi, [rel mlkem_ek]
+    lea rdx, [rel mlkem_dk]
+    call mlkem768_keygen
+
+    lea rdi, [rel mlkem_ek]
+    mov esi, 1184
+    lea rdx, [rel out_buf]
+    call sha3_256
+    lea rdi, [rel lbl_mlkem_hek]
+    lea rsi, [rel out_buf]
+    mov edx, 32
+    call print_hex_line
+
+    lea rdi, [rel mlkem_ek]
+    lea rsi, [rel mlkem_m]
+    lea rdx, [rel mlkem_ct]
+    lea rcx, [rel mlkem_ss1]
+    call mlkem768_encaps
+
+    lea rdi, [rel mlkem_ct]
+    mov esi, 1088
+    lea rdx, [rel out_buf]
+    call sha3_256
+    lea rdi, [rel lbl_mlkem_hct]
+    lea rsi, [rel out_buf]
+    mov edx, 32
+    call print_hex_line
+
+    lea rdi, [rel lbl_mlkem_ss]
+    lea rsi, [rel mlkem_ss1]
+    mov edx, 32
+    call print_hex_line
+
+    lea rdi, [rel mlkem_dk]
+    lea rsi, [rel mlkem_ct]
+    lea rdx, [rel mlkem_ss2]
+    call mlkem768_decaps
+
+    ; Compare ss1 == ss2
+    xor ecx, ecx
+    xor edx, edx
+.cmp_ss:
+    cmp ecx, 32
+    jae .cmp_ss_done
+    lea r8, [rel mlkem_ss1]
+    lea r9, [rel mlkem_ss2]
+    mov al, [r8 + rcx]
+    xor al, [r9 + rcx]
+    or dl, al
+    inc ecx
+    jmp .cmp_ss
+.cmp_ss_done:
+    push rdx
+    mov edi, STDOUT_FD
+    lea rsi, [rel lbl_mlkem_dec]
+    call print_cstr
+    pop rdx
+    lea rsi, [rel str_one]
+    test edx, edx
+    jz .p_mdec
+    lea rsi, [rel str_zero]
+.p_mdec:
+    mov edi, STDOUT_FD
+    call print_cstr
+
+    ; Flip 1 bit of ciphertext -> implicit rejection
+    xor byte [rel mlkem_ct], 1
+    lea rdi, [rel mlkem_dk]
+    lea rsi, [rel mlkem_ct]
+    lea rdx, [rel mlkem_ss2]
+    call mlkem768_decaps
+    lea rdi, [rel lbl_mlkem_rej]
+    lea rsi, [rel mlkem_ss2]
+    mov edx, 32
     call print_hex_line
 
     xor edi, edi

@@ -92,12 +92,18 @@ extern wasm_jit_compile_module, wasm_jit_call, wasm_jit_free_module
 %define WI_CSP              88          ; dword
 %define WI_FSP              92          ; dword
 %define WI_LOCALS_TOP       96          ; qword
+%define WI_TABLE_LEN        128         ; dword
+%define WI_TABLE_MAX        132         ; dword
+%define WI_HAS_TABLE        136         ; dword
+%define WASM_MAX_TABLE      256
 
 ; WasmInstance Array Offsets
 %define WI_TYPES            256         ; 32 * 32 = 1024 (256..1279)
 %define WI_FUNCS            1280        ; 64 * 32 = 2048 (1280..3327)
 %define WI_GLOBALS          3328        ; 32 * 16 = 512  (3328..3839)
 %define WI_EXPORTS          3840        ; 32 * 32 = 1024 (3840..4863)
+; 4864..6911 reserved for WI_JIT_FUNCS (64 * 32 = 2048)
+%define WI_TABLE            6912        ; 256 * 4 = 1024 (6912..7935)
 %define WI_VSTACK           8192        ; 4096 * 8 = 32768 (8192..40959)
 %define WI_VSTACK_END       40960
 %define WI_LOCALS           40960       ; 2048 * 8 = 16384 (40960..57343)
@@ -321,12 +327,16 @@ wasm_instantiate:
     je .sec_type
     cmp ebp, 3
     je .sec_func
+    cmp ebp, 4
+    je .sec_table
     cmp ebp, 5
     je .sec_mem
     cmp ebp, 6
     je .sec_global
     cmp ebp, 7
     je .sec_export
+    cmp ebp, 9
+    je .sec_elem
     cmp ebp, 10
     je .sec_code
     cmp ebp, 11
@@ -443,6 +453,64 @@ wasm_instantiate:
     mov [rbx + WI_FUNCS + rcx + WF_RES_ARITY], r8d
     inc r14d
     jmp .func_loop
+
+    ; ---- Section 4: Table (funcref) ----
+.sec_table:
+    mov rdi, r12
+    mov rsi, [rsp]
+    call read_u32_leb
+    test rdx, rdx
+    jz .fail
+    mov r12, rdx
+    test eax, eax
+    jz .sec_next
+    ; Parse table 0 (elemtype = 0x70 funcref, limits)
+    cmp r12, [rsp]
+    jae .fail
+    cmp byte [r12], 0x70
+    jne .fail
+    inc r12
+    mov rdi, r12
+    mov rsi, [rsp]
+    call read_u32_leb
+    test rdx, rdx
+    jz .fail
+    mov r12, rdx
+    mov r14d, eax               ; flags
+    mov rdi, r12
+    mov rsi, [rsp]
+    call read_u32_leb
+    test rdx, rdx
+    jz .fail
+    mov r12, rdx
+    mov r15d, eax               ; min
+    cmp r15d, WASM_MAX_TABLE
+    ja .fail
+    mov eax, WASM_MAX_TABLE
+    test r14d, 1
+    jz .tbl_init
+    mov rdi, r12
+    mov rsi, [rsp]
+    call read_u32_leb
+    test rdx, rdx
+    jz .fail
+    mov r12, rdx
+    cmp eax, r15d
+    jb .fail
+    cmp eax, WASM_MAX_TABLE
+    jbe .tbl_init
+    mov eax, WASM_MAX_TABLE
+.tbl_init:
+    mov [rbx + WI_TABLE_LEN], r15d
+    mov [rbx + WI_TABLE_MAX], eax
+    mov dword [rbx + WI_HAS_TABLE], 1
+    xor ecx, ecx
+.tbl_fill:
+    cmp ecx, WASM_MAX_TABLE
+    jae .sec_next
+    mov dword [rbx + WI_TABLE + rcx*4], -1
+    inc ecx
+    jmp .tbl_fill
 
     ; ---- Section 5: Memory ----
 .sec_mem:
@@ -627,6 +695,71 @@ wasm_instantiate:
     mov [r15 + WE_IDX], eax
     inc r14d
     jmp .exp_loop
+
+    ; ---- Section 9: Element (active table init) ----
+.sec_elem:
+    mov rdi, r12
+    mov rsi, [rsp]
+    call read_u32_leb
+    test rdx, rdx
+    jz .fail
+    mov r12, rdx
+    mov r14d, eax               ; seg_cnt
+.elem_loop:
+    test r14d, r14d
+    jz .sec_next
+    dec r14d
+    mov rdi, r12
+    mov rsi, [rsp]
+    call read_u32_leb
+    test rdx, rdx
+    jz .fail
+    mov r12, rdx
+    test eax, eax               ; flags/tableidx == 0 -> active table 0
+    jnz .fail
+    cmp r12, [rsp]
+    jae .fail
+    cmp byte [r12], 0x41        ; i32.const
+    jne .fail
+    inc r12
+    mov rdi, r12
+    mov rsi, [rsp]
+    call read_i32_leb
+    test rdx, rdx
+    jz .fail
+    mov r12, rdx
+    mov r15d, eax               ; table offset
+    cmp r12, [rsp]
+    jae .fail
+    cmp byte [r12], 0x0B        ; end
+    jne .fail
+    inc r12
+    mov rdi, r12
+    mov rsi, [rsp]
+    call read_u32_leb
+    test rdx, rdx
+    jz .fail
+    mov r12, rdx
+    mov [rsp + 8], rax          ; vec_len
+    cmp dword [rbx + WI_HAS_TABLE], 0
+    je .fail
+.elem_vec:
+    cmp qword [rsp + 8], 0
+    je .elem_loop
+    dec qword [rsp + 8]
+    mov rdi, r12
+    mov rsi, [rsp]
+    call read_u32_leb
+    test rdx, rdx
+    jz .fail
+    mov r12, rdx
+    cmp eax, [rbx + WI_FUNC_CNT]
+    jae .fail
+    cmp r15d, [rbx + WI_TABLE_LEN]
+    jae .fail
+    mov [rbx + WI_TABLE + r15*4], eax
+    inc r15d
+    jmp .elem_vec
 
     ; ---- Section 10: Code ----
 .sec_code:
@@ -1532,7 +1665,7 @@ wasm_call_export:
     mov r15, [r8 + CF_LOCALS_PTR]
     jmp .dispatch
 
-    ; ---- call (0x10) ----
+    ; ---- call (0x10) & call_indirect (0x11) ----
 .op_call:
     mov rdi, r12
     mov rsi, r13
@@ -1542,8 +1675,77 @@ wasm_call_export:
     mov r12, rdx                ; caller's return PC
     cmp eax, [rbx + WI_FUNC_CNT]
     jae .trap
-
     mov r10d, eax               ; callee func_idx
+    jmp .op_call_invoke
+
+.op_call_indirect:
+    mov rdi, r12
+    mov rsi, r13
+    call read_u32_leb           ; expected type_idx
+    test rdx, rdx
+    jz .trap
+    mov r10d, eax               ; r10d = expected type_idx
+    mov rdi, rdx
+    mov rsi, r13
+    call read_u32_leb           ; table_idx (must be 0)
+    test rdx, rdx
+    jz .trap
+    test eax, eax
+    jnz .trap
+    mov r12, rdx
+    cmp r10d, [rbx + WI_TYPE_CNT]
+    jae .trap
+    cmp dword [rbx + WI_HAS_TABLE], 0
+    je .trap
+    VPOP1 rax                   ; elem_idx in eax
+    cmp eax, [rbx + WI_TABLE_LEN]
+    jae .trap
+    mov edx, [rbx + WI_TABLE + rax*4] ; callee func_idx
+    cmp edx, [rbx + WI_FUNC_CNT]
+    jae .trap
+    ; Type check: compare callee type vs expected type_idx (r10d)
+    mov eax, edx
+    shl eax, 5
+    mov ecx, [rbx + WI_FUNCS + rax + WF_TYPE_IDX]
+    cmp ecx, r10d
+    je .ci_type_ok
+    ; Structural signature check for identical duplicate types
+    shl ecx, 5
+    lea r8, [rbx + WI_TYPES + rcx]
+    mov eax, r10d
+    shl eax, 5
+    lea r9, [rbx + WI_TYPES + rax]
+    mov eax, [r8 + WT_PARAM_CNT]
+    cmp eax, [r9 + WT_PARAM_CNT]
+    jne .trap
+    mov ecx, [r8 + WT_RES_CNT]
+    cmp ecx, [r9 + WT_RES_CNT]
+    jne .trap
+    xor r11d, r11d
+.ci_pchk:
+    cmp r11d, eax
+    jae .ci_rchk
+    mov cl, [r8 + WT_PARAMS + r11]
+    cmp cl, [r9 + WT_PARAMS + r11]
+    jne .trap
+    inc r11d
+    jmp .ci_pchk
+.ci_rchk:
+    mov eax, [r8 + WT_RES_CNT]
+    xor r11d, r11d
+.ci_rchk_l:
+    cmp r11d, eax
+    jae .ci_type_ok
+    mov cl, [r8 + WT_RESULTS + r11]
+    cmp cl, [r9 + WT_RESULTS + r11]
+    jne .trap
+    inc r11d
+    jmp .ci_rchk_l
+.ci_type_ok:
+    mov r10d, edx               ; callee func_idx
+
+.op_call_invoke:
+    mov eax, r10d
     shl eax, 5
     lea r8, [rbx + WI_FUNCS + rax] ; callee WasmFunc*
     mov ecx, [r8 + WF_TYPE_IDX]
@@ -1991,6 +2193,79 @@ I64_CMP le_s, setle
 I64_CMP le_u, setbe
 I64_CMP ge_s, setge
 I64_CMP ge_u, setae
+
+    ; ====================================================================
+    ; f32 Comparisons (0x5B..0x60) - IEEE 754 NaN-safe via SSE ucomiss
+    ; ====================================================================
+.op_f32_eq:
+    VCHECK2
+    movd xmm0, [r14 - 16]
+    movd xmm1, [r14 - 8]
+    ucomiss xmm0, xmm1
+    sete al
+    setnp dl
+    and al, dl
+    movzx eax, al
+    sub r14, 8
+    mov [r14 - 8], rax
+    jmp .dispatch
+
+.op_f32_ne:
+    VCHECK2
+    movd xmm0, [r14 - 16]
+    movd xmm1, [r14 - 8]
+    ucomiss xmm0, xmm1
+    setne al
+    setp dl
+    or al, dl
+    movzx eax, al
+    sub r14, 8
+    mov [r14 - 8], rax
+    jmp .dispatch
+
+.op_f32_lt:
+    VCHECK2
+    movd xmm0, [r14 - 16]
+    movd xmm1, [r14 - 8]
+    ucomiss xmm1, xmm0
+    seta al
+    movzx eax, al
+    sub r14, 8
+    mov [r14 - 8], rax
+    jmp .dispatch
+
+.op_f32_gt:
+    VCHECK2
+    movd xmm0, [r14 - 16]
+    movd xmm1, [r14 - 8]
+    ucomiss xmm0, xmm1
+    seta al
+    movzx eax, al
+    sub r14, 8
+    mov [r14 - 8], rax
+    jmp .dispatch
+
+.op_f32_le:
+    VCHECK2
+    movd xmm0, [r14 - 16]
+    movd xmm1, [r14 - 8]
+    ucomiss xmm1, xmm0
+    setae al
+    movzx eax, al
+    sub r14, 8
+    mov [r14 - 8], rax
+    jmp .dispatch
+
+.op_f32_ge:
+    VCHECK2
+    movd xmm0, [r14 - 16]
+    movd xmm1, [r14 - 8]
+    ucomiss xmm0, xmm1
+    setae al
+    movzx eax, al
+    sub r14, 8
+    mov [r14 - 8], rax
+    jmp .dispatch
 
     ; ====================================================================
     ; f64 Comparisons (0x61..0x66) - IEEE 754 NaN-safe via SSE2 ucomisd
@@ -2469,6 +2744,123 @@ I64_CMP ge_u, setae
     jmp .dispatch
 
     ; ====================================================================
+    ; f32 Arithmetic (SSE scalar single-precision xmm0/xmm1)
+    ; ====================================================================
+.op_f32_abs:
+    VCHECK1
+    and dword [r14 - 8], 0x7FFFFFFF
+    mov eax, [r14 - 8]
+    mov [r14 - 8], rax
+    jmp .dispatch
+
+.op_f32_neg:
+    VCHECK1
+    xor dword [r14 - 8], 0x80000000
+    mov eax, [r14 - 8]
+    mov [r14 - 8], rax
+    jmp .dispatch
+
+.op_f32_trunc:
+    VCHECK1
+    movd xmm0, [r14 - 8]
+    mov eax, [r14 - 8]
+    and eax, 0x7FFFFFFF
+    cmp eax, 0x4B000000         ; |x| >= 2^23 or NaN/Inf -> unchanged
+    jae .dispatch
+    cvttss2si eax, xmm0
+    cvtsi2ss xmm0, eax
+    movd eax, xmm0
+    mov [r14 - 8], rax
+    jmp .dispatch
+
+.op_f32_floor:
+    VCHECK1
+    movd xmm0, [r14 - 8]
+    mov eax, [r14 - 8]
+    and eax, 0x7FFFFFFF
+    cmp eax, 0x4B000000
+    jae .dispatch
+    cvttss2si eax, xmm0
+    cvtsi2ss xmm1, eax
+    ucomiss xmm1, xmm0
+    jbe .f32fl_ok
+    dec eax
+    cvtsi2ss xmm1, eax
+.f32fl_ok:
+    movd eax, xmm1
+    mov [r14 - 8], rax
+    jmp .dispatch
+
+.op_f32_ceil:
+    VCHECK1
+    movd xmm0, [r14 - 8]
+    mov eax, [r14 - 8]
+    and eax, 0x7FFFFFFF
+    cmp eax, 0x4B000000
+    jae .dispatch
+    cvttss2si eax, xmm0
+    cvtsi2ss xmm1, eax
+    ucomiss xmm0, xmm1
+    jbe .f32ce_ok
+    inc eax
+    cvtsi2ss xmm1, eax
+.f32ce_ok:
+    movd eax, xmm1
+    mov [r14 - 8], rax
+    jmp .dispatch
+
+.op_f32_nearest:
+    VCHECK1
+    movd xmm0, [r14 - 8]
+    mov eax, [r14 - 8]
+    and eax, 0x7FFFFFFF
+    cmp eax, 0x4B000000
+    jae .dispatch
+    cvtss2si eax, xmm0
+    cvtsi2ss xmm1, eax
+    movd eax, xmm1
+    mov [r14 - 8], rax
+    jmp .dispatch
+
+.op_f32_sqrt:
+    VCHECK1
+    movd xmm0, [r14 - 8]
+    sqrtss xmm0, xmm0
+    movd eax, xmm0
+    mov [r14 - 8], rax
+    jmp .dispatch
+
+%macro F32_BIN 2
+.op_f32_%1:
+    VCHECK2
+    movd xmm0, [r14 - 16]
+    movd xmm1, [r14 - 8]
+    %2 xmm0, xmm1
+    movd eax, xmm0
+    sub r14, 8
+    mov [r14 - 8], rax
+    jmp .dispatch
+%endmacro
+
+F32_BIN add, addss
+F32_BIN sub, subss
+F32_BIN mul, mulss
+F32_BIN div, divss
+F32_BIN min, minss
+F32_BIN max, maxss
+
+.op_f32_copysign:
+    VCHECK2
+    mov eax, [r14 - 16]
+    mov edx, [r14 - 8]
+    and eax, 0x7FFFFFFF
+    and edx, 0x80000000
+    or eax, edx
+    sub r14, 8
+    mov [r14 - 8], rax
+    jmp .dispatch
+
+    ; ====================================================================
     ; f64 Arithmetic (SSE2 xmm0/xmm1)
     ; ====================================================================
 .op_f64_abs:
@@ -2530,6 +2922,21 @@ F64_BIN max, maxsd
     mov [r14 - 8], rax
     jmp .dispatch
 
+.op_i32_trunc_f32_s:
+    VCHECK1
+    movd xmm0, [r14 - 8]
+    cvttss2si eax, xmm0
+    mov [r14 - 8], rax
+    jmp .dispatch
+
+.op_i32_trunc_f32_u:
+    VCHECK1
+    movd xmm0, [r14 - 8]
+    cvttss2si rax, xmm0
+    mov eax, eax
+    mov [r14 - 8], rax
+    jmp .dispatch
+
 .op_i32_trunc_f64_s:
     VCHECK1
     movq xmm0, [r14 - 8]
@@ -2557,10 +2964,120 @@ F64_BIN max, maxsd
     mov [r14 - 8], rax
     jmp .dispatch
 
+.op_i64_trunc_f32_s:
+    VCHECK1
+    movd xmm0, [r14 - 8]
+    cvttss2si rax, xmm0
+    mov [r14 - 8], rax
+    jmp .dispatch
+
+.op_i64_trunc_f32_u:
+    VCHECK1
+    movd xmm0, [r14 - 8]
+    cvttss2si rax, xmm0
+    mov [r14 - 8], rax
+    jmp .dispatch
+
 .op_i64_trunc_f64_s:
     VCHECK1
     movq xmm0, [r14 - 8]
     cvttsd2si rax, xmm0
+    mov [r14 - 8], rax
+    jmp .dispatch
+
+.op_i64_trunc_f64_u:
+    VCHECK1
+    movq xmm0, [r14 - 8]
+    cvttsd2si rax, xmm0
+    mov [r14 - 8], rax
+    jmp .dispatch
+
+.op_f32_convert_i32_s:
+    VCHECK1
+    mov eax, [r14 - 8]
+    cvtsi2ss xmm0, eax
+    movd eax, xmm0
+    mov [r14 - 8], rax
+    jmp .dispatch
+
+.op_f32_convert_i32_u:
+    VCHECK1
+    mov eax, [r14 - 8]
+    cvtsi2ss xmm0, rax
+    movd eax, xmm0
+    mov [r14 - 8], rax
+    jmp .dispatch
+
+.op_f32_convert_i64_s:
+    VCHECK1
+    mov rax, [r14 - 8]
+    cvtsi2ss xmm0, rax
+    movd eax, xmm0
+    mov [r14 - 8], rax
+    jmp .dispatch
+
+.op_f32_convert_i64_u:
+    VCHECK1
+    mov rax, [r14 - 8]
+    test rax, rax
+    js .f32_u64_hi
+    cvtsi2ss xmm0, rax
+    movd eax, xmm0
+    mov [r14 - 8], rax
+    jmp .dispatch
+.f32_u64_hi:
+    mov rdx, rax
+    shr rax, 1
+    and edx, 1
+    or rax, rdx
+    cvtsi2ss xmm0, rax
+    addss xmm0, xmm0
+    movd eax, xmm0
+    mov [r14 - 8], rax
+    jmp .dispatch
+
+.op_f32_demote_f64:
+    VCHECK1
+    movq xmm0, [r14 - 8]
+    cvtsd2ss xmm0, xmm0
+    movd eax, xmm0
+    mov [r14 - 8], rax
+    jmp .dispatch
+
+.op_f64_promote_f32:
+    VCHECK1
+    movd xmm0, [r14 - 8]
+    cvtss2sd xmm0, xmm0
+    movq [r14 - 8], xmm0
+    jmp .dispatch
+
+.op_i32_extend8_s:
+    VCHECK1
+    movsx eax, byte [r14 - 8]
+    mov [r14 - 8], rax
+    jmp .dispatch
+
+.op_i32_extend16_s:
+    VCHECK1
+    movsx eax, word [r14 - 8]
+    mov [r14 - 8], rax
+    jmp .dispatch
+
+.op_i64_extend8_s:
+    VCHECK1
+    movsx rax, byte [r14 - 8]
+    mov [r14 - 8], rax
+    jmp .dispatch
+
+.op_i64_extend16_s:
+    VCHECK1
+    movsx rax, word [r14 - 8]
+    mov [r14 - 8], rax
+    jmp .dispatch
+
+.op_i64_extend32_s:
+    VCHECK1
+    movsxd rax, dword [r14 - 8]
     mov [r14 - 8], rax
     jmp .dispatch
 
@@ -2665,7 +3182,7 @@ F64_BIN max, maxsd
 
     ; 0x10..0x1F
     dd .op_call         - .wasm_op_table     ; 0x10 call
-    dd .op_trap         - .wasm_op_table     ; 0x11 call_indirect
+    dd .op_call_indirect - .wasm_op_table    ; 0x11 call_indirect
     times 8 dd .op_trap - .wasm_op_table     ; 0x12..0x19
     dd .op_drop         - .wasm_op_table     ; 0x1A drop
     dd .op_select       - .wasm_op_table     ; 0x1B select
@@ -2735,10 +3252,14 @@ F64_BIN max, maxsd
     dd .op_i64_le_u     - .wasm_op_table     ; 0x58 i64.le_u
     dd .op_i64_ge_s     - .wasm_op_table     ; 0x59 i64.ge_s
     dd .op_i64_ge_u     - .wasm_op_table     ; 0x5A i64.ge_u
-    times 5 dd .op_trap - .wasm_op_table     ; 0x5B..0x5F (f32 cmp)
+    dd .op_f32_eq       - .wasm_op_table     ; 0x5B f32.eq
+    dd .op_f32_ne       - .wasm_op_table     ; 0x5C f32.ne
+    dd .op_f32_lt       - .wasm_op_table     ; 0x5D f32.lt
+    dd .op_f32_gt       - .wasm_op_table     ; 0x5E f32.gt
+    dd .op_f32_le       - .wasm_op_table     ; 0x5F f32.le
 
     ; 0x60..0x6F
-    dd .op_trap         - .wasm_op_table     ; 0x60 (f32.ge)
+    dd .op_f32_ge       - .wasm_op_table     ; 0x60 f32.ge
     dd .op_f64_eq       - .wasm_op_table     ; 0x61 f64.eq
     dd .op_f64_ne       - .wasm_op_table     ; 0x62 f64.ne
     dd .op_f64_lt       - .wasm_op_table     ; 0x63 f64.lt
@@ -2785,10 +3306,22 @@ F64_BIN max, maxsd
     dd .op_i64_shr_u    - .wasm_op_table     ; 0x88 i64.shr_u
     dd .op_i64_rotl     - .wasm_op_table     ; 0x89 i64.rotl
     dd .op_i64_rotr     - .wasm_op_table     ; 0x8A i64.rotr
-    times 5 dd .op_trap - .wasm_op_table     ; 0x8B..0x8F
+    dd .op_f32_abs      - .wasm_op_table     ; 0x8B f32.abs
+    dd .op_f32_neg      - .wasm_op_table     ; 0x8C f32.neg
+    dd .op_f32_ceil     - .wasm_op_table     ; 0x8D f32.ceil
+    dd .op_f32_floor    - .wasm_op_table     ; 0x8E f32.floor
+    dd .op_f32_trunc    - .wasm_op_table     ; 0x8F f32.trunc
 
     ; 0x90..0x9F
-    times 9 dd .op_trap - .wasm_op_table     ; 0x90..0x98
+    dd .op_f32_nearest  - .wasm_op_table     ; 0x90 f32.nearest
+    dd .op_f32_sqrt     - .wasm_op_table     ; 0x91 f32.sqrt
+    dd .op_f32_add      - .wasm_op_table     ; 0x92 f32.add
+    dd .op_f32_sub      - .wasm_op_table     ; 0x93 f32.sub
+    dd .op_f32_mul      - .wasm_op_table     ; 0x94 f32.mul
+    dd .op_f32_div      - .wasm_op_table     ; 0x95 f32.div
+    dd .op_f32_min      - .wasm_op_table     ; 0x96 f32.min
+    dd .op_f32_max      - .wasm_op_table     ; 0x97 f32.max
+    dd .op_f32_copysign - .wasm_op_table     ; 0x98 f32.copysign
     dd .op_f64_abs      - .wasm_op_table     ; 0x99 f64.abs
     dd .op_f64_neg      - .wasm_op_table     ; 0x9A f64.neg
     times 4 dd .op_trap - .wasm_op_table     ; 0x9B..0x9E
@@ -2803,25 +3336,37 @@ F64_BIN max, maxsd
     dd .op_f64_max      - .wasm_op_table     ; 0xA5 f64.max
     dd .op_f64_copysign - .wasm_op_table     ; 0xA6 f64.copysign
     dd .op_i32_wrap_i64 - .wasm_op_table     ; 0xA7 i32.wrap_i64
-    times 2 dd .op_trap - .wasm_op_table     ; 0xA8..0xA9 (f32 trunc)
+    dd .op_i32_trunc_f32_s - .wasm_op_table  ; 0xA8 i32.trunc_f32_s
+    dd .op_i32_trunc_f32_u - .wasm_op_table  ; 0xA9 i32.trunc_f32_u
     dd .op_i32_trunc_f64_s - .wasm_op_table  ; 0xAA i32.trunc_f64_s
     dd .op_i32_trunc_f64_u - .wasm_op_table  ; 0xAB i32.trunc_f64_u
     dd .op_i64_extend_i32_s - .wasm_op_table ; 0xAC i64.extend_i32_s
     dd .op_i64_extend_i32_u - .wasm_op_table ; 0xAD i64.extend_i32_u
-    times 2 dd .op_trap - .wasm_op_table     ; 0xAE..0xAF (f32 trunc)
+    dd .op_i64_trunc_f32_s - .wasm_op_table  ; 0xAE i64.trunc_f32_s
+    dd .op_i64_trunc_f32_u - .wasm_op_table  ; 0xAF i64.trunc_f32_u
 
     ; 0xB0..0xBF
     dd .op_i64_trunc_f64_s - .wasm_op_table  ; 0xB0 i64.trunc_f64_s
-    times 6 dd .op_trap - .wasm_op_table     ; 0xB1..0xB6
+    dd .op_i64_trunc_f64_u - .wasm_op_table  ; 0xB1 i64.trunc_f64_u
+    dd .op_f32_convert_i32_s - .wasm_op_table ; 0xB2 f32.convert_i32_s
+    dd .op_f32_convert_i32_u - .wasm_op_table ; 0xB3 f32.convert_i32_u
+    dd .op_f32_convert_i64_s - .wasm_op_table ; 0xB4 f32.convert_i64_s
+    dd .op_f32_convert_i64_u - .wasm_op_table ; 0xB5 f32.convert_i64_u
+    dd .op_f32_demote_f64 - .wasm_op_table    ; 0xB6 f32.demote_f64
     dd .op_f64_convert_i32_s - .wasm_op_table ; 0xB7 f64.convert_i32_s
     dd .op_f64_convert_i32_u - .wasm_op_table ; 0xB8 f64.convert_i32_u
     dd .op_f64_convert_i64_s - .wasm_op_table ; 0xB9 f64.convert_i64_s
     dd .op_f64_convert_i64_u - .wasm_op_table ; 0xBA f64.convert_i64_u
-    dd .op_trap         - .wasm_op_table     ; 0xBB f64.promote_f32
+    dd .op_f64_promote_f32 - .wasm_op_table   ; 0xBB f64.promote_f32
     dd .op_nop          - .wasm_op_table     ; 0xBC i32.reinterpret_f32
     dd .op_nop          - .wasm_op_table     ; 0xBD i64.reinterpret_f64
     dd .op_nop          - .wasm_op_table     ; 0xBE f32.reinterpret_i32
     dd .op_nop          - .wasm_op_table     ; 0xBF f64.reinterpret_i64
 
-    ; 0xC0..0xFF
-    times 64 dd .op_trap - .wasm_op_table
+    ; 0xC0..0xFF (Sign-extension MVP + reserved)
+    dd .op_i32_extend8_s  - .wasm_op_table   ; 0xC0 i32.extend8_s
+    dd .op_i32_extend16_s - .wasm_op_table   ; 0xC1 i32.extend16_s
+    dd .op_i64_extend8_s  - .wasm_op_table   ; 0xC2 i64.extend8_s
+    dd .op_i64_extend16_s - .wasm_op_table   ; 0xC3 i64.extend16_s
+    dd .op_i64_extend32_s - .wasm_op_table   ; 0xC4 i64.extend32_s
+    times 59 dd .op_trap - .wasm_op_table

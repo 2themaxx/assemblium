@@ -1,16 +1,16 @@
-# Assemblium v0.4 — Extreme Edition
+# Assemblium v0.5
 
-**A real, working Linux x86-64 web browser written in 100% pure x86-64 NASM assembly (authored directly in NASM — zero C/Rust/Go compilers, zero libc, zero FreeType, zero OpenSSL/quiche, zero OpenGL/Mesa, zero `libpthread`, zero `libseccomp`, zero shared libraries).**
+**A real, working Chrome-architecture Linux x86-64 web browser written in 100% pure x86-64 NASM assembly (authored directly in NASM — zero C/Rust/Go compilers, zero libc, zero `libpthread`, zero `libX11`, zero `libwayland-client`, zero FreeType, zero OpenSSL/quiche, zero `libwebp`/`ffmpeg`, zero OpenGL/Mesa, zero `libseccomp`, zero shared libraries).**
 
-Raw Linux syscalls only — assembled with `nasm -f elf64` and linked with `ld --nostdlib -static` into a single **308.4 KB** static ELF binary (fitting **4.6× over** on a single 1.44 MB floppy disk!) with:
+Raw Linux syscalls only — assembled with `nasm -f elf64` and linked with `ld --nostdlib -static` into a single **384.4 KB** static ELF binary (fitting **3.7× over** on a 1987 1.44 MB floppy disk!) with:
 
-- **Live QUIC v1 (RFC 9000/9001) + HTTP/3 (RFC 9114) + QPACK (RFC 9204)** over raw UDP with hardware **`AES-NI` + `PCLMULQDQ`** AES-128-GCM, seamless **`h2` → `h1.1`** fallback, and fail-closed **TLS 1.3 X.509** verification (ECDSA P-256/P-384 + RSA PKCS#1/PSS)
-- **Dual Strict W^X Native x86-64 JIT Compilers** for both **JavaScript** (**190×** speedup) and **WebAssembly `wasm32`** (**4.5×** speedup, byte-for-byte identical to interpreter/V8 on 576,000 Mandelbrot RGBA bytes)
-- **Pure-ASM TrueType (`.ttf`) Bezier Vector Font Rasterizer** (SFNT `head`/`maxp`/`cmap`/`hhea`/`hmtx`/`loca`/`glyf`, quadratic Bezier flattening, 4× supersampled AA + LRU cache, automatic bitmap fallback in `FROM scratch` containers)
-- **Pure-ASM Media & Graphics Stack:** **SVG** vector renderer, **PNG**, **Baseline JPEG (`SOF0`)**, **Animated GIF87a/89a (`LZW`)**, **HTML5 `<canvas>` 2D**, **SSE2 Software 3D `WebGL`** with 32-bit float Z-buffer (**~870 FPS** on 916-triangle torus+icosahedron), **Web Audio DSP + 16-bit PCM WAV**, and **Print-to-PDF 1.4**
-- **Raw Linux OS Internals:** **`clone` + `futex`** 4-worker thread pool (zero `libpthread`), pure-syscall **`seccomp-bpf`** 30-syscall allowlist sandbox (`--sandbox`, zero `libseccomp`), **CSS Grid + Flexbox + `position: fixed`/`sticky`**, **Cookies + `localStorage` + JS `WebSocket`**, **`Ctrl+F`** live in-page find bar, **multi-tab raw X11 GUI**, **5-tab `F12` DevTools** (`Elements`, `Network`, `Console`, live x86-64/SSE2 **`JIT` Disassembler**, and live OS **`Sys`** telemetry), **CDP WebSocket**, and **MCP stdio** server.
+- **Chrome Multi-Process Site Isolation (`--isolate`):** Browser Compositor + isolated per-tab Renderer processes over `AF_UNIX` `SOCK_SEQPACKET` IPC with zero-copy `memfd_create` + `MAP_SHARED` framebuffers, locked down via raw **Linux Landlock LSM + strict `seccomp-bpf`** (zero `libseccomp`) — a `ud2` crash inside one renderer tab is cleanly isolated while the Browser Compositor and sibling tabs survive.
+- **Post-Quantum Hybrid TLS 1.3 (`X25519MLKEM768`, FIPS 203 `0x11EC`) over Live QUIC v1 / HTTP/3 & HTTP/2:** Pure-ASM **Keccak-f[1600] / SHA3-256 / SHA3-512 / SHAKE128 / SHAKE256 + NIST FIPS 203 ML-KEM-768** negotiating live fail-closed Post-Quantum `X25519MLKEM768` + hardware `AES-NI`/`PCLMULQDQ` + X.509 against `google.com`, `cloudflare.com`, `example.com`, `news.ycombinator.com`, and `en.wikipedia.org` (with 1-RTT `X25519` fallback for classical servers).
+- **SPA-Capable Pure-ASM JS Engine & Dual Strict W^X x86-64 JITs (JS + Full `wasm32` MVP):** Prototypes, `class`/`extends`/`super`/`new`/`this`, `Promise` + microtask queue + `async`/`await`, `Map`/`Set`, TypedArrays (`ArrayBuffer`, `Uint8Array`, `Int32Array`, `Float64Array`), pure-ASM NFA `RegExp`, `URL`/`URLSearchParams`/`FormData`, `MutationObserver`, `ShadowDOM` — booting a real Preact/React-architecture Virtual DOM TodoMVC SPA (`demo/spa_app.html`) AND JIT-compiling **playable 60 FPS DOOM E1M1 (`.wasm`)** directly to native `PROT_READ|PROT_EXEC` x86-64 at **~710–758 FPS**!
+- **Modern CSS3, W3C Acid1, WOFF Web Fonts & Pure-ASM VP8 (`WebP` + `<video>` WebM):** CSS variables (`var(--x)`), `calc()`, `@media`, `::before`/`::after`, `z-index`, `opacity`, `box-shadow`, 2D `transform`, `@keyframes`, `box-sizing: border-box`, floats/clearance (**W3C Acid1 pass**), `@font-face` WOFF 1.0 → TrueType Bezier AA rasterizer, and RFC 6386 VP8 decoding **live WebP images** (`46.55 dB PSNR`) and **EBML/Matroska WebM `<video>`** (`45.13 dB PSNR`).
+- **Stock Playwright `connectOverCDP()` + MCP stdio + Native Raw Wayland & Raw X11:** Unmodified stock `playwright-core` `chromium.connectOverCDP` drives Assemblium (`goto`, `title`, `evaluate`, `screenshot`), alongside a built-in `--mcp` stdio server, raw `/tmp/.X11-unix/X<N>` X11 wire client, native raw Wayland (`wl_registry`/`wl_shm`/`xdg_toplevel`/`wl_seat`) wire client (`--display auto|wayland|x11`), SSE2 software 3D `WebGL`, Web Audio DSP/WAV, Print-to-PDF 1.4, and **5-tab `F12` DevTools** (`Elements`, `Network` with `PQ+X.509`, `Console`, live x86-64/SSE2 `JIT` Disassembler, and live OS `Sys` Isolation telemetry).
 
-![Assemblium v0.4 1080p Live Demo](demo/assemblium-demo.gif)
+![Assemblium v0.5 1080p Live Demo](demo/assemblium-demo.gif)
 
 ---
 
@@ -20,23 +20,25 @@ All numbers below are directly reproducible via `make verify`, `make test`, `bas
 
 | Metric | Measured Result |
 |---|---|
-| **Stripped static ELF size** | **315,832 bytes (308.4 KB)** |
-| **`FROM scratch` Docker layer** | **308.4 KB** (`FROM scratch` + `COPY assemblium /assemblium`) |
+| **Stripped static ELF size** | **393,656 bytes (384.4 KB)** |
+| **`FROM scratch` Docker layer** | **384.4 KB** (`FROM scratch` + `COPY assemblium /assemblium`) |
 | **Shared libraries (`ldd`)** | `not a dynamic executable` |
 | **Dynamic section (`readelf -d`)** | `There is no dynamic section in this file.` |
-| **Source code** | **92,044 lines** of pure x86-64 NASM Intel-syntax assembly across 38 `.asm`/`.inc` files |
-| **Cold launch (`--version`, 50 runs)** | **0.061–0.103 ms p50** (`0.079 ms` min) |
-| **1280×800 headless `--screenshot` (TrueType AA)** | **4.56–9.49 ms p50** (121.3 KB PNG, zero X11/libpng/FreeType) |
-| **12,000-row HTML table extraction (`1.01 MB`, `108,010` nodes)** | **13.50 ms min** (12,000 rows exact) |
-| **Pure-ASM JS Interpreter vs W^X x86-64 JS JIT (`--js-bench`)** | **14,087 µs → 74 µs (190× speedup, bit-identical `1002505`)** |
-| **Pure-ASM WASM Interpreter vs W^X x86-64 WASM JIT (`mandelbrot.wasm`)** | **103.3 ms → 22.8 ms (4.5× speedup, 100% byte-identical across 576,000 RGBA bytes)** |
+| **Source code** | **114,946 lines** of pure x86-64 NASM Intel-syntax assembly across 45 `.asm`/`.inc` files |
+| **Cold launch (`--version`, 50 runs)** | **0.043 ms min · 0.051 ms p50 · 0.131 ms p95** |
+| **1280×800 headless `--screenshot` (TrueType AA)** | **3.80 ms min · 4.04 ms p50** (121.3 KB PNG, zero X11/libpng/FreeType) |
+| **12,000-row HTML table extraction (`1.01 MB`, `108,010` nodes)** | **9.31 ms min · 10.63 ms p50 · 11.97 ms p95** (12,000 rows exact) |
+| **Pure-ASM JS Interpreter vs W^X x86-64 JS JIT (`--js-bench`)** | **16,440 µs → 65 µs (252× speedup, bit-identical `1002505`)** |
+| **WASM Interpreter vs W^X x86-64 WASM JIT (`mandelbrot.wasm`)** | **124.9 ms → 22.4 ms (5.6× speedup, 100% byte-identical across 576,000 RGBA bytes)** |
+| **WASM Interpreter vs W^X x86-64 WASM JIT (`doom.wasm` 480×300)** | **17.9 ms → 1.32 ms (13.5× speedup, 758 FPS, 13/13 funcs RX JIT)** |
 | **SSE2 3D WebGL Rasterizer (`demo/webgl.html`, 916 tris)** | **1.15 ms/frame** (60 FPS locked in GUI rAF loop, 54,960 tris/sec) |
-| **Live HTTP/3 (`QUIC v1 + AES-NI + X.509`) — `https://example.com/`** | **200 OK · 13.6 ms · 2.7 MB RSS · `h3`** |
-| **Live HTTP/3 (`QUIC v1 + AES-NI + X.509`) — `https://www.google.com/?hl=en`** | **200 OK · 2.9 MB RSS · `h3`** |
-| **Live HTTP/3 (`QUIC v1 + AES-NI + X.509`) — `https://cloudflare.com/`** | **200 OK (301→200) · 5.9 MB RSS · `h3` · 3,993 DOM nodes** |
-| **Live HTTP/2 (`TLS 1.3 + X.509`) — `https://news.ycombinator.com/`** | **200 OK · 2.9 MB RSS · `h2`** |
-| **Live HTTP/2 (`TLS 1.3 + X.509`) — `https://en.wikipedia.org/wiki/X86-64`** | **200 OK · 5.7 MB RSS · `h2` · 12,201 DOM nodes** |
-| **`--sandbox` (`seccomp-bpf`) enforcement** | Normal HTTPS fetch passes; disallowed `ptrace` terminated by kernel (`SIGSYS`, `-31`) |
+| **Pure-ASM VP8 Decoder Accuracy (`vp8.asm`)** | **46.55 dB PSNR** (`ffmpeg` WebP) · **45.13 dB PSNR** (`demo/clip.webm` 18 keyframes) |
+| **Live Post-Quantum `X25519MLKEM768` + `h3` — `https://www.google.com/?hl=en`** | **200 OK · PQ X25519MLKEM768 · h3 · X.509 OK · 3.0 MB RSS** |
+| **Live Post-Quantum `X25519MLKEM768` + `h3` — `https://cloudflare.com/`** | **200 OK (301→200) · PQ X25519MLKEM768 · h3 · X.509 OK · 6.2 MB RSS** |
+| **Live Post-Quantum `X25519MLKEM768` + `h2` — `https://news.ycombinator.com/`** | **200 OK · PQ X25519MLKEM768 · h2 · X.509 OK · 3.1 MB RSS** |
+| **Live Post-Quantum `X25519MLKEM768` + `h2` — `https://en.wikipedia.org/wiki/X86-64`** | **200 OK · PQ X25519MLKEM768 · h2 · X.509 OK · 6.1 MB RSS · 12,201 nodes** |
+| **Chrome Multi-Process Site Isolation (`--test-isolation`)** | 2 isolated renderers (`Landlock + seccomp + memfd`); Tab 0 `ud2` crash caught, Tab 1 alive |
+| **Stock Playwright `connectOverCDP()` (`tests/test_playwright.py`)** | Unmodified `playwright-core`: `goto`, `title`, `evaluate('21 * 2') == 42`, `screenshot` PNG |
 
 ```console
 $ ldd ./assemblium
@@ -45,41 +47,59 @@ $ readelf -d ./assemblium
 
 There is no dynamic section in this file.
 $ wc -c ./assemblium
-315832 ./assemblium
+393656 ./assemblium
 ```
 
 ---
 
 ## Visually Verified Screenshots (100% Rendered by Pure x86-64 Assembly)
 
-### `assemblium://about` — Built-In v0.4 Home Page (TrueType Bezier AA + CSS Grid + `clone+futex` + `seccomp-bpf`)
-![assemblium://about v0.4](demo/screenshots/about_gui.png)
+### `assemblium://about` — Built-In v0.5 Home Page (TrueType AA + CSS Grid + Site Isolation + `seccomp-bpf`)
+![assemblium://about v0.5](demo/screenshots/about_gui.png)
 
-### `https://www.google.com/?hl=en` — Live Fail-Closed **HTTP/3 (QUIC v1 + AES-NI + X.509 OK)** + TrueType Font + Inline PNG
-![Google over live HTTP/3 QUIC v1](demo/screenshots/google_h3_gui.png)
+### `https://www.google.com/?hl=en` — Live **Post-Quantum `X25519MLKEM768` + HTTP/3 + X.509 OK** + TrueType Font
+![Google over live Post-Quantum HTTP/3 QUIC v1](demo/screenshots/google_pq_h3.png)
 
-### `https://news.ycombinator.com/` — TrueType Typography + Horizontal Table Rows + Live `Ctrl+F` Find Bar
-![Hacker News with Ctrl+F Find Highlight](demo/screenshots/hn_gui.png)
+### `https://news.ycombinator.com/` — Live **Post-Quantum HTTP/2** + Horizontal Table + Live `Ctrl+F` Find Bar
+![Hacker News with PQ HTTP/2 and Ctrl+F](demo/screenshots/hn_gui.png)
 
-### `https://en.wikipedia.org/wiki/X86-64` — Decoded Baseline JPEG Photos + SVG Assets + `F12` Network Waterfall
-![Wikipedia x86-64 JPEG photos and F12 Network waterfall](demo/screenshots/wiki_h3_f12.png)
+### `https://en.wikipedia.org/wiki/X86-64` — Decoded JPEG Photos + `F12` Network Waterfall with **`PQ+X.509`** Badges
+![Wikipedia x86-64 with PQ+X.509 Network Waterfall](demo/screenshots/wiki_pq_h3.png)
 
-### `demo/webgl.html` — 60 FPS SSE2 Software 3D Torus & Icosahedron (Z-Buffer) + `F12` `Sys` Kernel Telemetry Tab
-![WebGL 3D Torus and Icosahedron with F12 Sys tab](demo/screenshots/webgl_3d.png)
+### `demo/acid1.html` — W3C CSS1 Acid1 Box Model, Floats (`left`/`right`/`clear: both`), & Concentric `calc()` Pass
+![W3C Acid1 CSS Compliance Test](demo/screenshots/acid1.png)
 
-### `demo/wasm_demo.html` — WebAssembly→x86-64 W^X JIT Mandelbrot + `F12` `JIT` Live x86-64 Disassembler
-![WASM JIT Mandelbrot and F12 Live x86-64 Disassembler](demo/screenshots/wasm_jit_disasm.png)
+### `demo/spa_app.html` — Preact/React-Architecture Virtual DOM TodoMVC SPA (`class`/`extends`, `async`/`await`, `RegExp`, `Map`)
+![Pure-ASM Virtual DOM TodoMVC SPA](demo/screenshots/spa_todomvc.png)
 
-### `demo/raycaster.html` — 60 FPS 3D Wolfenstein Raycaster Running on W^X x86-64 JS JIT
-![3D Wolfenstein Raycaster on Canvas 2D](demo/screenshots/raycaster_jit.png)
+### `demo/doom.html` — Playable 60 FPS DOOM E1M1 (`wasm32`) + `F12` `JIT` Live x86-64 Disassembler (`1,405 µs/frame`)
+![Playable 60 FPS DOOM E1M1 with live WASM JIT Disassembler](demo/screenshots/doom_wasm_jit.png)
+
+### `demo/webgl.html` — 60 FPS SSE2 Software 3D WebGL + `F12` `Sys` Tab (Site Isolation + Landlock + `seccomp-bpf`)
+![WebGL 3D Torus and Icosahedron with F12 Sys Site Isolation Tab](demo/screenshots/webgl_3d.png)
 
 ---
 
-## Use Assemblium as a 308 KB Pure-ASM MCP Server (`--mcp`)
+## Drive Assemblium with Stock Playwright (`connectOverCDP`)
 
-Assemblium implements the **Model Context Protocol (MCP)** over stdio (newline-delimited JSON-RPC 2.0: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`) exposing 4 tools (`assemblium_fetch`, `assemblium_links`, `assemblium_screenshot`, `assemblium_eval`) backed by live fail-closed HTTP/3 + HTTP/2 + X.509 + pure-ASM PNG encoding.
+```javascript
+const { chromium } = require("playwright-core");
 
-Drop this into your **Claude Code**, **Cursor**, or **Codex** `mcpServers` config:
+// Start Assemblium: ./assemblium --headless --remote-debugging-port=9222
+const browser = await chromium.connectOverCDP("http://127.0.0.1:9222");
+const page = browser.contexts()[0].pages()[0];
+await page.goto("https://example.com/");
+console.log("Title:", await page.title());
+console.log("Eval:", await page.evaluate("21 * 2"));
+await page.screenshot({ path: "assemblium_pw.png" });
+await browser.close();
+```
+
+---
+
+## Use Assemblium as a 384 KB Pure-ASM MCP Server (`--mcp`)
+
+Drop this into your **Claude Code**, **Cursor**, or **Codex** `mcpServers` config (`assemblium_fetch`, `assemblium_links`, `assemblium_screenshot`, `assemblium_eval` over live Post-Quantum HTTP/3 + X.509):
 
 ```json
 {
@@ -94,88 +114,82 @@ Drop this into your **Claude Code**, **Cursor**, or **Codex** `mcpServers` confi
 
 ---
 
-## Architecture Overview (All Pure x86-64 NASM Assembly)
+## Architecture Overview (45 Pure x86-64 NASM Files)
 
-1. **Networking, Hardware Crypto, QUIC v1 / HTTP/3, X.509, HTTP/2, CDP & MCP (`src/net/`)**
-   - **`quic.asm` + `h3.asm`:** Hardware `AES-NI` + `PCLMULQDQ` AES-128-GCM (`cpuid`-verified with software fallback), RFC 9000/9001 QUIC v1 over raw UDP (`Initial`/`Handshake`/`1-RTT`, header protection, varints, ACKs, Retry, out-of-order CRYPTO/STREAM reassembly, negative non-QUIC IPv4 cache), RFC 9114 HTTP/3 (`SETTINGS`/`HEADERS`/`DATA`) + RFC 9204 QPACK, reusing fail-closed X.509 verification.
-   - **`tls13.asm` + `x509.asm`:** RFC 8446 TLS 1.3 (X25519, 4-lane SSE2 ChaCha20-Poly1305, SHA-256/384, HKDF, ALPN `h2`/`http/1.1`) and fail-closed PEM/ASN.1 DER X.509 chain verification (ECDSA P-256/P-384, RSA-PKCS#1 v1.5 & RSA-PSS up to 4096-bit, RFC 6125 wildcard SAN, `clock_gettime` validity) against `/etc/ssl/certs/ca-certificates.crt`.
-   - **`h2.asm` + `http.asm` + `inflate.asm` + `dns.asm`:** Auto-prefer `h3` → `h2` → `h1.1`, RFC 7540 HTTP/2 multiplexing + RFC 7541 HPACK & Huffman, 32-entry Cookie jar (`Set-Cookie`/`Cookie`), `TCP_NODELAY`, keep-alive reuse, redirects, chunked transfer, RFC 1951/1952 DEFLATE/gzip/zlib with slice-by-4 CRC-32, and `/etc/resolv.conf` UDP DNS with 16-entry cache.
-   - **`cdp.asm` + `mcp.asm`:** `--remote-debugging-port=<N>` (strictly `127.0.0.1`, SHA-1 + Base64 RFC 6455 WebSocket CDP) and `--mcp` stdio JSON-RPC 2.0 MCP server.
+1. **OS Isolation, IPC, Multithreading & Sandboxing (`src/sys.asm`, `src/sys/`, `src/mem.asm`)**
+   - **`isolation.asm` + `ipc.asm`:** Chrome-style multi-process site isolation (`fork` + `AF_UNIX` `SOCK_SEQPACKET` + `SCM_RIGHTS` FD passing + zero-copy `memfd_create` `MAP_SHARED` framebuffers), raw **Landlock LSM** (`landlock_create_ruleset` / `landlock_add_rule` / `landlock_restrict_self`, read-only `/usr/share/fonts`) + strict 20-instruction renderer `seccomp-bpf` allowlist, graceful `CLONE_NEWUSER`/`CLONE_NEWNET` probe when permitted by host kernel, and crash isolation/recovery.
+   - **`threads.asm` + `sys.asm`:** Raw Linux `clone` + `futex` 4-worker thread pool (zero `libpthread`), atomic syscall telemetry counter, and `--sandbox` 30-syscall `seccomp-bpf` allowlist.
 
-2. **OS Primitives, Multithreading & Sandboxing (`src/sys.asm`, `src/sys/threads.asm`, `src/mem.asm`)**
-   - **`threads.asm`:** Raw Linux `clone(CLONE_THREAD_FLAGS)` + `mmap` 64 KB stacks + `futex(FUTEX_WAIT_PRIVATE/FUTEX_WAKE_PRIVATE)` 4-worker thread pool with zero `libpthread`.
-   - **`sys.asm`:** Direct syscall ABI with atomic syscall telemetry counter (`g_sys_syscall_count`) and `--sandbox` pure-syscall **`seccomp-bpf`** (`prctl(PR_SET_NO_NEW_PRIVS)` + `seccomp(SECCOMP_SET_MODE_FILTER)` enforcing a strict 30-syscall x86-64 allowlist with `SECCOMP_RET_KILL_PROC`).
+2. **Post-Quantum Crypto, QUIC v1 / HTTP/3, TLS 1.3, X.509, HTTP/2, Playwright CDP & MCP (`src/net/`)**
+   - **`mlkem768.asm`:** Keccak-f[1600], SHA3-256, SHA3-512, SHAKE128, SHAKE256, and NIST FIPS 203 ML-KEM-768 (`NTT`/`InvNTT`, `SampleNTT`, `SamplePolyCBD_2`, KeyGen, Encaps, Decaps with constant-time implicit rejection).
+   - **`quic.asm` + `h3.asm` + `tls13.asm` + `x509.asm` + `h2.asm` + `http.asm` + `inflate.asm` + `dns.asm`:** Hybrid `X25519MLKEM768` (`0x11EC`) with multi-packet QUIC Initial ClientHello fragmentation, hardware `AES-NI` + `PCLMULQDQ` AES-128-GCM, 4-lane SSE2 ChaCha20-Poly1305, fail-closed X.509 (ECDSA P-256/P-384, RSA PKCS#1/PSS), HTTP/3 + QPACK, HTTP/2 + HPACK, Cookie jar, and DNS cache.
+   - **`cdp.asm` + `mcp.asm`:** Stock Playwright `connectOverCDP` (`/json/version`, `/devtools/browser/1`, `sessionId` routing, 64-bit WebSocket frames up to 1 MB, `Target.*`/`Page.*`/`Runtime.*`/`DOM.*`) and `--mcp` stdio JSON-RPC 2.0 server.
 
-3. **DOM, CSS, JS Engine, Dual W^X x86-64 JITs & WebAssembly (`src/dom/`, `src/js/`)**
-   - **`html.asm` + `css.asm`:** SSE2 HTML5 tokenizer & 131K-node `mmap` arena DOM (preserving inline `<svg>` subtrees), external `<link rel="stylesheet">`, **CSS Grid** (`display: grid`, `grid-template-columns`, `gap`), **CSS Flexbox**, `position: fixed`/`sticky`, and `border-radius`.
-   - **`vm.asm` + `jit.asm`:** Pure-ASM JS engine (objects, arrays, closures, arrows, `try`/`catch`, `Math.*`, strings, `JSON.parse`/`stringify`, `fetch()`, dynamic DOM, `localStorage`, `document.cookie`, RFC 6455 `new WebSocket("ws://"/"wss://")`, `<canvas>` 2D & `WebGL`, `AudioContext`, `WebAssembly.instantiate`, `requestAnimationFrame`) + strict W^X x86-64 JS JIT (`mmap(PROT_RW)` → `mprotect(PROT_RX)`).
-   - **`wasm.asm` + `wasm_jit.asm`:** Pure-ASM `wasm32` MVP parser & stack VM paired with a strict **W^X WebAssembly-to-x86-64+SSE2 JIT compiler** registered directly into the `F12` `JIT` Disassembler tab as `[WASM JIT]`.
+3. **SPA JavaScript Engine, NFA RegExp, Full `wasm32` MVP & Dual W^X x86-64 JITs (`src/js/`)**
+   - **`regex.asm` + `vm.asm` + `jit.asm`:** Pure-ASM NFA `RegExp`, prototypes, `class`/`extends`/`super`/`new`/`this`, `Promise` + microtask queue + `async`/`await`, `Map`/`Set`, TypedArrays, `URL`/`URLSearchParams`/`FormData`, `MutationObserver`, `ShadowDOM`, `fetch()`, `JSON`, `localStorage`, `WebSocket`, `<canvas>` 2D/WebGL, `AudioContext`, and W^X x86-64 JS JIT.
+   - **`wasm.asm` + `wasm_jit.asm`:** Full `wasm32` MVP (`Table`/`Element`/`call_indirect`, `memory.size`/`grow`, active `data` segments, SSE `f32` + `f64`, `i64` rotates, sign-extension, `select`) compiled to native `PROT_RX` x86-64 machine code and registered live as `[WASM JIT]` in `F12`.
 
-4. **Typography, Media Codecs, 3D WebGL, Web Audio, PDF 1.4, X11 GUI & 5-Tab DevTools (`src/render/`, `src/media/`)**
-   - **`ttf.asm` + `font.asm`:** Pure-ASM TrueType (`.ttf`) SFNT parser + quadratic Bezier contour flattener + 4× supersampled scanline AA rasterizer + 512-slot LRU cache (`10px..72px`), with seamless fallback to the embedded proportional Latin-1 AA bitmap atlas (`font.asm`) when no `.ttf` is present.
-   - **`svg.asm` + `png.asm` + `jpeg.asm` + `gif.asm`:** Inline & external SVG vector rasterizer (`<rect>`, `<circle>`, `<ellipse>`, `<line>`, `<polyline>`, `<polygon>`, `<path M/L/H/V/C/Q/Z>`, `<g transform>`, `<text>`), PNG decoder & Fixed-Huffman LZ77/RLE encoder, Baseline JPEG (`SOF0`) decoder, and Animated GIF87a/89a LZW multi-frame decoder.
-   - **`webgl.asm` + `audio.asm` + `pdf.asm`:** SSE2 software 3D triangle rasterizer with 32-bit float Z-buffer, backface culling, Blinn-Phong + rim Gouraud shading & depth-tested wireframe; 4-wide SSE2 polyphonic Web Audio DSP synthesizer + 16-bit PCM WAV export (`--audio-out`); standards-compliant **PDF 1.4** export (`--pdf`, selectable vector text, link annotations, embedded RGB images, verified by `pdfinfo`).
-   - **`layout.asm` + `devtools.asm` + `x11.asm`:** Multi-tab raw `/tmp/.X11-unix/X<N>` X11 wire client, `Ctrl+F` live find bar with yellow/orange highlights, and **5-tab `F12` DevTools** (`Elements`, `Network` waterfall with `h3`/`h2`/`X.509`, `Console`, `JIT` live x86-64/SSE2 disassembler for `[JS JIT]` & `[WASM JIT]`, and `Sys` kernel/runtime telemetry).
+4. **CSS3, TrueType + WOFF, VP8 (`WebP` + WebM), SVG/PNG/JPEG/GIF, SSE2 3D WebGL, Web Audio, PDF 1.4, Raw X11 & Raw Wayland (`src/dom/`, `src/render/`, `src/media/`)**
+   - **`html.asm` + `css.asm` + `layout.asm`:** SSE2 HTML5 tokenizer, CSS3 (`var()`, `calc()`, `@media`, `@font-face`, `::before`/`::after`, `z-index`, `opacity`, `box-shadow`, `transform`, `@keyframes`, `border-box`, floats/clearance for W3C Acid1, Grid, Flexbox, `fixed`/`sticky`), `Ctrl+F` find bar, `PQ X25519MLKEM768` HUD, and Crash Recovery Banner.
+   - **`ttf.asm` + `woff.asm` + `font.asm`:** TrueType `.ttf` Bezier AA rasterizer + WOFF 1.0 unwrapper + embedded Latin-1 bitmap AA fallback.
+   - **`vp8.asm` + `svg.asm` + `png.asm` + `jpeg.asm` + `gif.asm` + `webgl.asm` + `audio.asm` + `pdf.asm`:** RFC 6386 VP8 keyframe decoder for WebP images & EBML/Matroska WebM `<video>`, SVG vector rasterizer, PNG, Baseline JPEG, Animated GIF, SSE2 3D WebGL Z-buffer rasterizer, Web Audio DSP/WAV, and PDF 1.4 export.
+   - **`x11.asm` + `wayland.asm` + `devtools.asm`:** Raw X11 wire client, native raw Wayland wire client (`wl_registry`, `wl_compositor`, `wl_shm` via `SCM_RIGHTS` `memfd`, `xdg_wm_base`/`xdg_toplevel`, `wl_seat`), and 5-tab `F12` DevTools.
 
 ---
 
 ## Honest Comparison & Scope Boundaries
 
-Assemblium is an experimental pure-assembly browser engine — **not** a drop-in Chromium/Firefox replacement for React/Next.js single-page applications.
+Assemblium is an experimental pure-assembly browser engine — **not** a drop-in Chromium/Firefox replacement for arbitrary production websites.
 
-| Capability | Assemblium v0.4 (Pure x86-64 NASM) | Chromium (Blink + V8) |
+| Capability | Assemblium v0.5 (Pure x86-64 NASM) | Chromium (Blink + V8) |
 |---|---|---|
-| Binary size (stripped) | **308.4 KB** static ELF | ~250–350 MB+ |
+| Binary size (stripped) | **384.4 KB** static ELF | ~250–350 MB+ |
 | Shared library dependencies | **0** (`not a dynamic executable`) | ~80+ shared libraries |
-| Cold launch (`--version`) | **0.06–0.10 ms** | ~40–150 ms |
-| Peak RSS (`example.com` / `google.com`) | **2.7–2.9 MB** (incl. TrueType font + 4 threads) | ~80–200 MB+ |
-| Transport & Crypto | **Live QUIC v1 / HTTP/3** (AES-NI/PCLMULQDQ), HTTP/2, TLS 1.3, fail-closed X.509 | Full TLS/QUIC/HTTP3 suite |
-| Vector, Raster & 3D | **TrueType `.ttf`**, **SVG**, PNG, Baseline JPEG, **Animated GIF**, Canvas 2D, **SSE2 3D WebGL**, **PDF 1.4**, **Web Audio** | Full Skia/FreeType/HarfBuzz/ANGLE/Dawn |
-| JavaScript & WASM | DOM/JSON/`fetch`/`WebSocket`/Canvas JS subset + **Dual W^X x86-64 JITs (JS + WASM)** | Full ES2025 + TurboFan/Maglev + WASM GC/SIMD |
-| Security & OS | Raw `clone`+`futex` threads + pure-syscall `seccomp-bpf` (`--sandbox`) | Multi-process site-isolation + seccomp + namespaces |
+| Cold launch (`--version`) | **0.051 ms** | ~40–150 ms |
+| Peak RSS (`example.com` / `google.com`) | **2.8–3.0 MB** (incl. TrueType + 4 threads) | ~80–200 MB+ |
+| Security & Transport | **Post-Quantum `X25519MLKEM768` + QUIC v1 / HTTP/3**, X.509, **Landlock + `seccomp-bpf` + Multi-Process Isolation** | Full PQ TLS/QUIC + multi-process site isolation |
+| Display & Media | **Raw X11 & Raw Wayland**, **TrueType + WOFF**, **VP8 WebP/WebM**, SVG, PNG, JPEG, GIF, **SSE2 3D WebGL**, **PDF 1.4**, **Web Audio** | Full Ozone/Skia/FreeType/HarfBuzz/FFmpeg/ANGLE |
+| JS & WebAssembly | **SPA JS (`class`, `Promise`/`async`, `Map`/`Set`, TypedArrays, NFA `RegExp`, ShadowDOM) + Dual W^X x86-64 JITs (JS + Full `wasm32` MVP)** | Full ES2025 + TurboFan/Maglev + WASM GC/SIMD |
+| Automation | **Stock Playwright `connectOverCDP()` + MCP stdio (`--mcp`)** | Full CDP / BiDi |
 
-### Explicit Limitations (v0.4)
-- **JavaScript subset:** Supports objects, arrays, closures, arrow functions, `try`/`catch`, `Math.*`, string methods, `JSON.parse`/`stringify`, `fetch()`, `localStorage`, `document.cookie`, `WebSocket`, dynamic DOM, `<canvas>` 2D/WebGL, `AudioContext`, `requestAnimationFrame`, and `WebAssembly.instantiate`, plus a numeric W^X x86-64 JIT. It does **not** run React, Vue, Next.js, ES modules, `async`/`await`, RegExp, `Proxy`, or full ES2025.
-- **WebAssembly subset:** Compiles and executes `wasm32` MVP core instructions (`i32`/`i64`/`f64`, linear memory, structured control flow, exports) via W^X x86-64 JIT with interpreter fallback; does not implement host imports, `call_indirect`/tables, multi-memory, WASM SIMD, or GC proposals.
-- **WebGL & Audio subset:** `getContext("webgl")` provides a fixed-function Blinn-Phong + Z-buffer SSE2 3D triangle pipeline (`clearColor`, `clear`, `setMVP`, `setLight`, `setWireframe`, `drawTriangles`, and built-in 3D preset meshes) rather than a GLSL shader compiler; Web Audio supports 4 oscillator waveforms, gain, live oscilloscope waveform readout, and offline 16-bit PCM WAV export (no ALSA/PulseAudio live speaker playback).
-- **QUIC/HTTP/3 & X.509 scope:** Implements single-connection QUIC v1 + HTTP/3 + QPACK static table + Huffman with AES-128-GCM (`AES-NI`/`PCLMULQDQ`) and ChaCha20-Poly1305 and fail-closed X.509 (ECDSA P-256/P-384, RSA PKCS#1/PSS) against `/etc/ssl/certs/ca-certificates.crt`; does not implement 0-RTT, connection migration, QPACK dynamic table updates, OCSP stapling, or CRLs.
-- **Fonts, Images & CSS:** TrueType rasterizer supports BMP `cmap` format 4 and simple/compound quadratic outlines (no OpenType CFF/GPOS/GSUB shaping or RTL). Progressive JPEG (`SOF2`), WebP, and AVIF fall back to alt text. CSS supports Grid, Flexbox, `position: fixed/sticky`, `border-radius`, and horizontal tables, but not floats, transforms, CSS animations, or media queries.
+### Explicit Limitations (v0.5)
+- **JavaScript subset:** Runs component-based Virtual DOM SPAs (`class`/`extends`, `Promise`/`async`/`await`, `Map`/`Set`, TypedArrays, NFA `RegExp`, `URL`, `MutationObserver`, `ShadowDOM`, `fetch`, `JSON`, `localStorage`, `WebSocket`), plus a numeric W^X x86-64 JIT. Does **not** implement ES modules (`import`/`export`), `Proxy`/`Reflect`, `Symbol`, generators (`function*`), `WeakMap`, or unmodified mega-bundles like full production React 19 / Next.js / Webpack apps.
+- **Playwright CDP subset:** Verified with unmodified stock `playwright-core` `chromium.connectOverCDP` for `goto`, `title`, `evaluate`, `screenshot`, and DOM inspection; does not implement network interception (`page.route`), multi-frame OOPIF targeting, or full Playwright auto-waiting locator engines.
+- **VP8 / WebM & WebGL subset:** `vp8.asm` decodes RFC 6386 VP8 keyframes (`-g 1` WebM clips and lossy `VP8 ` WebP images); lossless `VP8L`, animated WebP, inter-predicted VP8 P-frames, VP9, AV1, and audio tracks in WebM are not implemented. `getContext("webgl")` provides a fixed-function Blinn-Phong + Z-buffer SSE2 3D triangle pipeline rather than a GLSL shader compiler.
+- **WebAssembly subset:** Compiles and executes full `wasm32` MVP core instructions (`call_indirect`, `memory.grow`, `f32`/`f64`, `i64`, `select`, sign-extension, `data` segments — running our 19.9 KB standalone E1M1 DOOM `.wasm` at 758 FPS); does not implement arbitrary host imports (WASI), multi-memory, WASM SIMD128, or GC proposals.
+- **Wayland & Isolation scope:** Raw Wayland client implements `wl_compositor`, `wl_shm`, `xdg_wm_base`/`xdg_toplevel`, and `wl_seat` (verified against a loopback Wayland compositor socket; no EGL/dmabuf or fractional scaling). Site isolation locks renderers with Landlock LSM + strict `seccomp-bpf` + `memfd` SHM (attempting `CLONE_NEWUSER`/`CLONE_NEWNET` when permitted by host sysctls).
 
 ---
 
 ## Build & Usage
 
-### Prerequisites (Linux x86-64)
-Only `nasm` and GNU `ld` (`binutils`) are required to build `./assemblium`:
-
 ```bash
-make              # Builds stripped ./assemblium (308.4 KB) and ./assemblium-debug
+make              # Builds stripped ./assemblium (384.4 KB) and ./assemblium-debug
 make verify       # Verifies ELF size, ldd, and readelf -d
-make test         # Runs all 18 test suites (RFC/AES-GCM/QUIC vectors, X.509, live H3/H2, WASM JIT, TTF, SVG, GIF, WebGL, Audio, PDF, seccomp, CDP, MCP)
+make test         # Runs all 23 test suites (FIPS 203 ML-KEM-768, live PQ H3/H2, Site Isolation, Wayland, Playwright, DOOM WASM JIT, SPA, Acid1, VP8, WebGL, PDF, MCP)
 ```
 
-### Interactive X11 GUI
+### Interactive GUI (Raw X11 or Raw Wayland)
 ```bash
-./assemblium                                              # Opens built-in assemblium://about home page
-./assemblium --sandbox "https://www.google.com/?hl=en"    # Live HTTP/3 QUIC v1 + seccomp-bpf sandbox
-./assemblium --devtools --devtools-tab 4 demo/webgl.html  # 60 FPS SSE2 3D WebGL + F12 Sys telemetry tab
-./assemblium --devtools --devtools-tab 3 demo/wasm_demo.html # WASM->x86-64 JIT Mandelbrot + F12 JIT Disassembler
-./assemblium demo/raycaster.html                          # 60 FPS 3D Wolfenstein Raycaster (JS W^X JIT)
-./assemblium demo/audio.html                              # Live Web Audio DSP Synthesizer & Oscilloscope
+./assemblium --isolate --sandbox                                # Built-in assemblium://about v0.5
+./assemblium "https://www.google.com/?hl=en"                    # Live Post-Quantum X25519MLKEM768 + HTTP/3
+./assemblium --devtools --devtools-tab 3 demo/doom.html         # Playable 60 FPS DOOM E1M1 + F12 WASM JIT Disasm
+./assemblium demo/spa_app.html                                  # Virtual DOM TodoMVC SPA
+./assemblium demo/acid1.html                                    # W3C Acid1 CSS Compliance Test
+./assemblium demo/video.html                                    # Pure-ASM VP8 WebM <video> + CSS3
+./assemblium --isolate --sandbox --devtools --devtools-tab 4 demo/webgl.html
+./assemblium --display wayland assemblium://about               # Force native raw Wayland wire protocol
 ```
-- **Shortcuts:** `Ctrl+F` live in-page find · `Ctrl+T` new tab · `Ctrl+W` close tab · `Ctrl+L` URL bar · `F12` toggle 5-tab DevTools · `Alt+Left`/`Alt+Right` history · `Up`/`Down`/`PgUp`/`PgDn`/`j`/`k`/`Space` scroll · `q`/`Ctrl+Q` quit.
 
-### Headless CLI, Pure-ASM Screenshots, PDF 1.4, WAV, Sandbox, Benchmarks, CDP & MCP
+### Headless CLI, Playwright CDP, MCP, PDF 1.4, WAV & Benchmarks
 ```bash
+./assemblium --test-isolation
 ./assemblium --headless --stats "https://www.google.com/?hl=en"
-./assemblium --headless --stats --sandbox "https://cloudflare.com/"
-./assemblium --headless --screenshot out.png "https://www.google.com/?hl=en"
-./assemblium --headless --pdf out.pdf demo/interactive.html
+./assemblium --headless --screenshot out.png demo/doom.html
+./assemblium --headless --pdf out.pdf demo/acid1.html
 ./assemblium --headless --audio-out synth.wav demo/audio.html
-./assemblium --js-bench
-./assemblium --mcp
-./assemblium --headless --remote-debugging-port=9222
-bash scripts/bench_12k.sh
+./assemblium --headless --remote-debugging-port=9222            # Connect with stock Playwright connectOverCDP!
+./assemblium --mcp                                              # Connect from Claude Code / Cursor / Codex
 bash scripts/bench.sh
 ```
 

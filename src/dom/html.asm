@@ -62,6 +62,7 @@ tname_center:     db "center", 0
 tname_link:       db "link", 0
 tname_canvas:     db "canvas", 0
 tname_svg:        db "svg", 0
+tname_video:      db "video", 0
 tname_unknown:    db "unknown", 0
 
 ; Tag aliases
@@ -138,7 +139,7 @@ tag_name_table:
     dq tname_code, tname_blockquote, tname_b, tname_i, tname_hr, tname_br
     dq tname_table, tname_tr, tname_th, tname_td, tname_img, tname_span
     dq tname_form, tname_input, tname_button, tname_label, tname_center, tname_link
-    dq tname_canvas, tname_svg, tname_unknown
+    dq tname_canvas, tname_svg, tname_video, tname_unknown
 
 tag_name_lens:
     db 0, 4, 4, 5, 5, 6
@@ -148,7 +149,7 @@ tag_name_lens:
     db 4, 10, 1, 1, 2, 2
     db 5, 2, 2, 2, 3, 4
     db 4, 5, 6, 5, 6, 4
-    db 6, 3, 7
+    db 6, 3, 5, 7
 
 align 8
 void_extra_ptrs:
@@ -409,11 +410,11 @@ dom_tag_from_name:
     mov r12, rdi
     mov r13, rsi
 
-    ; Loop TAG_HTML (1) .. TAG_SVG (45)
+    ; Loop TAG_HTML (1) .. TAG_VIDEO (46)
     mov ebx, 1
     lea r14, [rel tag_name_table]
 .loop:
-    cmp ebx, TAG_SVG
+    cmp ebx, TAG_VIDEO
     ja .check_aliases
     lea rax, [rel tag_name_lens]
     movzx ecx, byte [rax + rbx]

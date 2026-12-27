@@ -815,6 +815,7 @@ chunked_is_complete:
 %define H_DNS_US        220     ; dword: DNS resolve microseconds
 %define H_TLS_US        224     ; dword: TLS+X.509 handshake microseconds
 %define H_CERT_OK       228     ; dword: X.509 verified flag
+%define H_USED_PQ       232     ; dword: Post-Quantum X25519MLKEM768 flag
 %define H_DNS_T0        240     ; qword: DNS timer start
 %define H_H2REQ         288     ; 48 bytes (H2REQ_SIZE)
 %define H_SOCKADDR      304     ; 16 bytes
@@ -849,6 +850,7 @@ http_fetch:
     mov dword [rbp - H_DNS_US], 0
     mov dword [rbp - H_TLS_US], 0
     mov dword [rbp - H_CERT_OK], 0
+    mov dword [rbp - H_USED_PQ], 0
     mov qword [rbp - H_WIRE_LEN], 0
     mov qword [rbp - H_BUF_PTR], 0
     mov qword [rbp - H_BUF_CAP], 0
@@ -964,6 +966,7 @@ http_fetch:
     mov dword [r12 + RESP_USED_TLS], 0
     mov dword [r12 + RESP_USED_H2], 0
     mov dword [r12 + RESP_USED_H3], 0
+    mov dword [r12 + RESP_USED_PQ], 0
     mov dword [r12 + RESP_CERT_VERIFIED], 0
     mov dword [r12 + RESP_DNS_US], 0
     mov dword [r12 + RESP_TLS_US], 0
@@ -1119,6 +1122,7 @@ http_fetch:
     mov dword [rbp - H_USED_TLS], 0
     mov dword [rbp - H_TLS_US], 0
     mov dword [rbp - H_CERT_OK], 0
+    mov dword [rbp - H_USED_PQ], 0
     and byte [rbp - H_FLAGS], HFL_RETRY_DONE
 
     ; 0. Try reusing same-origin keep-alive connection (HTTP/2 or HTTP/1.1) from g_ka_*
@@ -1150,6 +1154,8 @@ http_fetch:
     mov dword [rbp - H_USED_TLS], 1
     mov eax, [rel g_ka_tls + TLS_CERT_VERIFIED]
     mov [rbp - H_CERT_OK], eax
+    mov eax, [rel g_ka_tls + TLS_USED_PQ]
+    mov [rbp - H_USED_PQ], eax
     mov eax, [rel g_ka_tls + TLS_HS_US]
     mov [rbp - H_TLS_US], eax
     jmp .do_h2_fetch
@@ -1171,6 +1177,8 @@ http_fetch:
     mov dword [rbp - H_USED_TLS], 1
     mov eax, [rbp - H_TLS + TLS_CERT_VERIFIED]
     mov [rbp - H_CERT_OK], eax
+    mov eax, [rbp - H_TLS + TLS_USED_PQ]
+    mov [rbp - H_USED_PQ], eax
     mov eax, [rbp - H_TLS + TLS_HS_US]
     mov [rbp - H_TLS_US], eax
     jmp .build_req
@@ -1241,6 +1249,8 @@ http_fetch:
     mov dword [rbp - H_USED_TLS], 1
     mov eax, [rbp - H_TLS + TLS_CERT_VERIFIED]
     mov [rbp - H_CERT_OK], eax
+    mov eax, [rbp - H_TLS + TLS_USED_PQ]
+    mov [rbp - H_USED_PQ], eax
     mov eax, [rbp - H_TLS + TLS_HS_US]
     mov [rbp - H_TLS_US], eax
 
@@ -1376,7 +1386,9 @@ http_fetch:
     jmp .fetch_loop
 
 .h2_finish:
-    ; Populate DNS timing, final URL, and total elapsed microseconds
+    ; Populate PQ flag, DNS timing, final URL, and total elapsed microseconds
+    mov eax, [rbp - H_USED_PQ]
+    mov [r15 + RESP_USED_PQ], eax
     mov eax, [rbp - H_DNS_US]
     mov [r15 + RESP_DNS_US], eax
     mov rcx, [rbp - H_CUR_URL_LEN]
@@ -2395,6 +2407,8 @@ http_fetch:
     mov [r15 + RESP_USED_TLS], eax
     mov dword [r15 + RESP_USED_H2], 0
     mov dword [r15 + RESP_USED_H3], 0
+    mov eax, [rbp - H_USED_PQ]
+    mov [r15 + RESP_USED_PQ], eax
     mov eax, [rbp - H_CERT_OK]
     mov [r15 + RESP_CERT_VERIFIED], eax
     mov eax, [rbp - H_DNS_US]
@@ -2645,6 +2659,8 @@ http_fetch_batch_same_origin:
     jmp .post_next
 
 .item_ok:
+    mov eax, [rel g_ka_tls + TLS_USED_PQ]
+    mov [r14 + RESP_USED_PQ], eax
     mov rax, [rbp - B_ELAPSED_US]
     mov [r14 + RESP_ELAPSED_US], rax
     mov dword [r14 + RESP_DNS_US], 0

@@ -24,21 +24,32 @@
 %define SYS_accept          43
 %define SYS_sendto          44
 %define SYS_recvfrom        45
+%define SYS_sendmsg         46
+%define SYS_recvmsg         47
 %define SYS_shutdown        48
 %define SYS_bind            49
 %define SYS_listen          50
+%define SYS_socketpair      53
 %define SYS_setsockopt      54
 %define SYS_clone           56
+%define SYS_fork            57
 %define SYS_exit            60
+%define SYS_wait4           61
+%define SYS_kill            62
 %define SYS_fcntl           72
+%define SYS_ftruncate       77
 %define SYS_prctl           157
 %define SYS_futex           202
 %define SYS_clock_gettime   228
 %define SYS_exit_group      231
 %define SYS_openat          257
+%define SYS_unshare         272
 %define SYS_seccomp         317
 %define SYS_getrandom       318
 %define SYS_memfd_create    319
+%define SYS_landlock_create_ruleset 444
+%define SYS_landlock_add_rule       445
+%define SYS_landlock_restrict_self  446
 
 ; Standard file descriptors
 %define STDIN_FD            0
@@ -64,6 +75,7 @@
 %define PROT_RW             3
 %define PROT_EXEC           4
 %define PROT_RX             5
+%define MAP_SHARED          0x01
 %define MAP_PRIVATE         0x02
 %define MAP_ANONYMOUS       0x20
 %define MAP_PRIV_ANON       0x22
@@ -73,11 +85,36 @@
 %define AF_INET             2
 %define SOCK_STREAM         1
 %define SOCK_DGRAM          2
+%define SOCK_SEQPACKET      5
 %define SOL_SOCKET          1
+%define SCM_RIGHTS          1
 %define SO_REUSEADDR        2
 %define IPPROTO_TCP         6
 %define TCP_NODELAY         1
 %define SHUT_RDWR           2
+%define O_PATH              0x200000
+%define WNOHANG             1
+%define SIGKILL             9
+%define SIGTERM             15
+%define CLONE_NEWUSER       0x10000000
+%define CLONE_NEWNET        0x40000000
+
+; Landlock LSM constants (Linux >= 5.13, zero libc)
+%define LANDLOCK_RULE_PATH_BENEATH      1
+%define LANDLOCK_ACCESS_FS_EXECUTE      0x0001
+%define LANDLOCK_ACCESS_FS_WRITE_FILE   0x0002
+%define LANDLOCK_ACCESS_FS_READ_FILE    0x0004
+%define LANDLOCK_ACCESS_FS_READ_DIR     0x0008
+%define LANDLOCK_ACCESS_FS_REMOVE_DIR   0x0010
+%define LANDLOCK_ACCESS_FS_REMOVE_FILE  0x0020
+%define LANDLOCK_ACCESS_FS_MAKE_CHAR    0x0040
+%define LANDLOCK_ACCESS_FS_MAKE_DIR     0x0080
+%define LANDLOCK_ACCESS_FS_MAKE_REG     0x0100
+%define LANDLOCK_ACCESS_FS_MAKE_SOCK    0x0200
+%define LANDLOCK_ACCESS_FS_MAKE_FIFO    0x0400
+%define LANDLOCK_ACCESS_FS_MAKE_BLOCK   0x0800
+%define LANDLOCK_ACCESS_FS_MAKE_SYM     0x1000
+%define LANDLOCK_ACCESS_FS_ALL_V1       0x1FFF
 
 ; poll constants
 %define POLLIN              0x0001

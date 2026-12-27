@@ -101,7 +101,7 @@ g_ttf_max_y:        resq 1
 
 section .text
 
-global ttf_init, ttf_is_active, ttf_get_cache_stats
+global ttf_init, ttf_load_memory, ttf_is_active, ttf_get_cache_stats
 global ttf_measure_char, ttf_measure_text, ttf_draw_char
 global g_ttf_cache_hits, g_ttf_cache_misses
 
@@ -192,6 +192,328 @@ ttf_get_cache_stats:
     ret
 
 ; ============================================================================
+; ttf_load_memory(rdi=sfnt_ptr, rsi=sfnt_len) -> rax=1 if loaded, 0 on error
+; Parses an in-memory SFNT (.ttf) buffer (used by both ttf_init and woff_load),
+; updates active font tables, and clears the 512-slot glyph cache.
+; ============================================================================
+ttf_load_memory:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 120                ; 6 pushes + ret + 120 = 176 (16-byte aligned!)
+
+    ; Locals on stack (so failures never clobber an active font!):
+    ; [rsp + 0]   = head_ptr
+    ; [rsp + 8]   = maxp_ptr
+    ; [rsp + 16]  = cmap_ptr
+    ; [rsp + 24]  = hhea_ptr
+    ; [rsp + 32]  = cmap_len
+    ; [rsp + 40]  = hmtx_ptr
+    ; [rsp + 48]  = hmtx_len
+    ; [rsp + 56]  = loca_ptr
+    ; [rsp + 64]  = loca_len
+    ; [rsp + 72]  = glyf_ptr
+    ; [rsp + 80]  = glyf_len
+    ; [rsp + 88]  = units_per_em (d) / loca_fmt (d)
+    ; [rsp + 96]  = num_glyphs (d) / num_hmetrics (d)
+    ; [rsp + 104] = ascent (d) / descent (d)
+
+    mov rbx, rdi                ; font_base
+    mov r13, rsi                ; font_size
+    test rbx, rbx
+    jz .fail
+    cmp r13, 64
+    jb .fail
+    cmp r13, (32 * 1024 * 1024)
+    ja .fail
+
+    ; Validate SFNT offset table: numTables at +4 (BE)
+    movzx r14d, word [rbx + 4]
+    rol r14w, 8                 ; big-endian u16 -> host
+    test r14d, r14d
+    jz .fail
+    cmp r14d, 256
+    ja .fail
+    mov eax, r14d
+    shl eax, 4
+    add eax, 12
+    cmp rax, r13
+    ja .fail
+
+    ; Clear local table pointers
+    xor eax, eax
+    mov [rsp + 0], rax
+    mov [rsp + 8], rax
+    mov [rsp + 16], rax
+    mov [rsp + 24], rax
+    mov [rsp + 32], rax
+    mov [rsp + 40], rax
+    mov [rsp + 48], rax
+    mov [rsp + 56], rax
+    mov [rsp + 64], rax
+    mov [rsp + 72], rax
+    mov [rsp + 80], rax
+
+    ; Scan SFNT table directory
+    xor ecx, ecx                ; i = 0
+.dir_loop:
+    cmp ecx, r14d
+    jae .dir_done
+    mov eax, ecx
+    shl eax, 4
+    lea r8, [rbx + rax + 12]    ; table record
+    mov r9d, [r8]               ; 4-byte ASCII tag (in memory order)
+    mov r10d, [r8 + 8]
+    bswap r10d                  ; offset
+    mov r11d, [r8 + 12]
+    bswap r11d                  ; length
+
+    ; Bounds check offset + length <= file_size
+    lea rax, [r10 + r11]
+    cmp rax, r13
+    ja .dir_next
+    lea rdx, [rbx + r10]        ; table_ptr
+
+    cmp r9d, 'head'
+    je .t_head
+    cmp r9d, 'maxp'
+    je .t_maxp
+    cmp r9d, 'cmap'
+    je .t_cmap
+    cmp r9d, 'hhea'
+    je .t_hhea
+    cmp r9d, 'hmtx'
+    je .t_hmtx
+    cmp r9d, 'loca'
+    je .t_loca
+    cmp r9d, 'glyf'
+    je .t_glyf
+    jmp .dir_next
+
+.t_head:
+    cmp r11d, 54
+    jb .dir_next
+    mov [rsp + 0], rdx
+    jmp .dir_next
+.t_maxp:
+    cmp r11d, 6
+    jb .dir_next
+    mov [rsp + 8], rdx
+    jmp .dir_next
+.t_cmap:
+    cmp r11d, 12
+    jb .dir_next
+    mov [rsp + 16], rdx
+    mov [rsp + 32], r11
+    jmp .dir_next
+.t_hhea:
+    cmp r11d, 36
+    jb .dir_next
+    mov [rsp + 24], rdx
+    jmp .dir_next
+.t_hmtx:
+    mov [rsp + 40], rdx
+    mov [rsp + 48], r11
+    jmp .dir_next
+.t_loca:
+    mov [rsp + 56], rdx
+    mov [rsp + 64], r11
+    jmp .dir_next
+.t_glyf:
+    mov [rsp + 72], rdx
+    mov [rsp + 80], r11
+.dir_next:
+    inc ecx
+    jmp .dir_loop
+
+.dir_done:
+    ; Verify all 7 required tables were located
+    cmp qword [rsp + 0], 0
+    je .fail
+    cmp qword [rsp + 8], 0
+    je .fail
+    cmp qword [rsp + 16], 0
+    je .fail
+    cmp qword [rsp + 24], 0
+    je .fail
+    cmp qword [rsp + 40], 0
+    je .fail
+    cmp qword [rsp + 56], 0
+    je .fail
+    cmp qword [rsp + 72], 0
+    je .fail
+
+    ; Parse head: unitsPerEm (+18 u16 BE), indexToLocFormat (+50 i16 BE)
+    mov r8, [rsp + 0]
+    movzx eax, word [r8 + 18]
+    rol ax, 8
+    test eax, eax
+    jz .fail
+    mov [rsp + 88], eax
+    movzx eax, word [r8 + 50]
+    rol ax, 8
+    movsx eax, ax
+    mov [rsp + 92], eax
+
+    ; Parse maxp: numGlyphs (+4 u16 BE)
+    mov r8, [rsp + 8]
+    movzx eax, word [r8 + 4]
+    rol ax, 8
+    test eax, eax
+    jz .fail
+    mov [rsp + 96], eax
+
+    ; Parse hhea: ascent (+4 i16 BE), descent (+6 i16 BE), numberOfHMetrics (+34 u16 BE)
+    mov r8, [rsp + 24]
+    movzx eax, word [r8 + 4]
+    rol ax, 8
+    movsx eax, ax
+    mov [rsp + 104], eax
+    movzx eax, word [r8 + 6]
+    rol ax, 8
+    movsx eax, ax
+    mov [rsp + 108], eax
+    movzx eax, word [r8 + 34]
+    rol ax, 8
+    test eax, eax
+    jz .fail
+    mov [rsp + 100], eax
+
+    ; Parse cmap: locate format 4 Unicode BMP subtable
+    mov r8, [rsp + 16]          ; cmap_ptr
+    mov r9, [rsp + 32]          ; cmap_len
+    movzx r10d, word [r8 + 2]
+    rol r10w, 8                 ; numSubtables
+    xor ecx, ecx
+    xor r15, r15                ; chosen subtable ptr
+.cmap_loop:
+    cmp ecx, r10d
+    jae .cmap_done
+    lea rax, [rcx * 8 + 12]
+    cmp rax, r9
+    ja .cmap_done
+    lea rdx, [r8 + rcx * 8 + 4]
+    movzx eax, word [rdx]
+    rol ax, 8                   ; platformID
+    movzx esi, word [rdx + 2]
+    rol si, 8                   ; encodingID
+    mov edi, [rdx + 4]
+    bswap edi                   ; subtable offset
+    lea r11, [rdi + 16]
+    cmp r11, r9
+    ja .cmap_next
+    lea r11, [r8 + rdi]         ; subtable ptr
+    movzx r12d, word [r11]
+    rol r12w, 8                 ; format
+    cmp r12d, 4
+    jne .cmap_next
+    cmp eax, 3
+    jne .cmap_chk0
+    cmp esi, 1
+    jne .cmap_next
+    mov r15, r11
+    jmp .cmap_done
+.cmap_chk0:
+    test eax, eax
+    jnz .cmap_next
+    test r15, r15
+    jnz .cmap_next
+    mov r15, r11
+.cmap_next:
+    inc ecx
+    jmp .cmap_loop
+
+.cmap_done:
+    test r15, r15
+    jz .fail
+    movzx r12d, word [r15 + 6]
+    rol r12w, 8                 ; segCountX2
+    shr r12d, 1                 ; segCount
+    test r12d, r12d
+    jz .fail
+
+    ; Ensure glyph cache is allocated (reuse if already allocated!)
+    mov rax, [rel g_ttf_cache_ptr]
+    test rax, rax
+    jnz .have_cache
+    mov rdi, TTF_CACHE_SLOTS * TTF_SLOT_SIZE
+    call mem_alloc_pages
+    test rax, rax
+    jz .fail
+    mov [rel g_ttf_cache_ptr], rax
+.have_cache:
+    ; Clear all 512 cache slots (TSLOT_CP = -1) so new web font glyphs rasterize fresh
+    mov rdx, rax
+    mov ecx, TTF_CACHE_SLOTS
+.init_cache:
+    mov dword [rdx + TSLOT_CP], -1
+    add rdx, TTF_SLOT_SIZE
+    dec ecx
+    jnz .init_cache
+
+    ; Ensure rasterizer scratch buffer is allocated
+    cmp qword [rel g_ttf_scratch_ptr], 0
+    jne .commit
+    mov rdi, TTF_SCRATCH_SIZE
+    call mem_alloc_pages
+    test rax, rax
+    jz .fail
+    mov [rel g_ttf_scratch_ptr], rax
+
+.commit:
+    mov [rel g_ttf_data], rbx
+    mov [rel g_ttf_size], r13
+    mov [rel g_ttf_cmap4_ptr], r15
+    mov [rel g_ttf_cmap4_segs], r12d
+    mov rax, [rsp + 40]
+    mov [rel g_ttf_hmtx_ptr], rax
+    mov rax, [rsp + 48]
+    mov [rel g_ttf_hmtx_len], rax
+    mov rax, [rsp + 56]
+    mov [rel g_ttf_loca_ptr], rax
+    mov rax, [rsp + 64]
+    mov [rel g_ttf_loca_len], rax
+    mov rax, [rsp + 72]
+    mov [rel g_ttf_glyf_ptr], rax
+    mov rax, [rsp + 80]
+    mov [rel g_ttf_glyf_len], rax
+    mov eax, [rsp + 88]
+    mov [rel g_ttf_units_per_em], eax
+    mov eax, [rsp + 92]
+    mov [rel g_ttf_loca_fmt], eax
+    mov eax, [rsp + 96]
+    mov [rel g_ttf_num_glyphs], eax
+    mov eax, [rsp + 100]
+    mov [rel g_ttf_num_hmetrics], eax
+    mov eax, [rsp + 104]
+    mov [rel g_ttf_ascent], eax
+    mov eax, [rsp + 108]
+    mov [rel g_ttf_descent], eax
+
+    mov qword [rel g_ttf_cache_hits], 0
+    mov qword [rel g_ttf_cache_misses], 0
+    mov dword [rel g_ttf_active], 1
+
+    mov eax, 1
+    jmp .epilogue
+
+.fail:
+    xor eax, eax
+.epilogue:
+    add rsp, 120
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; ============================================================================
 ; ttf_init(rdi=path_cstr_or_null) -> rax=1 if loaded, 0 if unavailable
 ; ============================================================================
 ttf_init:
@@ -200,9 +522,7 @@ ttf_init:
     push rbx
     push r12
     push r13
-    push r14
-    push r15
-    sub rsp, 200                ; stat buf (144) + locals, 16-byte aligned
+    sub rsp, 152                ; stat buf (144) + align (4 pushes+ret+152=192)
 
     ; If already active, return 1
     cmp dword [rel g_ttf_active], 0
@@ -249,241 +569,10 @@ ttf_init:
     cmp rax, -4096
     jae .fail
 
-    mov rbx, rax                ; font_base
-    mov [rel g_ttf_data], rbx
-    mov [rel g_ttf_size], r13
-
-    ; Validate SFNT offset table: numTables at +4 (BE)
-    movzx r14d, word [rbx + 4]
-    rol r14w, 8                 ; big-endian u16 -> host
-    test r14d, r14d
-    jz .fail
-    cmp r14d, 256
-    ja .fail
-    mov eax, r14d
-    shl eax, 4
-    add eax, 12
-    cmp rax, r13
-    ja .fail
-
-    ; Clear table pointers on stack:
-    ; [rsp+144]=head, [rsp+152]=maxp, [rsp+160]=cmap, [rsp+168]=hhea
-    xor eax, eax
-    mov [rsp + 144], rax
-    mov [rsp + 152], rax
-    mov [rsp + 160], rax
-    mov [rsp + 168], rax
-    mov [rel g_ttf_hmtx_ptr], rax
-    mov [rel g_ttf_loca_ptr], rax
-    mov [rel g_ttf_glyf_ptr], rax
-
-    ; Scan SFNT table directory
-    xor ecx, ecx                ; i = 0
-.dir_loop:
-    cmp ecx, r14d
-    jae .dir_done
-    mov eax, ecx
-    shl eax, 4
-    lea r8, [rbx + rax + 12]    ; table record
-    mov r9d, [r8]               ; 4-byte ASCII tag (in memory order)
-    mov r10d, [r8 + 8]
-    bswap r10d                  ; offset
-    mov r11d, [r8 + 12]
-    bswap r11d                  ; length
-
-    ; Bounds check offset + length <= file_size
-    lea rax, [r10 + r11]
-    cmp rax, r13
-    ja .dir_next
-    lea rdx, [rbx + r10]        ; table_ptr
-
-    cmp r9d, 'head'
-    je .t_head
-    cmp r9d, 'maxp'
-    je .t_maxp
-    cmp r9d, 'cmap'
-    je .t_cmap
-    cmp r9d, 'hhea'
-    je .t_hhea
-    cmp r9d, 'hmtx'
-    je .t_hmtx
-    cmp r9d, 'loca'
-    je .t_loca
-    cmp r9d, 'glyf'
-    je .t_glyf
-    jmp .dir_next
-
-.t_head:
-    cmp r11d, 54
-    jb .dir_next
-    mov [rsp + 144], rdx
-    jmp .dir_next
-.t_maxp:
-    cmp r11d, 6
-    jb .dir_next
-    mov [rsp + 152], rdx
-    jmp .dir_next
-.t_cmap:
-    cmp r11d, 12
-    jb .dir_next
-    mov [rsp + 160], rdx
-    mov [rsp + 176], r11        ; cmap_len
-    jmp .dir_next
-.t_hhea:
-    cmp r11d, 36
-    jb .dir_next
-    mov [rsp + 168], rdx
-    jmp .dir_next
-.t_hmtx:
-    mov [rel g_ttf_hmtx_ptr], rdx
-    mov [rel g_ttf_hmtx_len], r11
-    jmp .dir_next
-.t_loca:
-    mov [rel g_ttf_loca_ptr], rdx
-    mov [rel g_ttf_loca_len], r11
-    jmp .dir_next
-.t_glyf:
-    mov [rel g_ttf_glyf_ptr], rdx
-    mov [rel g_ttf_glyf_len], r11
-.dir_next:
-    inc ecx
-    jmp .dir_loop
-
-.dir_done:
-    ; Verify all 7 tables were located
-    cmp qword [rsp + 144], 0
-    je .fail
-    cmp qword [rsp + 152], 0
-    je .fail
-    cmp qword [rsp + 160], 0
-    je .fail
-    cmp qword [rsp + 168], 0
-    je .fail
-    cmp qword [rel g_ttf_hmtx_ptr], 0
-    je .fail
-    cmp qword [rel g_ttf_loca_ptr], 0
-    je .fail
-    cmp qword [rel g_ttf_glyf_ptr], 0
-    je .fail
-
-    ; Parse head: unitsPerEm (+18 u16 BE), indexToLocFormat (+50 i16 BE)
-    mov r8, [rsp + 144]
-    movzx eax, word [r8 + 18]
-    rol ax, 8
-    test eax, eax
-    jz .fail
-    mov [rel g_ttf_units_per_em], eax
-    movzx eax, word [r8 + 50]
-    rol ax, 8
-    movsx eax, ax
-    mov [rel g_ttf_loca_fmt], eax
-
-    ; Parse maxp: numGlyphs (+4 u16 BE)
-    mov r8, [rsp + 152]
-    movzx eax, word [r8 + 4]
-    rol ax, 8
-    test eax, eax
-    jz .fail
-    mov [rel g_ttf_num_glyphs], eax
-
-    ; Parse hhea: ascent (+4 i16 BE), descent (+6 i16 BE), numberOfHMetrics (+34 u16 BE)
-    mov r8, [rsp + 168]
-    movzx eax, word [r8 + 4]
-    rol ax, 8
-    movsx eax, ax
-    mov [rel g_ttf_ascent], eax
-    movzx eax, word [r8 + 6]
-    rol ax, 8
-    movsx eax, ax
-    mov [rel g_ttf_descent], eax
-    movzx eax, word [r8 + 34]
-    rol ax, 8
-    test eax, eax
-    jz .fail
-    mov [rel g_ttf_num_hmetrics], eax
-
-    ; Parse cmap: locate format 4 Unicode BMP subtable
-    mov r8, [rsp + 160]         ; cmap_ptr
-    mov r9, [rsp + 176]         ; cmap_len
-    movzx r10d, word [r8 + 2]
-    rol r10w, 8                 ; numSubtables
-    xor ecx, ecx
-    xor r15, r15                ; chosen subtable ptr
-.cmap_loop:
-    cmp ecx, r10d
-    jae .cmap_done
-    lea rax, [rcx * 8 + 12]
-    cmp rax, r9
-    ja .cmap_done
-    lea rdx, [r8 + rcx * 8 + 4]
-    movzx eax, word [rdx]
-    rol ax, 8                   ; platformID
-    movzx esi, word [rdx + 2]
-    rol si, 8                   ; encodingID
-    mov edi, [rdx + 4]
-    bswap edi                   ; subtable offset
-    lea r11, [rdi + 16]
-    cmp r11, r9
-    ja .cmap_next
-    lea r11, [r8 + rdi]         ; subtable ptr
-    movzx r12d, word [r11]
-    rol r12w, 8                 ; format
-    cmp r12d, 4
-    jne .cmap_next
-    ; Prefer platform 3 enc 1 (Windows Unicode BMP), accept platform 0 as fallback
-    cmp eax, 3
-    jne .cmap_chk0
-    cmp esi, 1
-    jne .cmap_next
-    mov r15, r11
-    jmp .cmap_done
-.cmap_chk0:
-    test eax, eax
-    jnz .cmap_next
-    test r15, r15
-    jnz .cmap_next
-    mov r15, r11
-.cmap_next:
-    inc ecx
-    jmp .cmap_loop
-
-.cmap_done:
-    test r15, r15
-    jz .fail
-    mov [rel g_ttf_cmap4_ptr], r15
-    movzx eax, word [r15 + 6]
-    rol ax, 8                   ; segCountX2
-    shr eax, 1                  ; segCount
-    test eax, eax
-    jz .fail
-    mov [rel g_ttf_cmap4_segs], eax
-
-    ; Allocate glyph cache (512 * 8192 = 4 MB virtual, demand-paged)
-    mov rdi, TTF_CACHE_SLOTS * TTF_SLOT_SIZE
-    call mem_alloc_pages
-    test rax, rax
-    jz .fail
-    mov [rel g_ttf_cache_ptr], rax
-
-    ; Mark all 512 cache slots empty (TSLOT_CP = -1)
-    mov rdx, rax
-    mov ecx, TTF_CACHE_SLOTS
-.init_cache:
-    mov dword [rdx + TSLOT_CP], -1
-    add rdx, TTF_SLOT_SIZE
-    dec ecx
-    jnz .init_cache
-
-    ; Allocate rasterizer scratch buffer (384 KB)
-    mov rdi, TTF_SCRATCH_SIZE
-    call mem_alloc_pages
-    test rax, rax
-    jz .fail
-    mov [rel g_ttf_scratch_ptr], rax
-
-    mov qword [rel g_ttf_cache_hits], 0
-    mov qword [rel g_ttf_cache_misses], 0
-    mov dword [rel g_ttf_active], 1
+    mov rdi, rax
+    mov rsi, r13
+    call ttf_load_memory
+    jmp .epilogue
 
 .ret_one:
     mov eax, 1
@@ -495,9 +584,7 @@ ttf_init:
 .fail:
     xor eax, eax
 .epilogue:
-    add rsp, 200
-    pop r15
-    pop r14
+    add rsp, 152
     pop r13
     pop r12
     pop rbx

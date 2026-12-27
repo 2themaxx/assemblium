@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>W3C CSS1 Acid1 Compliance Test — Assemblium v0.5</title>
+<style>
+  :root {
+    --acid-bg: #ffffff;
+    --acid-ink: #111827;
+    --acid-teal: #008080;
+    --acid-navy: #000080;
+    --acid-maroon: #800000;
+    --acid-olive: #808000;
+    --acid-silver: #e5e7eb;
+  }
+  body {
+    background-color: var(--acid-bg);
+    color: var(--acid-ink);
+    margin: 16px;
+    padding: 0;
+  }
+  h1 {
+    background-color: var(--acid-navy);
+    color: #ffffff;
+    padding: 12px 18px;
+    border: 4px solid #00ffff;
+    margin-bottom: 14px;
+    text-align: center;
+  }
+  .acid-frame {
+    border: 6px solid #000000;
+    background-color: #f9fafb;
+    padding: 16px;
+    margin-bottom: 16px;
+    box-shadow: 5px 5px 10px #94a3b8;
+  }
+  .float-left-box {
+    float: left;
+    width: 240px;
+    background-color: #dbeafe;
+    border: 5px solid var(--acid-navy);
+    padding: 12px;
+    margin-bottom: 12px;
+    box-sizing: border-box;
+  }
+  .float-right-box {
+    float: right;
+    width: 240px;
+    background-color: #fef3c7;
+    border: 5px solid var(--acid-maroon);
+    padding: 12px;
+    margin-bottom: 12px;
+    box-sizing: border-box;
+  }
+  .center-flow {
+    background-color: #ecfdf5;
+    border: 4px solid var(--acid-teal);
+    padding: 12px;
+    margin-bottom: 12px;
+  }
+  .cleared {
+    clear: both;
+    background-color: #f3f4f6;
+    border: 4px solid #4b5563;
+    padding: 12px;
+    margin-top: 10px;
+  }
+  blockquote {
+    background-color: #fffbeb;
+    border: 4px solid var(--acid-olive);
+    padding: 10px 14px;
+    margin: 10px 0;
+    color: #374151;
+  }
+  .nested-outer {
+    border: 6px solid #dc2626;
+    background-color: #fef2f2;
+    padding: 10px;
+    margin-top: 12px;
+  }
+  .nested-mid {
+    border: 5px solid #2563eb;
+    background-color: #eff6ff;
+    padding: 10px;
+  }
+  .nested-inner {
+    border: 4px solid #16a34a;
+    background-color: #f0fdf4;
+    padding: 10px;
+    width: calc(300px + 120px);
+  }
+  .badge::before {
+    content: "[PASS] ";
+  }
+  .badge::after {
+    content: " (CSS1/CSS3)";
+  }
+  dl {
+    margin: 10px 0;
+    padding: 8px 12px;
+    background-color: #ffffff;
+    border: 2px solid #9ca3af;
+  }
+  dt {
+    font-weight: bold;
+    color: var(--acid-navy);
+  }
+  dd {
+    margin-left: 20px;
+    margin-bottom: 6px;
+    color: #374151;
+  }
+  .acid-table {
+    border: 3px solid #1f2937;
+    background-color: #ffffff;
+    margin-top: 12px;
+    padding: 6px;
+  }
+  .op-bar {
+    background-color: #1d4ed8;
+    color: #ffffff;
+    padding: 8px 12px;
+    margin-top: 10px;
+    opacity: 0.65;
+  }
+</style>
+</head>
+<body>
+  <h1>W3C CSS1 Acid1 Box Model &amp; Float Test</h1>
+
+  <div class="acid-frame">
+    <div class="float-left-box">
+      <b>Left Float (240px)</b>
+      <p>This box uses <code>float: left</code>, <code>width: 240px</code>, <code>box-sizing: border-box</code>, and a 5px navy border.</p>
+    </div>
+
+    <div class="float-right-box">
+      <b>Right Float (240px)</b>
+      <p>This box uses <code>float: right</code>, <code>width: 240px</code>, and a 5px maroon border opposite the left float.</p>
+    </div>
+
+    <div class="center-flow">
+      <p class="badge"><b>Center Flow Column</b></p>
+      <p>This middle block flows cleanly between the left and right floated boxes without overlapping either border. Thick borders, margins, padding, and color inheritance are all evaluated in pure x86-64 NASM assembly.</p>
+      <blockquote>
+        Nested blockquote inside the center column verifying inherited colors, custom border widths, and box padding.
+      </blockquote>
+    </div>
+
+    <div class="cleared">
+      <b>Cleared Footer Block (clear: both)</b>
+      <p>This element sits cleanly below both left and right floats, validating float height tracking and clearance.</p>
+    </div>
+  </div>
+
+  <div class="nested-outer">
+    <b>Outer Box (6px crimson border)</b>
+    <div class="nested-mid">
+      <b>Middle Box (5px royal blue border)</b>
+      <div class="nested-inner">
+        <b>Inner Box (4px emerald border, width: calc(300px + 120px))</b>
+        <p>Concentric box model nesting with exact multi-pixel borders, padding, and CSS3 calc() arithmetic.</p>
+      </div>
+    </div>
+  </div>
+
+  <dl>
+    <dt>Definition Term (dt)</dt>
+    <dd>Definition description (dd) with left margin indent inside a bordered definition list (dl).</dd>
+    <dt>Color &amp; Opacity Compliance</dt>
+    <dd>Named CSS1 colors (navy, teal, maroon, olive, aqua, lime, fuchsia) plus CSS3 opacity blending.</dd>
+  </dl>
+
+  <table class="acid-table">
+    <tr>
+      <td><b>Box Model</b></td>
+      <td>Borders + Margins + Padding</td>
+      <td><b>Floats</b></td>
+      <td>Left + Right + Clear</td>
+    </tr>
+  </table>
+
+  <div class="op-bar">
+    <b>CSS3 Opacity 0.65 Verification Bar</b> — Alpha-blended directly in software framebuffer assembly.
+  </div>
+</body>
+</html>

@@ -13,6 +13,7 @@
 extern sys_getrandom, sys_write_all, sys_read_full, sys_now_us
 extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero
 extern g_tls_insecure, x509_verify_chain, x509_verify_tls_cert_verify
+extern mlkem768_keygen, mlkem768_decaps
 
 section .rodata
 
@@ -87,8 +88,8 @@ lbl_finished:       db "finished"
 ch_ext_static:
     ; supported_versions (0x002b): TLS 1.3 (0x0304)
     db 0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04
-    ; supported_groups (0x000a): x25519 (0x001d)
-    db 0x00, 0x0a, 0x00, 0x04, 0x00, 0x02, 0x00, 0x1d
+    ; supported_groups (0x000a): X25519MLKEM768 (0x11ec), x25519 (0x001d)
+    db 0x00, 0x0a, 0x00, 0x06, 0x00, 0x04, 0x11, 0xec, 0x00, 0x1d
     ; signature_algorithms (0x000d): 6 verified algorithms (12 bytes)
     db 0x00, 0x0d, 0x00, 0x0e, 0x00, 0x0c
     db 0x04, 0x03               ; ecdsa_secp256r1_sha256
@@ -2155,13 +2156,13 @@ tls_connect:
     mov [rbx + TLS_IO_BUF], rax
     mov r15, rax                ; r15 = io_buf
 
-    mov edi, 32768
+    mov edi, 36864
     call mem_alloc_pages
     test rax, rax
     jz .fail_free
-    mov [rsp + 432], rax        ; hs_buf
+    mov [rsp + 432], rax        ; hs_buf (36KB: +32768=mlkem_dk[2400], +35200=mlkem_ek[1184])
 
-    ; 2. Generate ephemeral X25519 private key & public key
+    ; 2. Generate ephemeral X25519 & ML-KEM-768 keypairs
     mov rdi, rsp                ; client_priv
     mov esi, 32
     xor edx, edx
@@ -2172,6 +2173,20 @@ tls_connect:
     lea rdi, [rsp + 32]         ; client_pub
     mov rsi, rsp                ; client_priv
     call x25519_base
+
+    lea rdi, [rsp + 512]        ; mlkem768 seed64 (d || z)
+    mov esi, 64
+    xor edx, edx
+    call sys_getrandom
+    cmp rax, 64
+    jne .fail_free
+
+    lea rdi, [rsp + 512]
+    mov rsi, [rsp + 432]
+    add rsi, 35200              ; mlkem768_ek (1184B)
+    mov rdx, [rsp + 432]
+    add rdx, 32768              ; mlkem768_dk (2400B)
+    call mlkem768_keygen
 
     ; 3. Build ClientHello inside io_buf:
     ;    [0..4] = 5-byte TLS record header (filled once len is known)
@@ -2252,20 +2267,37 @@ tls_connect:
     add r12, rcx
 
 .skip_sni:
-    ; Extension: key_share (0x0033) for x25519 (0x001d)
+    ; Extension: key_share (0x0033): X25519MLKEM768 (0x11EC, 1216B) + x25519 (0x001D, 32B)
     mov byte [r12 + 0], 0x00
     mov byte [r12 + 1], 0x33
-    mov byte [r12 + 2], 0x00
-    mov byte [r12 + 3], 0x26    ; ext len = 38
-    mov byte [r12 + 4], 0x00
-    mov byte [r12 + 5], 0x24    ; client_shares len = 36
-    mov byte [r12 + 6], 0x00
-    mov byte [r12 + 7], 0x1d    ; group = x25519
-    mov byte [r12 + 8], 0x00
-    mov byte [r12 + 9], 0x20    ; key_exchange len = 32
+    mov byte [r12 + 2], 0x04
+    mov byte [r12 + 3], 0xea    ; ext len = 1258
+    mov byte [r12 + 4], 0x04
+    mov byte [r12 + 5], 0xe8    ; client_shares len = 1256
+    mov byte [r12 + 6], 0x11
+    mov byte [r12 + 7], 0xec    ; group = X25519MLKEM768
+    mov byte [r12 + 8], 0x04
+    mov byte [r12 + 9], 0xc0    ; key_exchange len = 1216 (1184 + 32)
     add r12, 10
     mov rdi, r12
-    lea rsi, [rsp + 32]         ; client_pub
+    mov rsi, [rsp + 432]
+    add rsi, 35200              ; mlkem768_ek (1184B)
+    mov edx, 1184
+    call mem_copy
+    add r12, 1184
+    mov rdi, r12
+    lea rsi, [rsp + 32]         ; x25519 client_pub (32B)
+    mov edx, 32
+    call mem_copy
+    add r12, 32
+    ; Fallback key_share entry: x25519 (0x001D, 32B)
+    mov byte [r12 + 0], 0x00
+    mov byte [r12 + 1], 0x1d
+    mov byte [r12 + 2], 0x00
+    mov byte [r12 + 3], 0x20
+    add r12, 4
+    mov rdi, r12
+    lea rsi, [rsp + 32]         ; x25519 client_pub (32B)
     mov edx, 32
     call mem_copy
     add r12, 32
@@ -2434,6 +2466,8 @@ tls_connect:
 
     cmp edx, 0x0033             ; key_share
     jne .chk_sv
+    cmp r10d, 1124
+    je .sh_ks_pq
     cmp r10d, 36
     jne .fail_free
     cmp byte [r12 + rcx + 0], 0x00
@@ -2457,6 +2491,36 @@ tls_connect:
     pop r9
     pop r8
     pop rcx
+    mov dword [rbx + TLS_USED_PQ], 0
+    mov dword [rsp + 576], 32
+    or  r9d, 1
+    jmp .sh_ext_next
+
+.sh_ks_pq:
+    cmp byte [r12 + rcx + 0], 0x11
+    jne .fail_free
+    cmp byte [r12 + rcx + 1], 0xec ; X25519MLKEM768
+    jne .fail_free
+    cmp byte [r12 + rcx + 2], 0x04
+    jne .fail_free
+    cmp byte [r12 + rcx + 3], 0x60 ; 1120 bytes (1088 ct + 32 x25519)
+    jne .fail_free
+    lea rax, [r12 + rcx + 4]
+    mov [rsp + 584], rax        ; mlkem768_ct_ptr
+    push rcx
+    push r8
+    push r9
+    push r10
+    lea rdi, [rsp + 32 + 64]    ; server_pub
+    lea rsi, [r12 + rcx + 4 + 1088]
+    mov edx, 32
+    call mem_copy
+    pop r10
+    pop r9
+    pop r8
+    pop rcx
+    mov dword [rbx + TLS_USED_PQ], 1
+    mov dword [rsp + 576], 64
     or  r9d, 1
     jmp .sh_ext_next
 
@@ -2479,19 +2543,42 @@ tls_connect:
     cmp r9d, 3
     jne .fail_free
 
-    ; 6. Compute X25519 shared secret
-    lea rdi, [rsp + 96]         ; shared_secret
+    ; 6. Compute shared secret: X25519MLKEM768 (64B) or X25519 (32B) in [rsp + 512]
+    cmp dword [rbx + TLS_USED_PQ], 0
+    je .ss_x25519_only
+    ; Hybrid: ss_mlkem768 (32B) || ss_x25519 (32B)
+    mov rdi, [rsp + 432]
+    add rdi, 32768              ; mlkem768_dk
+    mov rsi, [rsp + 584]        ; mlkem768_ct (1088B)
+    lea rdx, [rsp + 512]        ; shared_secret[0..31]
+    call mlkem768_decaps
+
+    lea rdi, [rsp + 544]        ; shared_secret[32..63]
     mov rsi, rsp                ; client_priv
     lea rdx, [rsp + 64]         ; server_pub
     call x25519_scalarmult
 
-    ; Reject all-zero shared secret (RFC 7748 Section 6.1)
-    mov rax, [rsp + 96]
-    or  rax, [rsp + 104]
-    or  rax, [rsp + 112]
-    or  rax, [rsp + 120]
+    ; Reject all-zero X25519 shared secret (RFC 7748 Section 6.1)
+    mov rax, [rsp + 544]
+    or  rax, [rsp + 552]
+    or  rax, [rsp + 560]
+    or  rax, [rsp + 568]
+    jz .fail_free
+    jmp .ss_ready
+
+.ss_x25519_only:
+    lea rdi, [rsp + 512]        ; shared_secret[0..31]
+    mov rsi, rsp                ; client_priv
+    lea rdx, [rsp + 64]         ; server_pub
+    call x25519_scalarmult
+
+    mov rax, [rsp + 512]
+    or  rax, [rsp + 520]
+    or  rax, [rsp + 528]
+    or  rax, [rsp + 536]
     jz .fail_free
 
+.ss_ready:
     ; 7. TLS 1.3 Handshake Key Schedule (RFC 8446 Section 7.1)
     ; early_secret = HKDF-Extract(0*32, 0*32) -> tmp_secret1
     lea rdi, [rel zero32]
@@ -2513,11 +2600,11 @@ tls_connect:
     call hkdf_expand_label
     add rsp, 16
 
-    ; handshake_secret = HKDF-Extract(derived1, shared_secret) -> TLS_HS_SECRET
+    ; handshake_secret = HKDF-Extract(derived1, shared_secret[32 or 64]) -> TLS_HS_SECRET
     lea rdi, [rsp + 160]
     mov esi, 32
-    lea rdx, [rsp + 96]
-    mov ecx, 32
+    lea rdx, [rsp + 512]
+    mov ecx, [rsp + 576]
     lea r8,  [rbx + TLS_HS_SECRET]
     call hkdf_extract
 
@@ -3097,11 +3184,15 @@ tls_connect:
     mov dword [rbx + TLS_PT_LEN], 0
     mov dword [rbx + TLS_STATE], 2
 
-    ; Free temp handshake buffer & record total TLS+X.509 handshake time
+    ; Free temp handshake buffer (after wiping ML-KEM dk) & record total TLS+X.509 handshake time
     mov rdi, [rsp + 432]
     test rdi, rdi
     jz .no_free_hs_ok
-    mov esi, 32768
+    add rdi, 32768
+    mov esi, 2400
+    call mem_zero
+    mov rdi, [rsp + 432]
+    mov esi, 36864
     call mem_free_pages
     mov qword [rsp + 432], 0
 .no_free_hs_ok:
@@ -3113,6 +3204,9 @@ tls_connect:
     mov rdi, rsp
     mov esi, 360
     call mem_zero
+    lea rdi, [rsp + 512]
+    mov esi, 64
+    call mem_zero
 
     xor eax, eax
     jmp .ret
@@ -3121,7 +3215,11 @@ tls_connect:
     mov rdi, [rsp + 432]
     test rdi, rdi
     jz .no_free_hs_err
-    mov esi, 32768
+    add rdi, 32768
+    mov esi, 2400
+    call mem_zero
+    mov rdi, [rsp + 432]
+    mov esi, 36864
     call mem_free_pages
     mov qword [rsp + 432], 0
 .no_free_hs_err:
@@ -3132,6 +3230,9 @@ tls_connect:
 .fail:
     mov rdi, rsp
     mov esi, 360
+    call mem_zero
+    lea rdi, [rsp + 512]
+    mov esi, 64
     call mem_zero
     mov rax, -1
 .ret:
