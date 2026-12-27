@@ -1,0 +1,8 @@
+build/
+assemblium
+assemblium-debug
+*.o
+__pycache__/
+*.pyc
+/tmp/
+tests/tmp_*

@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Assemblium v0.2 — Pure x86-64 ASM Browser</title>
+  <style>
+    body {
+      background-color: #f6f8fa;
+      color: #1f2328;
+      margin: 18px;
+      padding: 12px;
+    }
+    .hero {
+      background-color: #0d1117;
+      color: #e6edf3;
+      padding: 18px;
+      margin-bottom: 14px;
+      border-radius: 12px;
+    }
+    .grid {
+      display: flex;
+      flex-direction: row;
+      gap: 14px;
+      margin-bottom: 14px;
+    }
+    .card {
+      background-color: #ffffff;
+      color: #1f2328;
+      padding: 14px;
+      margin-bottom: 12px;
+      border-color: #d0d7de;
+      border-radius: 10px;
+      flex-grow: 1;
+    }
+    .badge {
+      background-color: #ddf4ff;
+      color: #0969da;
+      padding: 8px;
+      border-radius: 6px;
+    }
+    .jit-box {
+      background-color: #dafbe1;
+      color: #116329;
+      padding: 8px;
+      border-radius: 6px;
+      font-weight: bold;
+    }
+    .counter-val {
+      color: #1a7f37;
+      font-weight: bold;
+    }
+  </style>
+</head>
+<body>
+  <div class="hero" id="hero-box">
+    <center>
+      <img src="logo.png" alt="Assemblium Logo" width="220" height="72">
+      <h1>Assemblium — Pure x86-64 Assembly Browser</h1>
+      <p>Zero C. Zero libc. Real TLS 1.3 + X.509 + HTTP/2 + JPEG/PNG + Flexbox + W^X x86-64 JS JIT + F12 DevTools.</p>
+    </center>
+  </div>
+
+  <div class="grid">
+    <div class="card" id="js-card">
+      <h2>1. Live Pure-ASM JS &amp; DOM</h2>
+      <p id="status-line" class="badge">Ready — click buttons below or press F12 for DevTools!</p>
+      <p>Click counter: <span id="counter" class="counter-val">0</span></p>
+      <button id="btn-inc" onclick="incrementCounter()">+ Increment</button>
+      <button id="btn-theme">Toggle Dark</button>
+      <button id="btn-reset" onclick="resetCounter()">Reset</button>
+    </div>
+
+    <div class="card" id="jit-card">
+      <h2>2. W^X x86-64 JS JIT Compiler</h2>
+      <p id="jit-out" class="jit-box">JIT Ready: mmap(RW) -> emit x86-64 -> mprotect(RX)</p>
+      <p>Press below to run identical JS loop/recursion in ASM interpreter vs native x86-64 JIT:</p>
+      <button id="btn-jit" onclick="runJitBench()">Run x86-64 JIT Benchmark</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>3. Real HTML Form &amp; Live HTTPS / HTTP/2 Destinations</h2>
+    <form action="https://www.google.com/search" method="get">
+      <input type="text" id="q-input" name="q" value="x86-64 assembly browser" size="42">
+      <input type="submit" value="Google Search">
+    </form>
+    <p>Verified HTTPS + HTTP/2 links:
+      <a href="https://www.google.com/?hl=en">Google</a> |
+      <a href="https://news.ycombinator.com/">Hacker News</a> |
+      <a href="https://en.wikipedia.org/wiki/X86-64">Wikipedia (x86-64)</a> |
+      <a href="https://example.com/">Example.com</a>
+    </p>
+  </div>
+
+  <script>
+    let count = 0;
+    let darkMode = false;
+
+    function fib(n) {
+      if (n <= 1) return n;
+      return fib(n - 1) + fib(n - 2);
+    }
+
+    function incrementCounter() {
+      count = count + 1;
+      document.getElementById("counter").textContent = "" + count;
+      document.getElementById("status-line").textContent = "Pure-ASM JS executed! Clicks: " + count + " (fib(12)=" + fib(12) + ")";
+      document.title = "Assemblium Demo (" + count + " clicks)";
+    }
+
+    function resetCounter() {
+      count = 0;
+      document.getElementById("counter").textContent = "0";
+      document.getElementById("status-line").textContent = "Counter reset by pure-ASM JS.";
+    }
+
+    function runJitBench() {
+      let msg = assembliumJitBench();
+      document.getElementById("jit-out").textContent = msg;
+    }
+
+    let themeBtn = document.getElementById("btn-theme");
+    themeBtn.addEventListener("click", function() {
+      let card = document.getElementById("js-card");
+      if (darkMode == false) {
+        darkMode = true;
+        card.style.backgroundColor = "#161b22";
+        card.style.color = "#e6edf3";
+        document.getElementById("status-line").textContent = "Theme toggled to DARK via pure-ASM addEventListener!";
+      } else {
+        darkMode = false;
+        card.style.backgroundColor = "#ffffff";
+        card.style.color = "#1f2328";
+        document.getElementById("status-line").textContent = "Theme toggled to LIGHT via pure-ASM addEventListener!";
+      }
+    });
+  </script>
+</body>
+</html>

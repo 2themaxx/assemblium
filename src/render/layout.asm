@@ -1,0 +1,4765 @@
+; src/render/layout.asm - DOM Box/Inline Layout, Painting, Browser Chrome & Telemetry Bar
+; Zero libc, zero external libraries. Pure x86-64 NASM Assembly.
+
+%include "abi.inc"
+
+extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero
+extern str_eq_ci, u64_to_dec, dec_to_i64
+extern fb_clear, fb_fill_rect, fb_fill_rect_clipped, fb_draw_rect_outline
+extern fb_fill_rounded_rect, fb_fill_rounded_rect_r, fb_draw_hline, fb_draw_text, fb_blit_image_scaled
+extern font_measure_text
+extern devtools_paint
+
+; ============================================================================
+; Color Palette (0xAARRGGBB)
+; ============================================================================
+%define COL_WHITE           0xFFFFFFFF
+%define COL_TEXT_DEFAULT    0xFF1F2328
+%define COL_TEXT_MUTED      0xFF656D76
+%define COL_LINK_BLUE       0xFF0969DA
+%define COL_BORDER_LIGHT    0xFFD0D7DE
+%define COL_CODE_BG         0xFFF3F4F6
+%define COL_QUOTE_BG        0xFFF6F8FA
+%define COL_BTN_LIGHT_BG    0xFFF6F8FA
+%define COL_BTN_ACCENT_BG   0xFF0969DA
+%define COL_INPUT_FOCUS     0xFF0969DA
+%define COL_SCROLL_TRACK    0xFFEAECEF
+%define COL_SCROLL_THUMB    0xFF8B949E
+
+; Dark Chrome Palette
+%define COL_CHROME_TAB_BG   0xFF0D1117
+%define COL_CHROME_TAB_IN   0xFF161B22
+%define COL_CHROME_TOP_BG   0xFF1E242B
+%define COL_CHROME_BOT_BG   0xFF161B22
+%define COL_CHROME_BORDER   0xFF30363D
+%define COL_CHROME_BTN_BG   0xFF2D333B
+%define COL_CHROME_URL_BG   0xFF0D1117
+%define COL_CHROME_TEXT     0xFFE6EDF3
+%define COL_CHROME_MUTED    0xFF8B949E
+%define COL_CHROME_DIM      0xFF6E7681
+%define COL_CHROME_ACCENT   0xFF58A6FF
+%define COL_CHROME_F12_ON   0xFF1F6FEB
+%define COL_CHROME_GREEN    0xFF7EE787
+%define COL_CHROME_TLS_BG   0xFF238636
+%define COL_CHROME_TLS_WARN 0xFF9E6A03
+%define COL_CHROME_WARN     0xFFD29922
+
+; ============================================================================
+; Layout Context Struct (on stack during layout_build, 128 bytes)
+; ============================================================================
+%define LCTX_STATE          0       ; qword: BrowserState*
+%define LCTX_DOC            8       ; qword: DomDoc*
+%define LCTX_LAY            16      ; qword: LayoutState*
+%define LCTX_NODES          24      ; qword: DomNode*
+%define LCTX_ATTRS          32      ; qword: DomAttr*
+%define LCTX_IMAGES         40      ; qword: ImageAsset*
+%define LCTX_CUR_X          48      ; dword
+%define LCTX_CUR_Y          52      ; dword
+%define LCTX_LINE_H         56      ; dword
+%define LCTX_LINE_MAX_X     60      ; dword
+%define LCTX_LINE_START_I   64      ; dword
+%define LCTX_LINE_START_H   68      ; dword
+%define LCTX_LEFT_X         72      ; dword
+%define LCTX_RIGHT_X        76      ; dword
+%define LCTX_FG             80      ; dword
+%define LCTX_BG             84      ; dword
+%define LCTX_BOLD           88      ; dword
+%define LCTX_UNDERLINE      92      ; dword
+%define LCTX_SCALE          96      ; dword (1 or 2)
+%define LCTX_ALIGN          100     ; dword (ALIGN_*)
+%define LCTX_IN_PRE         104     ; dword
+%define LCTX_LINK_NODE      108     ; dword (-1 if none)
+%define LCTX_LIST_TYPE      112     ; dword (0=none, 1=ul, 2=ol)
+%define LCTX_LIST_NUM       116     ; dword
+%define LCTX_DEPTH          120     ; dword
+%define LCTX_IN_CODE        124     ; dword
+%define LCTX_SIZE           128
+
+section .rodata
+str_space:          db " "
+str_type:           db "type"
+str_hidden:         db "hidden"
+str_checkbox:       db "checkbox"
+str_radio:          db "radio"
+str_submit:         db "submit"
+str_button:         db "button"
+str_value:          db "value"
+str_placeholder:    db "placeholder"
+str_size:           db "size"
+str_width:          db "width"
+str_height:         db "height"
+str_alt:            db "alt"
+str_colspan:        db "colspan"
+str_default_submit: db "Submit"
+str_default_btn:    db "Button"
+str_bullet:         db "* "
+str_ol_fallback:    db "- "
+str_back_lbl:       db "<"
+str_fwd_lbl:        db ">"
+str_plus_lbl:       db "+"
+str_close_lbl:      db "x"
+str_f12_lbl:        db "F12"
+str_new_tab:        db "New Tab"
+str_x509_badge:     db "X.509"
+str_tls_badge:      db "TLS"
+str_brand:          db "Assemblium v0.2"
+str_kb_elf:         db " KB ELF | "
+str_us_boot:        db " us boot | "
+str_ms_boot:        db " ms boot | "
+str_mb_rss:         db " MB RSS | "
+str_tls_x509_ok:    db "TLS 1.3 (X.509 OK)"
+str_tls_unver:      db "TLS 1.3 (unverified)"
+str_http_loc:       db "HTTP/Local"
+str_h2_tag:         db " | h2"
+str_jit_tag:        db " | JIT"
+
+; Pre-formatted ordered list prefixes " 1. " .. "20. " (4 bytes each)
+ol_prefixes:
+    db " 1. ", " 2. ", " 3. ", " 4. ", " 5. "
+    db " 6. ", " 7. ", " 8. ", " 9. ", "10. "
+    db "11. ", "12. ", "13. ", "14. ", "15. "
+    db "16. ", "17. ", "18. ", "19. ", "20. "
+
+section .text
+
+global layout_init, layout_free, layout_build, layout_paint, layout_hit_test
+
+; ============================================================================
+; layout_init(rdi=layout_ptr) -> rax (0 ok, -1 err)
+; ============================================================================
+layout_init:
+    push rbx
+    mov rbx, rdi
+    mov rsi, LAY_SIZE
+    call mem_zero
+
+    mov rdi, LAYOUT_MAX_ITEMS * LITEM_SIZE
+    call mem_alloc_pages
+    test rax, rax
+    jz .fail
+    mov [rbx + LAY_ITEMS_PTR], rax
+    mov dword [rbx + LAY_ITEM_CAP], LAYOUT_MAX_ITEMS
+
+    mov rdi, LAYOUT_MAX_HITS * HIT_SIZE
+    call mem_alloc_pages
+    test rax, rax
+    jz .fail_items
+    mov [rbx + LAY_HITS_PTR], rax
+    mov dword [rbx + LAY_HIT_CAP], LAYOUT_MAX_HITS
+
+    xor eax, eax
+    pop rbx
+    ret
+.fail_items:
+    mov rdi, [rbx + LAY_ITEMS_PTR]
+    mov rsi, LAYOUT_MAX_ITEMS * LITEM_SIZE
+    call mem_free_pages
+    mov qword [rbx + LAY_ITEMS_PTR], 0
+.fail:
+    mov rax, -1
+    pop rbx
+    ret
+
+; ============================================================================
+; layout_free(rdi=layout_ptr)
+; ============================================================================
+layout_free:
+    push rbx
+    mov rbx, rdi
+    mov rdi, [rbx + LAY_ITEMS_PTR]
+    test rdi, rdi
+    jz .f_hits
+    mov rsi, LAYOUT_MAX_ITEMS * LITEM_SIZE
+    call mem_free_pages
+    mov qword [rbx + LAY_ITEMS_PTR], 0
+.f_hits:
+    mov rdi, [rbx + LAY_HITS_PTR]
+    test rdi, rdi
+    jz .done
+    mov rsi, LAYOUT_MAX_HITS * HIT_SIZE
+    call mem_free_pages
+    mov qword [rbx + LAY_HITS_PTR], 0
+.done:
+    mov dword [rbx + LAY_ITEM_COUNT], 0
+    mov dword [rbx + LAY_HIT_COUNT], 0
+    pop rbx
+    ret
+
+; ============================================================================
+; Internal helper: lay_get_attr(rdi=ctx, esi=node_idx, rdx=name_ptr, rcx=name_len,
+;                               r8=out_val_ptr_ptr, r9=out_val_len_ptr) -> eax (1 found, 0 not)
+; ============================================================================
+lay_get_attr:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    push rbp
+    mov rbx, rdi                ; ctx
+    mov r12, rdx                ; name_ptr
+    mov r13, rcx                ; name_len
+    mov r14, r8                 ; out_val_ptr_ptr
+    mov r15, r9                 ; out_val_len_ptr
+
+    mov rax, [rbx + LCTX_NODES]
+    movsxd rdx, esi
+    shl rdx, 7                  ; * NODE_SIZE (128)
+    mov ebp, [rax + rdx + NODE_FIRST_ATTR]
+    mov r8, [rbx + LCTX_ATTRS]
+    mov rax, [rbx + LCTX_DOC]
+    mov r9d, [rax + DOC_ATTR_COUNT]
+
+.loop:
+    test ebp, ebp
+    js .not_found
+    cmp ebp, r9d
+    jge .not_found
+    movsxd rdx, ebp
+    shl rdx, 5                  ; * ATTR_SIZE (32)
+    lea r10, [r8 + rdx]         ; attr ptr
+
+    push r8
+    push r9
+    push r10
+    mov rdi, [r10 + ATTR_NAME_PTR]
+    mov esi, [r10 + ATTR_NAME_LEN]
+    mov rdx, r12
+    mov rcx, r13
+    call str_eq_ci
+    pop r10
+    pop r9
+    pop r8
+    test eax, eax
+    jnz .found
+    mov ebp, [r10 + ATTR_NEXT]
+    jmp .loop
+
+.found:
+    test r14, r14
+    jz .f_len
+    mov rax, [r10 + ATTR_VAL_PTR]
+    mov [r14], rax
+.f_len:
+    test r15, r15
+    jz .f_ret
+    mov eax, [r10 + ATTR_VAL_LEN]
+    mov [r15], eax
+.f_ret:
+    mov eax, 1
+    pop rbp
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.not_found:
+    xor eax, eax
+    pop rbp
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; Internal helper: lay_alloc_item(rbx=ctx) -> rax = LayoutItem* (or 0 if full), edx = index
+; ============================================================================
+lay_alloc_item:
+    mov rcx, [rbx + LCTX_LAY]
+    mov edx, [rcx + LAY_ITEM_COUNT]
+    cmp edx, [rcx + LAY_ITEM_CAP]
+    jae .full
+    mov eax, edx
+    inc dword [rcx + LAY_ITEM_COUNT]
+    shl rax, 6                  ; * LITEM_SIZE (64)
+    add rax, [rcx + LAY_ITEMS_PTR]
+    ; Zero the 64-byte item quickly
+    xor r8d, r8d
+    mov [rax], r8
+    mov [rax + 8], r8
+    mov [rax + 16], r8
+    mov [rax + 24], r8
+    mov [rax + 32], r8
+    mov [rax + 40], r8
+    mov [rax + 48], r8
+    mov [rax + 56], r8
+    ret
+.full:
+    xor eax, eax
+    mov edx, -1
+    ret
+
+; ============================================================================
+; Internal helper: lay_add_hit(rbx=ctx, edi=kind, esi=x, edx=y, ecx=w, r8d=h, r9d=node_idx)
+; ============================================================================
+lay_add_hit:
+    mov rax, [rbx + LCTX_LAY]
+    mov r10d, [rax + LAY_HIT_COUNT]
+    cmp r10d, [rax + LAY_HIT_CAP]
+    jae .done
+    inc dword [rax + LAY_HIT_COUNT]
+    shl r10, 5                  ; * HIT_SIZE (32)
+    add r10, [rax + LAY_HITS_PTR]
+    mov [r10 + HIT_KIND], edi
+    mov [r10 + HIT_X], esi
+    mov [r10 + HIT_Y], edx
+    mov [r10 + HIT_W], ecx
+    mov [r10 + HIT_H], r8d
+    mov [r10 + HIT_NODE_IDX], r9d
+.done:
+    ret
+
+; ============================================================================
+; Internal helper: lay_flush_line(rbx=ctx, edi=force_advance)
+; Centers/right-aligns all items & hits emitted on the current line, then
+; advances cur_y by line_h and resets cur_x = left_x.
+; ============================================================================
+lay_flush_line:
+    mov eax, [rbx + LCTX_LINE_H]
+    test eax, eax
+    jnz .has_content
+    test edi, edi
+    jz .reset_markers
+    ; Empty line forced break (e.g. <br>)
+    mov eax, 20
+    cmp dword [rbx + LCTX_SCALE], 2
+    jne .adv_empty
+    mov eax, 36
+.adv_empty:
+    add [rbx + LCTX_CUR_Y], eax
+    jmp .reset_markers
+
+.has_content:
+    ; Check horizontal alignment (ALIGN_CENTER=1, ALIGN_RIGHT=2)
+    mov ecx, [rbx + LCTX_ALIGN]
+    test ecx, ecx
+    jz .adv_y
+    mov edx, [rbx + LCTX_LINE_MAX_X]
+    sub edx, [rbx + LCTX_LEFT_X]    ; line_w
+    test edx, edx
+    jle .adv_y
+    mov r8d, [rbx + LCTX_RIGHT_X]
+    sub r8d, [rbx + LCTX_LEFT_X]    ; avail_w
+    sub r8d, edx                    ; extra = avail_w - line_w
+    test r8d, r8d
+    jle .adv_y
+    cmp ecx, ALIGN_CENTER
+    jne .shift_items
+    shr r8d, 1                      ; dx = extra / 2
+
+.shift_items:
+    ; Shift LITEM_X += r8d for [line_start_i .. item_count)
+    mov r9, [rbx + LCTX_LAY]
+    mov r10d, [rbx + LCTX_LINE_START_I]
+    mov r11d, [r9 + LAY_ITEM_COUNT]
+    mov rsi, [r9 + LAY_ITEMS_PTR]
+.si_loop:
+    cmp r10d, r11d
+    jge .shift_hits
+    mov rax, r10
+    shl rax, 6
+    add [rsi + rax + LITEM_X], r8d
+    inc r10d
+    jmp .si_loop
+
+.shift_hits:
+    mov r10d, [rbx + LCTX_LINE_START_H]
+    mov r11d, [r9 + LAY_HIT_COUNT]
+    mov rsi, [r9 + LAY_HITS_PTR]
+.sh_loop:
+    cmp r10d, r11d
+    jge .adv_y
+    mov rax, r10
+    shl rax, 5
+    add [rsi + rax + HIT_X], r8d
+    inc r10d
+    jmp .sh_loop
+
+.adv_y:
+    mov eax, [rbx + LCTX_LINE_H]
+    add [rbx + LCTX_CUR_Y], eax
+
+.reset_markers:
+    mov eax, [rbx + LCTX_LEFT_X]
+    mov [rbx + LCTX_CUR_X], eax
+    mov [rbx + LCTX_LINE_MAX_X], eax
+    mov dword [rbx + LCTX_LINE_H], 0
+    mov rax, [rbx + LCTX_LAY]
+    mov ecx, [rax + LAY_ITEM_COUNT]
+    mov [rbx + LCTX_LINE_START_I], ecx
+    mov ecx, [rax + LAY_HIT_COUNT]
+    mov [rbx + LCTX_LINE_START_H], ecx
+    ret
+
+; ============================================================================
+; Internal helper: lay_text_flags(rbx=ctx) -> eax = LFLAG_* mask
+; Sets LFLAG_MONO inside <pre> or <code>; proportional sans-serif everywhere else.
+; ============================================================================
+lay_text_flags:
+    xor eax, eax
+    cmp dword [rbx + LCTX_SCALE], 2
+    jne .f_bold
+    or eax, LFLAG_SCALE2
+.f_bold:
+    cmp dword [rbx + LCTX_BOLD], 0
+    je .f_ul
+    or eax, LFLAG_BOLD
+.f_ul:
+    cmp dword [rbx + LCTX_UNDERLINE], 0
+    je .f_mono
+    or eax, LFLAG_UNDERLINE
+.f_mono:
+    mov ecx, [rbx + LCTX_IN_PRE]
+    or ecx, [rbx + LCTX_IN_CODE]
+    test ecx, ecx
+    jz .done
+    or eax, LFLAG_MONO
+.done:
+    ret
+
+; ============================================================================
+; Internal helper: lay_emit_text_slice(rbx=ctx, rdi=ptr, esi=len, edx=node_idx)
+; Emits a single-line LKIND_TEXT item at (cur_x, cur_y) using proportional
+; font_measure_text (or 8x16 monospace when LFLAG_MONO is set).
+; ============================================================================
+lay_emit_text_slice:
+    test esi, esi
+    jle .ret_now
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 8                  ; 4 pushes + ret + 8 = 48 (16-byte aligned)
+    mov r12, rdi                ; ptr
+    mov r13d, esi               ; len
+    mov r14d, edx               ; node_idx
+
+    call lay_text_flags
+    mov r15d, eax               ; flags
+
+    ; Measure exact pixel width via font_measure_text(ptr, len, flags)
+    mov rdi, r12
+    mov esi, r13d
+    mov edx, r15d
+    call font_measure_text
+    mov ecx, eax                ; pixel_w
+
+    mov r8d, 20
+    cmp dword [rbx + LCTX_SCALE], 2
+    jne .lh_ok
+    mov r8d, 36
+.lh_ok:
+    push rcx
+    push r8
+    call lay_alloc_item
+    pop r8
+    pop rcx
+    test rax, rax
+    jz .done
+
+    mov dword [rax + LITEM_KIND], LKIND_TEXT
+    mov esi, [rbx + LCTX_CUR_X]
+    mov edx, [rbx + LCTX_CUR_Y]
+    mov [rax + LITEM_X], esi
+    mov [rax + LITEM_Y], edx
+    mov [rax + LITEM_W], ecx
+    mov [rax + LITEM_H], r8d
+    mov edi, [rbx + LCTX_FG]
+    mov [rax + LITEM_FG], edi
+    mov [rax + LITEM_PTR], r12
+    mov [rax + LITEM_LEN], r13d
+    mov [rax + LITEM_FLAGS], r15d
+    mov [rax + LITEM_NODE_IDX], r14d
+
+    ; Register HKIND_LINK hit region if inside <a>
+    mov r9d, [rbx + LCTX_LINK_NODE]
+    test r9d, r9d
+    js .adv_cursor
+    push rcx
+    push r8
+    mov edi, HKIND_LINK
+    ; esi=x, edx=y, ecx=w, r8d=h, r9d=link_node
+    call lay_add_hit
+    pop r8
+    pop rcx
+
+.adv_cursor:
+    add [rbx + LCTX_CUR_X], ecx
+    mov eax, [rbx + LCTX_CUR_X]
+    cmp eax, [rbx + LCTX_LINE_MAX_X]
+    jle .chk_lh
+    mov [rbx + LCTX_LINE_MAX_X], eax
+.chk_lh:
+    cmp r8d, [rbx + LCTX_LINE_H]
+    jle .done
+    mov [rbx + LCTX_LINE_H], r8d
+
+.done:
+    add rsp, 8
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+.ret_now:
+    ret
+
+; ============================================================================
+; Internal helper: lay_flow_text(rbx=ctx, rdi=text_ptr, esi=text_len, edx=node_idx)
+; Word-wraps text cleanly using font_measure_text (or literal lines in <pre>).
+; ============================================================================
+lay_flow_text:
+    test rdi, rdi
+    jz .ret_now
+    test esi, esi
+    jle .ret_now
+    push r12
+    push r13
+    push r14
+    push r15
+    push rbp
+    sub rsp, 32                 ; 5 pushes + ret + 32 = 80 (16-byte aligned!)
+
+    ; Locals:
+    ; [rsp + 0]  = flags (dword)
+    ; [rsp + 4]  = space_w (dword)
+    ; [rsp + 8]  = run_start (dword)
+    ; [rsp + 12] = run_end (dword)
+    ; [rsp + 16] = word_end (dword)
+    ; [rsp + 20] = avail_w (dword)
+    mov r12, rdi                ; text_ptr
+    mov r13d, esi               ; text_len
+    mov r14d, edx               ; node_idx
+
+    ; Check <pre> mode
+    cmp dword [rbx + LCTX_IN_PRE], 0
+    jne .pre_mode
+
+    call lay_text_flags
+    mov [rsp], eax              ; flags
+    ; Measure proportional/mono space width once
+    lea rdi, [rel str_space]
+    mov esi, 1
+    mov edx, eax
+    call font_measure_text
+    cmp eax, 2
+    jge .spw_ok
+    mov eax, 4
+.spw_ok:
+    mov [rsp + 4], eax          ; space_w
+
+    xor r15d, r15d              ; pos = 0
+
+.w_loop:
+    cmp r15d, r13d
+    jge .done
+
+    ; Check if leading whitespace
+    xor ebp, ebp                ; had_ws = 0
+.skip_ws:
+    cmp r15d, r13d
+    jge .trailing_ws
+    movzx eax, byte [r12 + r15]
+    cmp al, ' '
+    je .is_ws
+    cmp al, 9
+    je .is_ws
+    cmp al, 10
+    je .is_ws
+    cmp al, 13
+    je .is_ws
+    jmp .ws_done
+.is_ws:
+    mov ebp, 1
+    inc r15d
+    jmp .skip_ws
+
+.trailing_ws:
+    ; Preserve trailing inline space before next sibling inline element
+    test ebp, ebp
+    jz .done
+    mov eax, [rbx + LCTX_CUR_X]
+    cmp eax, [rbx + LCTX_LEFT_X]
+    jle .done
+    mov ecx, [rsp + 4]
+    add [rbx + LCTX_CUR_X], ecx
+    jmp .done
+
+.ws_done:
+    ; If we had whitespace and we are NOT at line start, advance by 1 space
+    test ebp, ebp
+    jz .scan_word
+    mov eax, [rbx + LCTX_CUR_X]
+    cmp eax, [rbx + LCTX_LEFT_X]
+    jle .scan_word
+    mov ecx, [rsp + 4]
+    add [rbx + LCTX_CUR_X], ecx
+    mov eax, [rbx + LCTX_CUR_X]
+    cmp eax, [rbx + LCTX_RIGHT_X]
+    jl .scan_word
+    xor edi, edi
+    call lay_flush_line
+
+.scan_word:
+    ; Start a contiguous run of words separated by single ' ' that fit on current line
+    mov [rsp + 8], r15d         ; run_start = pos
+    mov [rsp + 12], r15d        ; run_end = pos
+
+.word_in_run:
+    ; Measure next word [r15d .. word_end)
+    mov ecx, r15d
+.find_wend:
+    cmp ecx, r13d
+    jge .got_wend
+    movzx eax, byte [r12 + rcx]
+    cmp al, ' '
+    je .got_wend
+    cmp al, 9
+    je .got_wend
+    cmp al, 10
+    je .got_wend
+    cmp al, 13
+    je .got_wend
+    inc ecx
+    jmp .find_wend
+.got_wend:
+    mov [rsp + 16], ecx         ; word_end
+    ; Candidate run is [run_start .. word_end)
+    mov r9d, [rsp + 8]
+    lea rdi, [r12 + r9]
+    mov esi, ecx
+    sub esi, r9d                ; cand_len
+    mov edx, [rsp]              ; flags
+    call font_measure_text
+    add eax, [rbx + LCTX_CUR_X]
+    cmp eax, [rbx + LCTX_RIGHT_X]
+    jle .word_fits
+
+    ; Word didn't fit in candidate run!
+    mov r10d, [rsp + 12]        ; run_end
+    cmp r10d, [rsp + 8]
+    jg .emit_run_wrap           ; emit what fit so far, then wrap
+    ; Even the first word doesn't fit on current line:
+    mov eax, [rbx + LCTX_CUR_X]
+    cmp eax, [rbx + LCTX_LEFT_X]
+    jle .force_split_word       ; already at line start -> split long word!
+    ; Wrap to new line and retry this word
+    xor edi, edi
+    call lay_flush_line
+    jmp .word_in_run
+
+.force_split_word:
+    ; Binary search max k in [1 .. word_end - run_start] that fits in avail_w
+    mov eax, [rbx + LCTX_RIGHT_X]
+    sub eax, [rbx + LCTX_LEFT_X]
+    cmp eax, 8
+    jge .fsw_av_ok
+    mov eax, 8
+.fsw_av_ok:
+    mov [rsp + 20], eax         ; avail_w
+    mov r9d, [rsp + 8]          ; run_start
+    mov ecx, [rsp + 16]         ; word_end
+    sub ecx, r9d                ; hi = word_len
+    mov ebp, 1                  ; best = 1
+    mov r15d, 1                 ; lo = 1
+.fsw_bs:
+    cmp r15d, ecx
+    jg .fsw_emit
+    mov eax, r15d
+    add eax, ecx
+    shr eax, 1                  ; mid
+    push rcx
+    push rax
+    mov r9d, [rsp + 8 + 16]     ; run_start
+    lea rdi, [r12 + r9]
+    mov esi, eax
+    mov edx, [rsp + 16]         ; flags
+    call font_measure_text
+    mov r8d, eax                ; measured_w
+    pop rax                     ; mid
+    pop rcx                     ; hi
+    cmp r8d, [rsp + 20]
+    jg .fsw_too_wide
+    mov ebp, eax                ; best = mid
+    lea r15d, [eax + 1]         ; lo = mid + 1
+    jmp .fsw_bs
+.fsw_too_wide:
+    lea ecx, [eax - 1]          ; hi = mid - 1
+    jmp .fsw_bs
+.fsw_emit:
+    mov r9d, [rsp + 8]          ; run_start
+    lea rdi, [r12 + r9]
+    mov esi, ebp                ; best len
+    mov edx, r14d
+    call lay_emit_text_slice
+    mov r15d, [rsp + 8]
+    add r15d, ebp               ; pos = run_start + best
+    xor edi, edi
+    call lay_flush_line
+    jmp .w_loop
+
+.word_fits:
+    mov ecx, [rsp + 16]         ; word_end
+    mov [rsp + 12], ecx         ; run_end = word_end
+    mov r15d, ecx               ; pos = word_end
+    ; Can we include a following single ' ' + next word in the same slice?
+    lea eax, [r15d + 1]
+    cmp eax, r13d
+    jge .emit_run_done
+    cmp byte [r12 + r15], ' '
+    jne .emit_run_done
+    movzx eax, byte [r12 + r15 + 1]
+    cmp al, ' '
+    je .emit_run_done
+    cmp al, 9
+    je .emit_run_done
+    cmp al, 10
+    je .emit_run_done
+    cmp al, 13
+    je .emit_run_done
+    ; Advance past single space and try to pull next word into same run!
+    inc r15d
+    jmp .word_in_run
+
+.emit_run_wrap:
+    ; Emit [run_start .. run_end), then flush line and continue from r15d
+    mov r9d, [rsp + 8]
+    mov r10d, [rsp + 12]
+    lea rdi, [r12 + r9]
+    mov esi, r10d
+    sub esi, r9d
+    mov edx, r14d
+    call lay_emit_text_slice
+    xor edi, edi
+    call lay_flush_line
+    jmp .w_loop
+
+.emit_run_done:
+    mov r9d, [rsp + 8]
+    mov r10d, [rsp + 12]
+    lea rdi, [r12 + r9]
+    mov esi, r10d
+    sub esi, r9d
+    mov edx, r14d
+    call lay_emit_text_slice
+    jmp .w_loop
+
+    ; --- <pre> literal line-by-line mode ---
+.pre_mode:
+    xor r15d, r15d
+.pre_loop:
+    cmp r15d, r13d
+    jge .done
+    mov ebp, r15d               ; line_start (callee-saved!)
+.pre_scan:
+    cmp r15d, r13d
+    jge .pre_emit
+    mov al, [r12 + r15]
+    cmp al, 10
+    je .pre_nl
+    cmp al, 13
+    je .pre_cr
+    inc r15d
+    jmp .pre_scan
+.pre_cr:
+    mov esi, r15d
+    sub esi, ebp
+    lea rdi, [r12 + rbp]
+    mov edx, r14d
+    call lay_emit_text_slice
+    inc r15d
+    jmp .pre_loop
+.pre_nl:
+    mov esi, r15d
+    sub esi, ebp
+    lea rdi, [r12 + rbp]
+    mov edx, r14d
+    call lay_emit_text_slice
+    mov edi, 1
+    call lay_flush_line
+    inc r15d
+    jmp .pre_loop
+.pre_emit:
+    mov esi, r15d
+    sub esi, ebp
+    lea rdi, [r12 + rbp]
+    mov edx, r14d
+    call lay_emit_text_slice
+
+.done:
+    add rsp, 32
+    pop rbp
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+.ret_now:
+    ret
+
+; ============================================================================
+; Internal helper: lay_find_first_text(rbx=ctx, edi=node_idx, rsi=out_ptr_ptr, rdx=out_len_ptr) -> eax (1/0)
+; Finds first non-empty text node inside an element (used for <button> labels).
+; ============================================================================
+lay_find_first_text:
+    push r12
+    mov r8, [rbx + LCTX_NODES]
+    mov rax, [rbx + LCTX_DOC]
+    mov r9d, [rax + DOC_NODE_COUNT]
+    movsxd rcx, edi
+    shl rcx, 7
+    mov r12d, [r8 + rcx + NODE_FIRST_CHILD]
+.loop:
+    test r12d, r12d
+    js .not_found
+    cmp r12d, r9d
+    jge .not_found
+    movsxd rcx, r12d
+    shl rcx, 7
+    cmp dword [r8 + rcx + NODE_TYPE], NODE_TEXT
+    jne .next
+    mov eax, [r8 + rcx + NODE_TEXT_LEN]
+    test eax, eax
+    jle .next
+    mov r10, [r8 + rcx + NODE_TEXT_PTR]
+    mov [rsi], r10
+    mov [rdx], eax
+    mov eax, 1
+    pop r12
+    ret
+.next:
+    mov r12d, [r8 + rcx + NODE_NEXT_SIBLING]
+    jmp .loop
+.not_found:
+    xor eax, eax
+    pop r12
+    ret
+
+; ============================================================================
+; Internal helper: lay_tr_has_nested_table(rbx=ctx, edi=tr_node_idx) -> eax (1 if wrapper table row)
+; Checks if any direct <td>/<th> child of <tr> contains a direct <table> child.
+; ============================================================================
+lay_tr_has_nested_table:
+    mov r8, [rbx + LCTX_NODES]
+    mov rax, [rbx + LCTX_DOC]
+    mov r9d, [rax + DOC_NODE_COUNT]
+    movsxd rcx, edi
+    shl rcx, 7
+    mov edx, [r8 + rcx + NODE_FIRST_CHILD]
+.td_loop:
+    test edx, edx
+    js .no
+    cmp edx, r9d
+    jge .no
+    movsxd rcx, edx
+    shl rcx, 7
+    mov eax, [r8 + rcx + NODE_TAG_ID]
+    cmp eax, TAG_TD
+    je .chk_td
+    cmp eax, TAG_TH
+    jne .td_next
+.chk_td:
+    mov r10d, [r8 + rcx + NODE_FIRST_CHILD]
+.ch_loop:
+    test r10d, r10d
+    js .td_next
+    cmp r10d, r9d
+    jge .td_next
+    movsxd r11, r10d
+    shl r11, 7
+    cmp dword [r8 + r11 + NODE_TAG_ID], TAG_TABLE
+    je .yes
+    mov r10d, [r8 + r11 + NODE_NEXT_SIBLING]
+    jmp .ch_loop
+.td_next:
+    mov edx, [r8 + rcx + NODE_NEXT_SIBLING]
+    jmp .td_loop
+.yes:
+    mov eax, 1
+    ret
+.no:
+    xor eax, eax
+    ret
+
+; ============================================================================
+; Internal helper: lay_shift_range(rbx=ctx, edi=istart, esi=iend, edx=hstart, ecx=hend, r8d=dx, r9d=dy)
+; Shifts X/Y of all LayoutItems in [istart..iend) and HitRegions in [hstart..hend).
+; ============================================================================
+lay_shift_range:
+    mov r10, [rbx + LCTX_LAY]
+    mov r11, [r10 + LAY_ITEMS_PTR]
+.i_loop:
+    cmp edi, esi
+    jge .h_init
+    movsxd rax, edi
+    shl rax, 6
+    add [r11 + rax + LITEM_X], r8d
+    add [r11 + rax + LITEM_Y], r9d
+    inc edi
+    jmp .i_loop
+.h_init:
+    mov r11, [r10 + LAY_HITS_PTR]
+.h_loop:
+    cmp edx, ecx
+    jge .done
+    movsxd rax, edx
+    shl rax, 5
+    add [r11 + rax + HIT_X], r8d
+    add [r11 + rax + HIT_Y], r9d
+    inc edx
+    jmp .h_loop
+.done:
+    ret
+
+; ============================================================================
+; Internal helper: lay_layout_flex(rbx=ctx, rdi=container_node_ptr)
+; Real CSS Flexbox container layout (row/column, gap, flex-grow, wrap,
+; justify-content: start/center/end/space-between/space-around,
+; align-items: start/center/end/stretch).
+; ============================================================================
+lay_layout_flex:
+    push rbp
+    mov rbp, rsp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 1280               ; 5 pushes + ret = 48B; 1280 % 16 == 0 -> aligned!
+
+    ; Locals [rbp - 40 .. rbp - 112], arrays [rbp - 1280 .. rbp - 128]
+    mov [rbp - 40], rdi         ; container_node_ptr
+    movzx eax, byte [rdi + NODE_STYLE_FLEX_DIR]
+    mov [rbp - 44], eax         ; dir
+    movzx eax, byte [rdi + NODE_STYLE_FLEX_JUST]
+    mov [rbp - 48], eax         ; just
+    movzx eax, byte [rdi + NODE_STYLE_FLEX_ALIGN]
+    mov [rbp - 52], eax         ; align
+    movzx eax, byte [rdi + NODE_STYLE_FLEX_GAP]
+    mov [rbp - 56], eax         ; gap
+    movzx eax, byte [rdi + NODE_STYLE_FLEX_GROW]
+    and eax, 0x80
+    mov [rbp - 60], eax         ; wrap (nonzero if flex-wrap: wrap)
+
+    ; Collect direct visible children (up to 32)
+    xor r12d, r12d              ; count = 0
+    mov r13, [rbx + LCTX_NODES]
+    mov rax, [rbx + LCTX_DOC]
+    mov r14d, [rax + DOC_NODE_COUNT]
+    mov r15d, [rdi + NODE_FIRST_CHILD]
+
+.collect_loop:
+    test r15d, r15d
+    js .collect_done
+    cmp r15d, r14d
+    jge .collect_done
+    cmp r12d, 32
+    jge .collect_done
+
+    movsxd rcx, r15d
+    shl rcx, 7
+    lea r8, [r13 + rcx]         ; child DomNode*
+    test dword [r8 + NODE_FLAGS], NFLAG_HIDDEN
+    jnz .col_next
+
+    mov eax, [r8 + NODE_TYPE]
+    cmp eax, NODE_ELEMENT
+    je .col_elem
+    cmp eax, NODE_TEXT
+    jne .col_next
+
+    ; Skip whitespace-only text children
+    mov rsi, [r8 + NODE_TEXT_PTR]
+    mov edx, [r8 + NODE_TEXT_LEN]
+    test rsi, rsi
+    jz .col_next
+    xor r9d, r9d
+.ws_chk:
+    cmp r9d, edx
+    jge .col_next
+    cmp byte [rsi + r9], ' '
+    ja .col_add
+    inc r9d
+    jmp .ws_chk
+
+.col_elem:
+    cmp byte [r8 + NODE_STYLE_DISPLAY], DISPLAY_NONE
+    je .col_next
+    mov eax, [r8 + NODE_TAG_ID]
+    cmp eax, TAG_HEAD
+    je .col_next
+    cmp eax, TAG_TITLE
+    je .col_next
+    cmp eax, TAG_STYLE
+    je .col_next
+    cmp eax, TAG_SCRIPT
+    je .col_next
+
+.col_add:
+    lea rax, [rbp - 256]
+    mov [rax + r12 * 4], r15d
+    inc r12d
+
+.col_next:
+    mov r15d, [r8 + NODE_NEXT_SIBLING]
+    jmp .collect_loop
+
+.collect_done:
+    mov [rbp - 64], r12d        ; count
+    test r12d, r12d
+    jle .done
+
+    ; Save container bounds
+    mov eax, [rbx + LCTX_LEFT_X]
+    mov [rbp - 68], eax         ; orig_left
+    mov ecx, [rbx + LCTX_RIGHT_X]
+    mov [rbp - 72], ecx         ; orig_right
+    sub ecx, eax
+    cmp ecx, 64
+    jge .av_ok
+    mov ecx, 64
+.av_ok:
+    mov [rbp - 76], ecx         ; avail_w
+
+    ; Dispatch direction: column vs row
+    cmp dword [rbp - 44], FLEX_DIR_COL
+    jne .flex_row
+
+    ; --- FLEX_DIR_COL: stack direct children vertically with gap ---
+    xor r14d, r14d              ; k = 0
+.col_dir_loop:
+    cmp r14d, [rbp - 64]
+    jge .restore_bounds
+    test r14d, r14d
+    jz .col_no_gap
+    mov eax, [rbp - 56]
+    add [rbx + LCTX_CUR_Y], eax
+.col_no_gap:
+    mov eax, [rbp - 68]
+    mov [rbx + LCTX_LEFT_X], eax
+    mov [rbx + LCTX_CUR_X], eax
+    mov [rbx + LCTX_LINE_MAX_X], eax
+    mov eax, [rbp - 72]
+    mov [rbx + LCTX_RIGHT_X], eax
+    mov dword [rbx + LCTX_LINE_H], 0
+    mov rax, [rbx + LCTX_LAY]
+    mov ecx, [rax + LAY_ITEM_COUNT]
+    mov [rbx + LCTX_LINE_START_I], ecx
+    mov ecx, [rax + LAY_HIT_COUNT]
+    mov [rbx + LCTX_LINE_START_H], ecx
+
+    lea rax, [rbp - 256]
+    mov edi, [rax + r14 * 4]
+    call lay_walk_node
+    xor edi, edi
+    call lay_flush_line
+
+    inc r14d
+    jmp .col_dir_loop
+
+    ; --- FLEX_DIR_ROW: horizontal columns + wrap + justify + align ---
+.flex_row:
+    mov dword [rbp - 80], 0     ; row_start = 0
+
+.row_pass:
+    mov r14d, [rbp - 80]        ; row_start
+    cmp r14d, [rbp - 64]
+    jge .restore_bounds
+
+    ; Determine row_end (support flex-wrap: wrap when wrap != 0)
+    mov r15d, [rbp - 64]        ; default row_end = count
+    cmp dword [rbp - 60], 0
+    je .got_row_end
+    ; Compute per_row = max(1, (avail_w + gap) / (180 + gap))
+    mov eax, [rbp - 76]
+    add eax, [rbp - 56]
+    mov ecx, 180
+    add ecx, [rbp - 56]
+    xor edx, edx
+    div ecx
+    cmp eax, 1
+    jge .pr_ok
+    mov eax, 1
+.pr_ok:
+    lea ecx, [r14d + eax]
+    cmp ecx, r15d
+    jge .got_row_end
+    mov r15d, ecx
+.got_row_end:
+    mov [rbp - 84], r15d        ; row_end
+    mov eax, r15d
+    sub eax, r14d
+    mov [rbp - 96], eax         ; row_n = row_end - row_start
+
+    ; Add row gap between wrapped rows
+    test r14d, r14d
+    jz .no_row_gap
+    mov eax, [rbp - 56]
+    add [rbx + LCTX_CUR_Y], eax
+.no_row_gap:
+    mov eax, [rbx + LCTX_CUR_Y]
+    mov [rbp - 88], eax         ; row_y
+
+    ; Compute net_w = avail_w - (row_n - 1) * gap
+    mov eax, [rbp - 96]
+    dec eax
+    imul eax, [rbp - 56]
+    mov ecx, [rbp - 76]
+    sub ecx, eax
+    mov edx, [rbp - 96]
+    shl edx, 5                  ; row_n * 32 minimum
+    cmp ecx, edx
+    jge .nw_ok
+    mov ecx, edx
+.nw_ok:
+    mov [rbp - 108], ecx        ; net_w
+
+    ; Compute grow_sum and weight_sum = sum(max(grow, 1))
+    xor r8d, r8d                ; grow_sum = 0
+    xor r9d, r9d                ; weight_sum = 0
+    xor ecx, ecx                ; k = 0
+    mov r13, [rbx + LCTX_NODES]
+.grow_loop:
+    cmp ecx, [rbp - 96]
+    jge .grow_done
+    lea eax, [r14d + ecx]
+    lea r10, [rbp - 256]
+    mov edx, [r10 + rax * 4]    ; child node_idx
+    shl rdx, 7
+    movzx eax, byte [r13 + rdx + NODE_STYLE_FLEX_GROW]
+    and eax, 0x0F
+    add r8d, eax
+    test eax, eax
+    jnz .gw_nz
+    mov eax, 1
+.gw_nz:
+    add r9d, eax
+    inc ecx
+    jmp .grow_loop
+.grow_done:
+    mov [rbp - 100], r8d        ; grow_sum
+    mov [rbp - 104], r9d        ; weight_sum
+
+    ; Assign slot_x[k] and slot_w[k] for k = 0 .. row_n - 1
+    mov r10d, [rbp - 68]        ; cur_slot_x = orig_left
+    mov r11d, [rbp - 108]       ; remaining net_w
+    xor ecx, ecx                ; k = 0
+.slot_loop:
+    cmp ecx, [rbp - 96]
+    jge .slots_done
+
+    lea rax, [rbp - 384]        ; FLEX_SLOT_X
+    mov [rax + rcx * 4], r10d
+
+    ; Last item takes exact remaining width so columns align to right edge
+    lea eax, [ecx + 1]
+    cmp eax, [rbp - 96]
+    je .slot_last
+
+    cmp dword [rbp - 100], 0
+    je .slot_equal
+    ; Proportional to weight = max(grow, 1)
+    lea eax, [r14d + ecx]
+    lea r8, [rbp - 256]
+    mov edx, [r8 + rax * 4]
+    shl rdx, 7
+    movzx eax, byte [r13 + rdx + NODE_STYLE_FLEX_GROW]
+    and eax, 0x0F
+    test eax, eax
+    jnz .sw_nz
+    mov eax, 1
+.sw_nz:
+    imul eax, [rbp - 108]
+    xor edx, edx
+    div dword [rbp - 104]
+    jmp .slot_store
+
+.slot_equal:
+    mov eax, [rbp - 108]
+    xor edx, edx
+    div dword [rbp - 96]
+    jmp .slot_store
+
+.slot_last:
+    mov eax, r11d
+.slot_store:
+    cmp eax, 32
+    jge .sw_min_ok
+    mov eax, 32
+.sw_min_ok:
+    lea r8, [rbp - 512]         ; FLEX_SLOT_W
+    mov [r8 + rcx * 4], eax
+    sub r11d, eax
+    add r10d, eax
+    add r10d, [rbp - 56]        ; + gap
+    inc ecx
+    jmp .slot_loop
+
+.slots_done:
+    ; Lay out each child k = 0 .. row_n - 1 into its slot
+    mov dword [rbp - 92], 0     ; max_row_h = 0
+    mov dword [rbp - 112], 0    ; sum_used_nogap = 0
+    xor r12d, r12d              ; k = 0
+.child_lay_loop:
+    cmp r12d, [rbp - 96]
+    jge .children_laid
+
+    lea r8, [rbp - 384]
+    mov eax, [r8 + r12 * 4]     ; sx = slot_x[k]
+    lea r9, [rbp - 512]
+    mov ecx, [r9 + r12 * 4]     ; sw = slot_w[k]
+    add ecx, eax                ; sr = sx + sw
+
+    mov [rbx + LCTX_LEFT_X], eax
+    mov [rbx + LCTX_RIGHT_X], ecx
+    mov [rbx + LCTX_CUR_X], eax
+    mov [rbx + LCTX_LINE_MAX_X], eax
+    mov edx, [rbp - 88]
+    mov [rbx + LCTX_CUR_Y], edx
+    mov dword [rbx + LCTX_LINE_H], 0
+
+    mov r10, [rbx + LCTX_LAY]
+    mov eax, [r10 + LAY_ITEM_COUNT]
+    mov [rbx + LCTX_LINE_START_I], eax
+    lea r8, [rbp - 640]         ; FLEX_ISTART
+    mov [r8 + r12 * 4], eax
+    mov eax, [r10 + LAY_HIT_COUNT]
+    mov [rbx + LCTX_LINE_START_H], eax
+    lea r8, [rbp - 896]         ; FLEX_HSTART
+    mov [r8 + r12 * 4], eax
+
+    ; Walk child node
+    lea eax, [r14d + r12d]
+    lea r8, [rbp - 256]
+    mov edi, [r8 + rax * 4]
+    call lay_walk_node
+    xor edi, edi
+    call lay_flush_line
+
+    ; Record item_end, hit_end, child_h
+    mov r10, [rbx + LCTX_LAY]
+    mov eax, [r10 + LAY_ITEM_COUNT]
+    lea r8, [rbp - 768]         ; FLEX_IEND
+    mov [r8 + r12 * 4], eax
+    mov eax, [r10 + LAY_HIT_COUNT]
+    lea r8, [rbp - 1024]        ; FLEX_HEND
+    mov [r8 + r12 * 4], eax
+
+    mov eax, [rbx + LCTX_CUR_Y]
+    sub eax, [rbp - 88]         ; ch_h
+    cmp eax, 1
+    jge .chh_ok
+    mov eax, 1
+.chh_ok:
+    lea r8, [rbp - 1152]        ; FLEX_CH_H
+    mov [r8 + r12 * 4], eax
+    cmp eax, [rbp - 92]
+    jle .calc_used_w
+    mov [rbp - 92], eax         ; max_row_h = max(max_row_h, ch_h)
+
+.calc_used_w:
+    ; Scan emitted items [istart..iend) to find actual content width used_w[k]
+    lea r8, [rbp - 384]
+    mov ecx, [r8 + r12 * 4]     ; sx
+    mov edx, ecx                ; max_right = sx
+    lea r8, [rbp - 640]
+    mov r9d, [r8 + r12 * 4]     ; i = istart
+    lea r8, [rbp - 768]
+    mov r11d, [r8 + r12 * 4]    ; iend
+    mov rsi, [r10 + LAY_ITEMS_PTR]
+.uw_loop:
+    cmp r9d, r11d
+    jge .uw_done
+    movsxd rax, r9d
+    shl rax, 6
+    mov edi, [rsi + rax + LITEM_X]
+    add edi, [rsi + rax + LITEM_W]
+    cmp edi, edx
+    jle .uw_next
+    mov edx, edi
+.uw_next:
+    inc r9d
+    jmp .uw_loop
+.uw_done:
+    sub edx, ecx                ; used_w = max_right - sx
+    test edx, edx
+    jns .uw_pos
+    xor edx, edx
+.uw_pos:
+    lea r8, [rbp - 512]
+    cmp edx, [r8 + r12 * 4]
+    jle .uw_cap
+    mov edx, [r8 + r12 * 4]
+.uw_cap:
+    lea r8, [rbp - 1280]        ; FLEX_USED_W
+    mov [r8 + r12 * 4], edx
+    add [rbp - 112], edx        ; sum_used_nogap += used_w
+
+    inc r12d
+    jmp .child_lay_loop
+
+.children_laid:
+    ; --- Apply justify-content (when grow_sum == 0 and just != FLEX_JUST_START) ---
+    cmp dword [rbp - 100], 0
+    jne .apply_align
+    mov eax, [rbp - 48]         ; just
+    cmp eax, FLEX_JUST_START
+    je .apply_align
+
+    ; Compute total used including gaps
+    mov ecx, [rbp - 96]
+    dec ecx
+    imul ecx, [rbp - 56]
+    add ecx, [rbp - 112]        ; sum_used_with_gaps
+    cmp ecx, [rbp - 76]
+    jge .apply_align            ; no leftover space
+
+    ; Compute target_x progression across children
+    mov r10d, [rbp - 68]        ; cur_target_x = orig_left
+    mov r11d, [rbp - 56]        ; step_gap = gap
+
+    cmp eax, FLEX_JUST_CENTER
+    je .j_center
+    cmp eax, FLEX_JUST_END
+    je .j_end
+    cmp eax, FLEX_JUST_BETWEEN
+    je .j_between
+    cmp eax, FLEX_JUST_AROUND
+    je .j_around
+    jmp .apply_align
+
+.j_center:
+    mov edx, [rbp - 76]
+    sub edx, ecx
+    shr edx, 1
+    add r10d, edx
+    jmp .j_shift_loop_init
+
+.j_end:
+    mov edx, [rbp - 76]
+    sub edx, ecx
+    add r10d, edx
+    jmp .j_shift_loop_init
+
+.j_between:
+    cmp dword [rbp - 96], 1
+    jle .apply_align
+    mov eax, [rbp - 76]
+    sub eax, [rbp - 112]        ; free_space
+    mov ecx, [rbp - 96]
+    dec ecx
+    xor edx, edx
+    div ecx
+    mov r11d, eax               ; step_gap = free_space / (n - 1)
+    jmp .j_shift_loop_init
+
+.j_around:
+    mov eax, [rbp - 76]
+    sub eax, [rbp - 112]        ; free_space
+    mov ecx, [rbp - 96]
+    shl ecx, 1                  ; 2 * n
+    xor edx, edx
+    div ecx                     ; pad = free_space / (2 * n)
+    add r10d, eax               ; start at orig_left + pad
+    shl eax, 1
+    mov r11d, eax               ; step_gap = 2 * pad
+
+.j_shift_loop_init:
+    xor r12d, r12d              ; k = 0
+.j_shift_loop:
+    cmp r12d, [rbp - 96]
+    jge .apply_align
+
+    lea rax, [rbp - 384]
+    mov r8d, r10d
+    sub r8d, [rax + r12 * 4]    ; dx = target_x - slot_x[k]
+    test r8d, r8d
+    jz .j_shift_next
+
+    lea rax, [rbp - 640]
+    mov edi, [rax + r12 * 4]    ; istart
+    lea rax, [rbp - 768]
+    mov esi, [rax + r12 * 4]    ; iend
+    lea rax, [rbp - 896]
+    mov edx, [rax + r12 * 4]    ; hstart
+    lea rax, [rbp - 1024]
+    mov ecx, [rax + r12 * 4]    ; hend
+    xor r9d, r9d                ; dy = 0
+    push r10
+    push r11
+    call lay_shift_range
+    pop r11
+    pop r10
+
+.j_shift_next:
+    lea rax, [rbp - 1280]
+    add r10d, [rax + r12 * 4]   ; + used_w[k]
+    add r10d, r11d              ; + step_gap
+    inc r12d
+    jmp .j_shift_loop
+
+    ; --- Apply align-items (center, flex-end, stretch) ---
+.apply_align:
+    mov eax, [rbp - 52]         ; align
+    cmp eax, FLEX_ALIGN_START
+    je .finish_row
+
+    xor r12d, r12d              ; k = 0
+.al_loop:
+    cmp r12d, [rbp - 96]
+    jge .finish_row
+
+    lea r8, [rbp - 1152]
+    mov edx, [rbp - 92]         ; max_row_h
+    sub edx, [r8 + r12 * 4]     ; diff = max_row_h - child_h[k]
+    test edx, edx
+    jle .al_next
+
+    mov eax, [rbp - 52]
+    cmp eax, FLEX_ALIGN_STRETCH
+    je .al_stretch
+    cmp eax, FLEX_ALIGN_CENTER
+    jne .al_do_shift
+    shr edx, 1                  ; dy = diff / 2
+.al_do_shift:
+    test edx, edx
+    jle .al_next
+    lea rax, [rbp - 640]
+    mov edi, [rax + r12 * 4]
+    lea rax, [rbp - 768]
+    mov esi, [rax + r12 * 4]
+    lea rax, [rbp - 896]
+    mov r10d, [rax + r12 * 4]
+    lea rax, [rbp - 1024]
+    mov ecx, [rax + r12 * 4]
+    xor r8d, r8d                ; dx = 0
+    mov r9d, edx                ; dy
+    mov edx, r10d
+    call lay_shift_range
+    jmp .al_next
+
+.al_stretch:
+    ; Stretch background LKIND_RECT (and matching outline) of child k to max_row_h
+    lea rax, [rbp - 640]
+    mov edi, [rax + r12 * 4]
+    lea rax, [rbp - 768]
+    cmp edi, [rax + r12 * 4]
+    jge .al_next
+    mov r10, [rbx + LCTX_LAY]
+    mov rsi, [r10 + LAY_ITEMS_PTR]
+    movsxd rcx, edi
+    shl rcx, 6
+    cmp dword [rsi + rcx + LITEM_KIND], LKIND_RECT
+    jne .al_next
+    mov r8d, [rsi + rcx + LITEM_H]
+    mov r9d, [rbp - 92]
+    cmp r8d, r9d
+    jge .al_next
+    mov [rsi + rcx + LITEM_H], r9d
+    ; Also stretch paired LKIND_RECT_OUTLINE immediately following if present
+    inc edi
+    lea rax, [rbp - 768]
+    cmp edi, [rax + r12 * 4]
+    jge .al_next
+    movsxd rcx, edi
+    shl rcx, 6
+    cmp dword [rsi + rcx + LITEM_KIND], LKIND_RECT_OUTLINE
+    jne .al_next
+    cmp [rsi + rcx + LITEM_H], r8d
+    jne .al_next
+    mov [rsi + rcx + LITEM_H], r9d
+
+.al_next:
+    inc r12d
+    jmp .al_loop
+
+.finish_row:
+    mov eax, [rbp - 88]         ; row_y
+    add eax, [rbp - 92]         ; + max_row_h
+    mov [rbx + LCTX_CUR_Y], eax
+
+    mov eax, [rbp - 84]         ; row_end
+    mov [rbp - 80], eax         ; row_start = row_end
+    jmp .row_pass
+
+.restore_bounds:
+    mov eax, [rbp - 68]
+    mov [rbx + LCTX_LEFT_X], eax
+    mov [rbx + LCTX_CUR_X], eax
+    mov [rbx + LCTX_LINE_MAX_X], eax
+    mov eax, [rbp - 72]
+    mov [rbx + LCTX_RIGHT_X], eax
+    mov dword [rbx + LCTX_LINE_H], 0
+    mov rax, [rbx + LCTX_LAY]
+    mov ecx, [rax + LAY_ITEM_COUNT]
+    mov [rbx + LCTX_LINE_START_I], ecx
+    mov ecx, [rax + LAY_HIT_COUNT]
+    mov [rbx + LCTX_LINE_START_H], ecx
+
+.done:
+    add rsp, 1280
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    ret
+
+; ============================================================================
+; Internal recursive DOM walker: lay_walk_node(rbx=ctx, edi=node_idx)
+; ============================================================================
+lay_walk_node:
+    test edi, edi
+    js .ret_early
+    mov rax, [rbx + LCTX_DOC]
+    cmp edi, [rax + DOC_NODE_COUNT]
+    jge .ret_early
+    cmp dword [rbx + LCTX_DEPTH], 64
+    jge .ret_early
+
+    push rbp
+    mov rbp, rsp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 128                ; saved ctx state (48B) + locals
+
+    ; Saved inheritable context at [rsp..rsp+47]
+    ; Locals at [rsp+48..rsp+119]:
+    ;   [rsp+48] = box_item_idx (i32, -1 if none)
+    ;   [rsp+52] = border_item_idx (i32, -1 if none)
+    ;   [rsp+56] = box_start_y (i32)
+    ;   [rsp+60] = is_block (i32)
+    ;   [rsp+64] = m_bot (i32)
+    ;   [rsp+68] = p_bot (i32)
+    ;   [rsp+72] = tmp_ptr (qword)
+    ;   [rsp+80] = tmp_len (i32)
+    ;   [rsp+84] = tmp_len2 (i32)
+    ;   [rsp+88] = tmp_ptr2 (qword)
+    ;   [rsp+96] = tmp_i64 (qword)
+    inc dword [rbx + LCTX_DEPTH]
+
+    mov r12d, edi               ; node_idx
+    movsxd r13, r12d
+    shl r13, 7
+    add r13, [rbx + LCTX_NODES] ; r13 = DomNode*
+
+    ; Skip hidden or display:none nodes
+    test dword [r13 + NODE_FLAGS], NFLAG_HIDDEN
+    jnz .epilogue
+    cmp dword [r13 + NODE_TYPE], NODE_ELEMENT
+    jne .chk_text
+    cmp byte [r13 + NODE_STYLE_DISPLAY], DISPLAY_NONE
+    je .epilogue
+
+    ; Skip non-rendered tags (<head>, <title>, <style>, <script>)
+    mov r14d, [r13 + NODE_TAG_ID]
+    cmp r14d, TAG_HEAD
+    je .epilogue
+    cmp r14d, TAG_TITLE
+    je .epilogue
+    cmp r14d, TAG_STYLE
+    je .epilogue
+    cmp r14d, TAG_SCRIPT
+    je .epilogue
+    jmp .handle_elem
+
+.chk_text:
+    cmp dword [r13 + NODE_TYPE], NODE_TEXT
+    jne .walk_doc_children
+    mov rdi, [r13 + NODE_TEXT_PTR]
+    mov esi, [r13 + NODE_TEXT_LEN]
+    mov edx, r12d
+    call lay_flow_text
+    jmp .epilogue
+
+.walk_doc_children:
+    mov r15d, [r13 + NODE_FIRST_CHILD]
+.doc_ch:
+    test r15d, r15d
+    js .epilogue
+    mov edi, r15d
+    call lay_walk_node
+    movsxd rax, r15d
+    shl rax, 7
+    add rax, [rbx + LCTX_NODES]
+    mov r15d, [rax + NODE_NEXT_SIBLING]
+    jmp .doc_ch
+
+    ; ------------------------------------------------------------------------
+    ; Element Node Handling
+    ; ------------------------------------------------------------------------
+.handle_elem:
+    ; Save inheritable context fields [LCTX_LEFT_X .. LCTX_LIST_NUM] (48 bytes) + LCTX_IN_CODE
+    mov rdi, rsp
+    lea rsi, [rbx + LCTX_LEFT_X]
+    mov edx, 48
+    call mem_copy
+    mov eax, [rbx + LCTX_IN_CODE]
+    mov [rsp + 104], eax
+
+    mov dword [rsp + 48], -1    ; box_item_idx
+    mov dword [rsp + 52], -1    ; border_item_idx
+    mov dword [rsp + 60], 0     ; is_block
+    mov dword [rsp + 64], 0     ; m_bot
+    mov dword [rsp + 68], 0     ; p_bot
+
+    ; Apply CSS computed style overrides from DomNode
+    movzx eax, byte [r13 + NODE_STYLE_FLAGS]
+    test al, SFLAG_HAS_FG
+    jz .st_w
+    mov ecx, [r13 + NODE_STYLE_FG]
+    mov [rbx + LCTX_FG], ecx
+.st_w:
+    cmp byte [r13 + NODE_STYLE_WEIGHT], 0
+    je .st_sc
+    mov dword [rbx + LCTX_BOLD], 1
+.st_sc:
+    cmp byte [r13 + NODE_STYLE_SCALE], 2
+    jne .st_ul
+    mov dword [rbx + LCTX_SCALE], 2
+.st_ul:
+    test al, SFLAG_UNDERLINE
+    jz .chk_flex_disp
+    mov dword [rbx + LCTX_UNDERLINE], 1
+
+.chk_flex_disp:
+    ; CSS Flexbox container (display: flex)
+    cmp byte [r13 + NODE_STYLE_DISPLAY], DISPLAY_FLEX
+    je .tag_flex
+
+.dispatch_tag:
+    cmp r14d, TAG_BR
+    je .tag_br
+    cmp r14d, TAG_HR
+    je .tag_hr
+    cmp r14d, TAG_IMG
+    je .tag_img
+    cmp r14d, TAG_INPUT
+    je .tag_input
+    cmp r14d, TAG_BUTTON
+    je .tag_button
+    cmp r14d, TAG_CENTER
+    je .tag_center
+    cmp r14d, TAG_A
+    je .tag_a
+    cmp r14d, TAG_B
+    je .tag_b
+    cmp r14d, TAG_CODE
+    je .tag_code
+    cmp r14d, TAG_H1
+    je .tag_h1
+    cmp r14d, TAG_H2
+    je .tag_h2_6
+    cmp r14d, TAG_H3
+    je .tag_h2_6
+    cmp r14d, TAG_H4
+    je .tag_h2_6
+    cmp r14d, TAG_H5
+    je .tag_h2_6
+    cmp r14d, TAG_H6
+    je .tag_h2_6
+    cmp r14d, TAG_UL
+    je .tag_ul
+    cmp r14d, TAG_OL
+    je .tag_ol
+    cmp r14d, TAG_LI
+    je .tag_li
+    cmp r14d, TAG_PRE
+    je .tag_pre
+    cmp r14d, TAG_BLOCKQUOTE
+    je .tag_blockquote
+    cmp r14d, TAG_TABLE
+    je .tag_table
+    cmp r14d, TAG_TR
+    je .tag_tr
+    cmp r14d, TAG_TD
+    je .tag_td
+    cmp r14d, TAG_TH
+    je .tag_th
+    cmp r14d, TAG_P
+    je .tag_p
+
+    ; Check if generic block element (keep <span> inline for inline-block button wrappers)
+    cmp r14d, TAG_SPAN
+    je .walk_children
+    cmp byte [r13 + NODE_STYLE_DISPLAY], DISPLAY_BLOCK
+    je .generic_block
+    cmp r14d, TAG_DIV
+    je .generic_block
+    cmp r14d, TAG_SECTION
+    je .generic_block
+    cmp r14d, TAG_ARTICLE
+    je .generic_block
+    cmp r14d, TAG_MAIN
+    je .generic_block
+    cmp r14d, TAG_HEADER
+    je .generic_block
+    cmp r14d, TAG_NAV
+    je .generic_block
+    cmp r14d, TAG_FOOTER
+    je .generic_block
+    cmp r14d, TAG_FORM
+    je .generic_block
+    cmp r14d, TAG_BODY
+    je .generic_block
+    ; Otherwise inline (span, code, i, label, unknown...)
+    jmp .walk_children
+
+    ; --- <br> ---
+.tag_br:
+    mov edi, 1
+    call lay_flush_line
+    jmp .restore_ctx
+
+    ; --- <hr> ---
+.tag_hr:
+    xor edi, edi
+    call lay_flush_line
+    add dword [rbx + LCTX_CUR_Y], 8
+    call lay_alloc_item
+    test rax, rax
+    jz .hr_done
+    mov dword [rax + LITEM_KIND], LKIND_HLINE
+    mov ecx, [rbx + LCTX_LEFT_X]
+    mov [rax + LITEM_X], ecx
+    mov edx, [rbx + LCTX_CUR_Y]
+    mov [rax + LITEM_Y], edx
+    mov esi, [rbx + LCTX_RIGHT_X]
+    sub esi, ecx
+    mov [rax + LITEM_W], esi
+    mov dword [rax + LITEM_H], 1
+    mov dword [rax + LITEM_FG], COL_BORDER_LIGHT
+    mov [rax + LITEM_NODE_IDX], r12d
+.hr_done:
+    add dword [rbx + LCTX_CUR_Y], 9
+    jmp .restore_ctx
+
+    ; --- <center> ---
+.tag_center:
+    xor edi, edi
+    call lay_flush_line
+    mov dword [rbx + LCTX_ALIGN], ALIGN_CENTER
+    mov dword [rsp + 60], 1
+    jmp .walk_children
+
+    ; --- <a> ---
+.tag_a:
+    test byte [r13 + NODE_STYLE_FLAGS], SFLAG_HAS_FG
+    jnz .a_fg_ok
+    mov dword [rbx + LCTX_FG], COL_LINK_BLUE
+.a_fg_ok:
+    mov dword [rbx + LCTX_UNDERLINE], 1
+    mov [rbx + LCTX_LINK_NODE], r12d
+    jmp .walk_children
+
+    ; --- <b>, <strong> ---
+.tag_b:
+    mov dword [rbx + LCTX_BOLD], 1
+    jmp .walk_children
+
+    ; --- <code> ---
+.tag_code:
+    mov dword [rbx + LCTX_IN_CODE], 1
+    jmp .walk_children
+
+    ; --- CSS Flexbox Container (display: flex) ---
+.tag_flex:
+    xor edi, edi
+    call lay_flush_line
+    mov dword [rsp + 60], 1
+    mov eax, [r13 + NODE_STYLE_M_TOP]
+    add [rbx + LCTX_CUR_Y], eax
+    mov eax, [r13 + NODE_STYLE_M_BOT]
+    mov [rsp + 64], eax
+
+    ; Apply horizontal margins before container box
+    mov eax, [r13 + NODE_STYLE_M_LEFT]
+    mov ecx, [r13 + NODE_STYLE_M_RIGHT]
+    mov edx, [rbx + LCTX_LEFT_X]
+    add edx, eax
+    mov esi, [rbx + LCTX_RIGHT_X]
+    sub esi, ecx
+    lea edi, [edx + 64]
+    cmp edi, esi
+    jg .flex_box
+    mov [rbx + LCTX_LEFT_X], edx
+    mov [rbx + LCTX_RIGHT_X], esi
+    mov [rbx + LCTX_CUR_X], edx
+    mov [rbx + LCTX_LINE_MAX_X], edx
+
+.flex_box:
+    mov eax, [rbx + LCTX_CUR_Y]
+    mov [rsp + 56], eax         ; box_start_y
+    cmp r14d, TAG_BODY
+    je .flex_pad
+    movzx eax, byte [r13 + NODE_STYLE_FLAGS]
+    test al, (SFLAG_HAS_BG | SFLAG_HAS_BORDER)
+    jz .flex_pad
+    test al, SFLAG_HAS_BG
+    jz .flex_bdr
+    push rax
+    call lay_alloc_item
+    mov r8, rax
+    pop rax
+    test r8, r8
+    jz .flex_bdr
+    mov [rsp + 48], edx
+    mov dword [r8 + LITEM_KIND], LKIND_RECT
+    mov ecx, [rbx + LCTX_LEFT_X]
+    mov [r8 + LITEM_X], ecx
+    mov esi, [rbx + LCTX_CUR_Y]
+    mov [r8 + LITEM_Y], esi
+    mov edi, [rbx + LCTX_RIGHT_X]
+    sub edi, ecx
+    mov [r8 + LITEM_W], edi
+    mov dword [r8 + LITEM_H], 16
+    mov ecx, [r13 + NODE_STYLE_BG]
+    mov [r8 + LITEM_BG], ecx
+    movzx ecx, byte [r13 + NODE_STYLE_RADIUS]
+    test ecx, ecx
+    jz .flex_bdr
+    shl ecx, 8
+    or ecx, LFLAG_ROUNDED
+    mov [r8 + LITEM_FLAGS], ecx
+.flex_bdr:
+    test al, SFLAG_HAS_BORDER
+    jz .flex_pad
+    call lay_alloc_item
+    test rax, rax
+    jz .flex_pad
+    mov [rsp + 52], edx
+    mov dword [rax + LITEM_KIND], LKIND_RECT_OUTLINE
+    mov ecx, [rbx + LCTX_LEFT_X]
+    mov [rax + LITEM_X], ecx
+    mov esi, [rbx + LCTX_CUR_Y]
+    mov [rax + LITEM_Y], esi
+    mov edi, [rbx + LCTX_RIGHT_X]
+    sub edi, ecx
+    mov [rax + LITEM_W], edi
+    mov dword [rax + LITEM_H], 16
+    mov ecx, [r13 + NODE_STYLE_BORDER_COL]
+    mov [rax + LITEM_FG], ecx
+
+.flex_pad:
+    mov eax, [r13 + NODE_STYLE_P_TOP]
+    add [rbx + LCTX_CUR_Y], eax
+    mov eax, [r13 + NODE_STYLE_P_BOT]
+    mov [rsp + 68], eax
+    mov eax, [r13 + NODE_STYLE_P_LEFT]
+    mov ecx, [r13 + NODE_STYLE_P_RIGHT]
+    mov edx, [rbx + LCTX_LEFT_X]
+    add edx, eax
+    mov esi, [rbx + LCTX_RIGHT_X]
+    sub esi, ecx
+    lea edi, [edx + 64]
+    cmp edi, esi
+    jg .flex_go
+    mov [rbx + LCTX_LEFT_X], edx
+    mov [rbx + LCTX_RIGHT_X], esi
+    mov [rbx + LCTX_CUR_X], edx
+    mov [rbx + LCTX_LINE_MAX_X], edx
+.flex_go:
+    mov rax, [rbx + LCTX_LAY]
+    mov ecx, [rax + LAY_ITEM_COUNT]
+    mov [rbx + LCTX_LINE_START_I], ecx
+    mov ecx, [rax + LAY_HIT_COUNT]
+    mov [rbx + LCTX_LINE_START_H], ecx
+
+    mov rdi, r13
+    call lay_layout_flex
+    jmp .after_children
+
+    ; --- <h1> ---
+.tag_h1:
+    xor edi, edi
+    call lay_flush_line
+    add dword [rbx + LCTX_CUR_Y], 12
+    mov dword [rbx + LCTX_SCALE], 2
+    mov dword [rbx + LCTX_BOLD], 1
+    mov dword [rsp + 60], 1
+    mov dword [rsp + 64], 8
+    jmp .check_box_bg
+
+    ; --- <h2>..<h6> ---
+.tag_h2_6:
+    xor edi, edi
+    call lay_flush_line
+    add dword [rbx + LCTX_CUR_Y], 10
+    mov dword [rbx + LCTX_BOLD], 1
+    mov dword [rsp + 60], 1
+    mov dword [rsp + 64], 6
+    jmp .check_box_bg
+
+    ; --- <p> ---
+.tag_p:
+    xor edi, edi
+    call lay_flush_line
+    movzx ecx, byte [r13 + NODE_STYLE_ALIGN]
+    test ecx, ecx
+    jz .p_mt_chk
+    mov [rbx + LCTX_ALIGN], ecx
+.p_mt_chk:
+    mov eax, [r13 + NODE_STYLE_M_TOP]
+    test eax, eax
+    jnz .p_mt
+    mov eax, 6
+.p_mt:
+    add [rbx + LCTX_CUR_Y], eax
+    mov eax, [r13 + NODE_STYLE_M_BOT]
+    test eax, eax
+    jnz .p_mb
+    mov eax, 8
+.p_mb:
+    mov [rsp + 64], eax
+    mov dword [rsp + 60], 1
+    jmp .check_box_bg
+
+    ; --- <ul> / <ol> ---
+.tag_ul:
+    xor edi, edi
+    call lay_flush_line
+    add dword [rbx + LCTX_CUR_Y], 4
+    add dword [rbx + LCTX_LEFT_X], 20
+    mov eax, [rbx + LCTX_LEFT_X]
+    mov [rbx + LCTX_CUR_X], eax
+    mov dword [rbx + LCTX_LIST_TYPE], 1
+    mov dword [rsp + 60], 1
+    mov dword [rsp + 64], 4
+    jmp .walk_children
+
+.tag_ol:
+    xor edi, edi
+    call lay_flush_line
+    add dword [rbx + LCTX_CUR_Y], 4
+    add dword [rbx + LCTX_LEFT_X], 24
+    mov eax, [rbx + LCTX_LEFT_X]
+    mov [rbx + LCTX_CUR_X], eax
+    mov dword [rbx + LCTX_LIST_TYPE], 2
+    mov dword [rbx + LCTX_LIST_NUM], 1
+    mov dword [rsp + 60], 1
+    mov dword [rsp + 64], 4
+    jmp .walk_children
+
+    ; --- <li> ---
+.tag_li:
+    xor edi, edi
+    call lay_flush_line
+    mov dword [rsp + 60], 1
+    mov dword [rsp + 64], 2
+    cmp dword [rbx + LCTX_LIST_TYPE], 2
+    je .li_ordered
+    ; Unordered bullet "* "
+    lea rdi, [rel str_bullet]
+    mov esi, 2
+    mov edx, r12d
+    call lay_emit_text_slice
+    jmp .walk_children
+.li_ordered:
+    mov eax, [rbx + LCTX_LIST_NUM]
+    ; Increment parent's list_num on saved stack copy too!
+    mov ecx, eax
+    inc ecx
+    mov [rsp + 44], ecx         ; saved LCTX_LIST_NUM is at offset 116-72 = 44!
+    cmp eax, 1
+    jl .li_ol_fb
+    cmp eax, 20
+    jg .li_ol_fb
+    dec eax
+    shl eax, 2
+    lea rdi, [rel ol_prefixes]
+    add rdi, rax
+    mov esi, 4
+    mov edx, r12d
+    call lay_emit_text_slice
+    jmp .walk_children
+.li_ol_fb:
+    lea rdi, [rel str_ol_fallback]
+    mov esi, 2
+    mov edx, r12d
+    call lay_emit_text_slice
+    jmp .walk_children
+
+    ; --- <pre> ---
+.tag_pre:
+    xor edi, edi
+    call lay_flush_line
+    add dword [rbx + LCTX_CUR_Y], 6
+    mov eax, [rbx + LCTX_CUR_Y]
+    mov [rsp + 56], eax         ; box_start_y
+    ; Emit background box + border (heights patched after children)
+    call lay_alloc_item
+    test rax, rax
+    jz .pre_no_bg
+    mov [rsp + 48], edx
+    mov dword [rax + LITEM_KIND], LKIND_RECT
+    mov ecx, [rbx + LCTX_LEFT_X]
+    mov [rax + LITEM_X], ecx
+    mov esi, [rbx + LCTX_CUR_Y]
+    mov [rax + LITEM_Y], esi
+    mov edi, [rbx + LCTX_RIGHT_X]
+    sub edi, ecx
+    mov [rax + LITEM_W], edi
+    mov dword [rax + LITEM_H], 20
+    mov dword [rax + LITEM_BG], COL_CODE_BG
+    movzx ecx, byte [r13 + NODE_STYLE_RADIUS]
+    test ecx, ecx
+    jnz .pre_rad
+    mov ecx, 6
+.pre_rad:
+    shl ecx, 8
+    or ecx, LFLAG_ROUNDED
+    mov [rax + LITEM_FLAGS], ecx
+    test byte [r13 + NODE_STYLE_FLAGS], SFLAG_HAS_BG
+    jz .pre_border
+    mov ecx, [r13 + NODE_STYLE_BG]
+    mov [rax + LITEM_BG], ecx
+.pre_border:
+    call lay_alloc_item
+    test rax, rax
+    jz .pre_no_bg
+    mov [rsp + 52], edx
+    mov dword [rax + LITEM_KIND], LKIND_RECT_OUTLINE
+    mov ecx, [rbx + LCTX_LEFT_X]
+    mov [rax + LITEM_X], ecx
+    mov esi, [rbx + LCTX_CUR_Y]
+    mov [rax + LITEM_Y], esi
+    mov edi, [rbx + LCTX_RIGHT_X]
+    sub edi, ecx
+    mov [rax + LITEM_W], edi
+    mov dword [rax + LITEM_H], 20
+    mov dword [rax + LITEM_FG], COL_BORDER_LIGHT
+.pre_no_bg:
+    add dword [rbx + LCTX_LEFT_X], 12
+    sub dword [rbx + LCTX_RIGHT_X], 12
+    mov eax, [rbx + LCTX_LEFT_X]
+    mov [rbx + LCTX_CUR_X], eax
+    add dword [rbx + LCTX_CUR_Y], 8
+    mov dword [rbx + LCTX_IN_PRE], 1
+    mov dword [rbx + LCTX_IN_CODE], 1
+    mov dword [rsp + 60], 1
+    mov dword [rsp + 68], 8     ; p_bot
+    mov dword [rsp + 64], 6     ; m_bot
+    jmp .walk_children
+
+    ; --- <blockquote> ---
+.tag_blockquote:
+    xor edi, edi
+    call lay_flush_line
+    add dword [rbx + LCTX_CUR_Y], 6
+    mov eax, [rbx + LCTX_CUR_Y]
+    mov [rsp + 56], eax
+    call lay_alloc_item
+    test rax, rax
+    jz .bq_no_bg
+    mov [rsp + 48], edx
+    mov dword [rax + LITEM_KIND], LKIND_RECT
+    mov ecx, [rbx + LCTX_LEFT_X]
+    mov [rax + LITEM_X], ecx
+    mov esi, [rbx + LCTX_CUR_Y]
+    mov [rax + LITEM_Y], esi
+    mov edi, [rbx + LCTX_RIGHT_X]
+    sub edi, ecx
+    mov [rax + LITEM_W], edi
+    mov dword [rax + LITEM_H], 20
+    mov dword [rax + LITEM_BG], COL_QUOTE_BG
+    ; 4px left accent bar (stored in border_item_idx so height gets patched too!)
+    call lay_alloc_item
+    test rax, rax
+    jz .bq_no_bg
+    mov [rsp + 52], edx
+    mov dword [rax + LITEM_KIND], LKIND_RECT
+    mov ecx, [rbx + LCTX_LEFT_X]
+    mov [rax + LITEM_X], ecx
+    mov esi, [rbx + LCTX_CUR_Y]
+    mov [rax + LITEM_Y], esi
+    mov dword [rax + LITEM_W], 4
+    mov dword [rax + LITEM_H], 20
+    mov dword [rax + LITEM_BG], COL_LINK_BLUE
+.bq_no_bg:
+    add dword [rbx + LCTX_LEFT_X], 16
+    mov eax, [rbx + LCTX_LEFT_X]
+    mov [rbx + LCTX_CUR_X], eax
+    add dword [rbx + LCTX_CUR_Y], 6
+    mov dword [rsp + 60], 1
+    mov dword [rsp + 68], 6
+    mov dword [rsp + 64], 6
+    jmp .walk_children
+
+    ; --- <table> ---
+.tag_table:
+    xor edi, edi
+    call lay_flush_line
+    add dword [rbx + LCTX_CUR_Y], 2
+    ; If inside <center> (saved parent align at [rsp+28] == ALIGN_CENTER), inset table to ~85% centered width
+    cmp dword [rsp + 28], ALIGN_CENTER
+    jne .tbl_no_center
+    mov eax, [rbx + LCTX_RIGHT_X]
+    sub eax, [rbx + LCTX_LEFT_X]
+    cmp eax, 500
+    jl .tbl_no_center
+    shr eax, 4                  ; ~6.25% inset each side (~87.5% width)
+    add [rbx + LCTX_LEFT_X], eax
+    sub [rbx + LCTX_RIGHT_X], eax
+    mov ecx, [rbx + LCTX_LEFT_X]
+    mov [rbx + LCTX_CUR_X], ecx
+    mov [rbx + LCTX_LINE_MAX_X], ecx
+.tbl_no_center:
+    mov dword [rbx + LCTX_ALIGN], ALIGN_LEFT
+    mov dword [rsp + 60], 1
+    mov dword [rsp + 64], 4
+    jmp .check_box_bg
+
+    ; --- <tr> ---
+.tag_tr:
+    xor edi, edi
+    call lay_flush_line
+    mov dword [rsp + 60], 1
+    mov dword [rsp + 64], 3
+    ; Propagate bgcolor from first <td> child if <tr> itself has no bg (e.g. HN orange header)
+    test byte [r13 + NODE_STYLE_FLAGS], SFLAG_HAS_BG
+    jnz .tr_chk_nested
+    mov eax, [r13 + NODE_FIRST_CHILD]
+    test eax, eax
+    js .tr_chk_nested
+    movsxd rcx, eax
+    shl rcx, 7
+    add rcx, [rbx + LCTX_NODES]
+    test byte [rcx + NODE_STYLE_FLAGS], SFLAG_HAS_BG
+    jz .tr_chk_nested
+    mov edx, [rcx + NODE_STYLE_BG]
+    mov [r13 + NODE_STYLE_BG], edx
+    or byte [r13 + NODE_STYLE_FLAGS], SFLAG_HAS_BG
+.tr_chk_nested:
+    ; Check if wrapper table row (contains nested <table>) or content row
+    mov edi, r12d
+    call lay_tr_has_nested_table
+    test eax, eax
+    jnz .check_box_bg
+    ; Content row: check optional row bg, then walk cells inline horizontally!
+    jmp .check_box_bg
+
+    ; --- <td> / <th> ---
+.tag_th:
+    mov dword [rbx + LCTX_BOLD], 1
+.tag_td:
+    ; If cell has colspan >= 2 and no children, add slight horizontal indent (for HN subtext rows)
+    cmp dword [r13 + NODE_FIRST_CHILD], -1
+    jne .td_has_kids
+    mov rdi, rbx
+    mov esi, r12d
+    lea rdx, [rel str_colspan]
+    mov ecx, 7
+    lea r8, [rsp + 72]
+    lea r9, [rsp + 80]
+    call lay_get_attr
+    test eax, eax
+    jz .restore_ctx
+    add dword [rbx + LCTX_CUR_X], 24
+    jmp .restore_ctx
+.td_has_kids:
+    ; Respect explicit <td align="center"> (e.g. Google search box cell)
+    cmp byte [r13 + NODE_STYLE_ALIGN], ALIGN_CENTER
+    jne .td_gap
+    xor edi, edi
+    call lay_flush_line
+    mov dword [rbx + LCTX_ALIGN], ALIGN_CENTER
+    mov dword [rsp + 60], 1
+    jmp .walk_children
+.td_gap:
+    ; If we're already partway along a row, add clean cell gap (8px)
+    mov eax, [rbx + LCTX_CUR_X]
+    cmp eax, [rbx + LCTX_LEFT_X]
+    jle .walk_children
+    add dword [rbx + LCTX_CUR_X], 8
+    jmp .walk_children
+
+    ; --- <img> ---
+.tag_img:
+    mov r15d, [r13 + NODE_IMG_INDEX]
+    test r15d, r15d
+    js .img_alt_fallback
+    mov rax, [rbx + LCTX_DOC]
+    cmp r15d, [rax + DOC_IMAGE_COUNT]
+    jge .img_alt_fallback
+    mov rax, [rbx + LCTX_IMAGES]
+    test rax, rax
+    jz .img_alt_fallback
+    imul rcx, r15, IMG_SIZE
+    add rax, rcx                ; ImageAsset*
+    cmp dword [rax + IMG_VALID], 0
+    je .img_alt_fallback
+    mov r8d, [rax + IMG_WIDTH]  ; iw
+    mov r9d, [rax + IMG_HEIGHT] ; ih
+    test r8d, r8d
+    jle .img_alt_fallback
+    test r9d, r9d
+    jle .img_alt_fallback
+
+    ; Check optional HTML width/height attributes
+    push r8
+    push r9
+    mov rdi, rbx
+    mov esi, r12d
+    lea rdx, [rel str_width]
+    mov ecx, 5
+    lea r8, [rsp + 72 + 16]
+    lea r9, [rsp + 80 + 16]
+    call lay_get_attr
+    pop r9
+    pop r8
+    test eax, eax
+    jz .img_chk_clamp
+    push r8
+    push r9
+    mov rdi, [rsp + 72 + 16]
+    mov esi, [rsp + 80 + 16]
+    lea rdx, [rsp + 96 + 16]
+    call dec_to_i64
+    pop r9
+    pop r8
+    mov rax, [rsp + 96]
+    cmp rax, 1
+    jl .img_chk_clamp
+    cmp rax, 2048
+    jg .img_chk_clamp
+    ; Scale ih proportionally if width attribute set: ih = ih * attr_w / iw
+    mov r10d, eax
+    mov eax, r9d
+    imul eax, r10d
+    xor edx, edx
+    div r8d
+    test eax, eax
+    jnz .img_h_nz
+    mov eax, 1
+.img_h_nz:
+    mov r8d, r10d
+    mov r9d, eax
+
+.img_chk_clamp:
+    ; Clamp iw to available viewport width preserving aspect ratio
+    mov ecx, [rbx + LCTX_RIGHT_X]
+    sub ecx, [rbx + LCTX_LEFT_X]
+    cmp r8d, ecx
+    jle .img_fit_line
+    mov eax, r9d
+    imul eax, ecx
+    xor edx, edx
+    div r8d
+    test eax, eax
+    jnz .img_cl_nz
+    mov eax, 1
+.img_cl_nz:
+    mov r8d, ecx
+    mov r9d, eax
+
+.img_fit_line:
+    mov eax, [rbx + LCTX_CUR_X]
+    cmp eax, [rbx + LCTX_LEFT_X]
+    jle .img_emit
+    add eax, r8d
+    cmp eax, [rbx + LCTX_RIGHT_X]
+    jle .img_emit
+    push r8
+    push r9
+    xor edi, edi
+    call lay_flush_line
+    pop r9
+    pop r8
+
+.img_emit:
+    push r8
+    push r9
+    call lay_alloc_item
+    pop r9
+    pop r8
+    test rax, rax
+    jz .restore_ctx
+    mov dword [rax + LITEM_KIND], LKIND_IMAGE
+    mov esi, [rbx + LCTX_CUR_X]
+    mov edx, [rbx + LCTX_CUR_Y]
+    mov [rax + LITEM_X], esi
+    mov [rax + LITEM_Y], edx
+    mov [rax + LITEM_W], r8d
+    mov [rax + LITEM_H], r9d
+    mov [rax + LITEM_LEN], r15d     ; image index
+    mov [rax + LITEM_NODE_IDX], r12d
+
+    ; Register HKIND_LINK if inside <a>
+    mov ecx, [rbx + LCTX_LINK_NODE]
+    test ecx, ecx
+    js .img_adv
+    push r8
+    push r9
+    mov edi, HKIND_LINK
+    ; esi=x, edx=y
+    mov r10d, r8d
+    mov r11d, r9d
+    mov ecx, r10d
+    mov r8d, r11d
+    mov r9d, [rbx + LCTX_LINK_NODE]
+    call lay_add_hit
+    pop r9
+    pop r8
+
+.img_adv:
+    mov eax, [rbx + LCTX_CUR_X]
+    add eax, r8d
+    cmp eax, [rbx + LCTX_LINE_MAX_X]
+    jle .img_cx
+    mov [rbx + LCTX_LINE_MAX_X], eax
+.img_cx:
+    add eax, 4
+    mov [rbx + LCTX_CUR_X], eax
+    lea eax, [r9d + 4]
+    cmp eax, [rbx + LCTX_LINE_H]
+    jle .restore_ctx
+    mov [rbx + LCTX_LINE_H], eax
+    jmp .restore_ctx
+
+.img_alt_fallback:
+    ; Show alt text only if non-empty (skips invisible spacer GIFs)
+    mov rdi, rbx
+    mov esi, r12d
+    lea rdx, [rel str_alt]
+    mov ecx, 3
+    lea r8, [rsp + 72]
+    lea r9, [rsp + 80]
+    call lay_get_attr
+    test eax, eax
+    jz .restore_ctx
+    cmp dword [rsp + 80], 0
+    jle .restore_ctx
+    mov dword [rbx + LCTX_FG], COL_TEXT_MUTED
+    mov rdi, [rsp + 72]
+    mov esi, [rsp + 80]
+    mov edx, r12d
+    call lay_flow_text
+    jmp .restore_ctx
+
+    ; --- <input> ---
+.tag_input:
+    mov rdi, rbx
+    mov esi, r12d
+    lea rdx, [rel str_type]
+    mov ecx, 4
+    lea r8, [rsp + 72]
+    lea r9, [rsp + 80]
+    call lay_get_attr
+    test eax, eax
+    jz .input_text_box
+
+    ; Check type == "hidden"
+    mov rdi, [rsp + 72]
+    mov esi, [rsp + 80]
+    lea rdx, [rel str_hidden]
+    mov ecx, 6
+    call str_eq_ci
+    test eax, eax
+    jnz .restore_ctx
+
+    ; Check type == "checkbox" or "radio" -> draw compact 14x14 control instead of 440px text box
+    mov rdi, [rsp + 72]
+    mov esi, [rsp + 80]
+    lea rdx, [rel str_checkbox]
+    mov ecx, 8
+    call str_eq_ci
+    test eax, eax
+    jnz .input_chk_box
+    mov rdi, [rsp + 72]
+    mov esi, [rsp + 80]
+    lea rdx, [rel str_radio]
+    mov ecx, 5
+    call str_eq_ci
+    test eax, eax
+    jnz .input_chk_box
+    jmp .input_chk_sub
+
+.input_chk_box:
+    call lay_alloc_item
+    test rax, rax
+    jz .restore_ctx
+    mov dword [rax + LITEM_KIND], LKIND_RECT_OUTLINE
+    mov esi, [rbx + LCTX_CUR_X]
+    mov edx, [rbx + LCTX_CUR_Y]
+    add edx, 3
+    mov [rax + LITEM_X], esi
+    mov [rax + LITEM_Y], edx
+    mov dword [rax + LITEM_W], 13
+    mov dword [rax + LITEM_H], 13
+    mov dword [rax + LITEM_FG], COL_BORDER_LIGHT
+    mov [rax + LITEM_NODE_IDX], r12d
+    add dword [rbx + LCTX_CUR_X], 18
+    mov eax, [rbx + LCTX_CUR_X]
+    cmp eax, [rbx + LCTX_LINE_MAX_X]
+    jle .icb_lh
+    mov [rbx + LCTX_LINE_MAX_X], eax
+.icb_lh:
+    cmp dword [rbx + LCTX_LINE_H], 20
+    jge .restore_ctx
+    mov dword [rbx + LCTX_LINE_H], 20
+    jmp .restore_ctx
+
+.input_chk_sub:
+
+    ; Check type == "submit" or "button"
+    mov rdi, [rsp + 72]
+    mov esi, [rsp + 80]
+    lea rdx, [rel str_submit]
+    mov ecx, 6
+    call str_eq_ci
+    test eax, eax
+    jnz .input_submit_btn
+
+    mov rdi, [rsp + 72]
+    mov esi, [rsp + 80]
+    lea rdx, [rel str_button]
+    mov ecx, 6
+    call str_eq_ci
+    test eax, eax
+    jnz .input_submit_btn
+    jmp .input_text_box
+
+.input_submit_btn:
+    ; Label from "value" attr (trim spaces; fallback "Submit" if empty)
+    mov rdi, rbx
+    mov esi, r12d
+    lea rdx, [rel str_value]
+    mov ecx, 5
+    lea r8, [rsp + 72]
+    lea r9, [rsp + 80]
+    call lay_get_attr
+    test eax, eax
+    jz .isb_fallback
+    ; Trim leading/trailing ASCII whitespace
+    mov rsi, [rsp + 72]
+    mov ecx, [rsp + 80]
+.isb_tl:
+    test ecx, ecx
+    jle .isb_fallback
+    cmp byte [rsi], ' '
+    ja .isb_tr
+    inc rsi
+    dec ecx
+    jmp .isb_tl
+.isb_tr:
+    test ecx, ecx
+    jle .isb_fallback
+    cmp byte [rsi + rcx - 1], ' '
+    ja .isb_store
+    dec ecx
+    jmp .isb_tr
+.isb_store:
+    mov [rsp + 72], rsi
+    mov [rsp + 80], ecx
+    jmp .isb_has_lbl
+.isb_fallback:
+    lea rax, [rel str_default_submit]
+    mov [rsp + 72], rax
+    mov dword [rsp + 80], 6
+.isb_has_lbl:
+    mov r14d, COL_BTN_LIGHT_BG
+    mov r15d, COL_TEXT_DEFAULT
+    test byte [r13 + NODE_STYLE_FLAGS], SFLAG_HAS_BG
+    jz .emit_btn_common
+    mov r14d, [r13 + NODE_STYLE_BG]
+    mov r15d, [rbx + LCTX_FG]
+    jmp .emit_btn_common
+
+.input_text_box:
+    ; Determine width from size attr or default 440px (clamped to [260, min(480, avail)])
+    mov r15d, 440               ; default width
+    mov rdi, rbx
+    mov esi, r12d
+    lea rdx, [rel str_size]
+    mov ecx, 4
+    lea r8, [rsp + 72]
+    lea r9, [rsp + 80]
+    call lay_get_attr
+    test eax, eax
+    jz .itb_clamp
+    mov rdi, [rsp + 72]
+    mov esi, [rsp + 80]
+    lea rdx, [rsp + 96]
+    call dec_to_i64
+    mov rax, [rsp + 96]
+    cmp rax, 4
+    jl .itb_clamp
+    shl rax, 3                  ; size * 8
+    mov r15d, eax
+.itb_clamp:
+    cmp r15d, 260
+    jge .itb_cmax
+    mov r15d, 260
+.itb_cmax:
+    cmp r15d, 480
+    jle .itb_cvp
+    mov r15d, 480
+.itb_cvp:
+    mov eax, [rbx + LCTX_RIGHT_X]
+    sub eax, [rbx + LCTX_LEFT_X]
+    cmp r15d, eax
+    jle .itb_wrap
+    mov r15d, eax
+.itb_wrap:
+    mov eax, [rbx + LCTX_CUR_X]
+    cmp eax, [rbx + LCTX_LEFT_X]
+    jle .itb_placeholder
+    add eax, r15d
+    cmp eax, [rbx + LCTX_RIGHT_X]
+    jle .itb_placeholder
+    xor edi, edi
+    call lay_flush_line
+
+.itb_placeholder:
+    mov qword [rsp + 72], 0
+    mov dword [rsp + 80], 0
+    mov rdi, rbx
+    mov esi, r12d
+    lea rdx, [rel str_placeholder]
+    mov ecx, 11
+    lea r8, [rsp + 72]
+    lea r9, [rsp + 80]
+    call lay_get_attr
+
+    call lay_alloc_item
+    test rax, rax
+    jz .restore_ctx
+    mov dword [rax + LITEM_KIND], LKIND_INPUT
+    mov esi, [rbx + LCTX_CUR_X]
+    mov edx, [rbx + LCTX_CUR_Y]
+    mov [rax + LITEM_X], esi
+    mov [rax + LITEM_Y], edx
+    mov [rax + LITEM_W], r15d
+    mov dword [rax + LITEM_H], 34
+    mov dword [rax + LITEM_FG], COL_TEXT_DEFAULT
+    mov dword [rax + LITEM_BG], COL_WHITE
+    mov rcx, [rsp + 72]
+    mov [rax + LITEM_PTR], rcx
+    mov ecx, [rsp + 80]
+    mov [rax + LITEM_LEN], ecx
+    movzx ecx, byte [r13 + NODE_STYLE_RADIUS]
+    test ecx, ecx
+    jnz .itb_rad_ok
+    mov ecx, 6
+.itb_rad_ok:
+    shl ecx, 8
+    or ecx, LFLAG_ROUNDED
+    mov [rax + LITEM_FLAGS], ecx
+    mov [rax + LITEM_NODE_IDX], r12d
+
+    mov edi, HKIND_INPUT
+    mov ecx, r15d
+    mov r8d, 34
+    mov r9d, r12d
+    call lay_add_hit
+
+    mov eax, [rbx + LCTX_CUR_X]
+    add eax, r15d
+    cmp eax, [rbx + LCTX_LINE_MAX_X]
+    jle .itb_cx
+    mov [rbx + LCTX_LINE_MAX_X], eax
+.itb_cx:
+    add eax, 8
+    mov [rbx + LCTX_CUR_X], eax
+    cmp dword [rbx + LCTX_LINE_H], 42
+    jge .restore_ctx
+    mov dword [rbx + LCTX_LINE_H], 42
+    jmp .restore_ctx
+
+    ; --- <button> ---
+.tag_button:
+    mov edi, r12d
+    lea rsi, [rsp + 72]
+    lea rdx, [rsp + 80]
+    call lay_find_first_text
+    test eax, eax
+    jnz .btn_has_lbl
+    lea rax, [rel str_default_btn]
+    mov [rsp + 72], rax
+    mov dword [rsp + 80], 6
+.btn_has_lbl:
+    mov r14d, COL_BTN_ACCENT_BG
+    mov r15d, COL_WHITE
+    test byte [r13 + NODE_STYLE_FLAGS], SFLAG_HAS_BG
+    jz .emit_btn_common
+    mov r14d, [r13 + NODE_STYLE_BG]
+    mov r15d, [rbx + LCTX_FG]
+
+.emit_btn_common:
+    ; bw = max(font_measure_text(label, len, 0) + 28, 64), bh = 32
+    mov rdi, [rsp + 72]
+    mov esi, [rsp + 80]
+    xor edx, edx
+    call font_measure_text
+    add eax, 28
+    cmp eax, 64
+    jge .btn_w_ok
+    mov eax, 64
+.btn_w_ok:
+    mov ecx, [rbx + LCTX_RIGHT_X]
+    sub ecx, [rbx + LCTX_LEFT_X]
+    cmp eax, ecx
+    jle .btn_wrap
+    mov eax, ecx
+.btn_wrap:
+    push rax                    ; save bw
+    mov ecx, [rbx + LCTX_CUR_X]
+    cmp ecx, [rbx + LCTX_LEFT_X]
+    jle .btn_emit
+    add ecx, eax
+    cmp ecx, [rbx + LCTX_RIGHT_X]
+    jle .btn_emit
+    xor edi, edi
+    call lay_flush_line
+.btn_emit:
+    call lay_alloc_item
+    pop r10                     ; bw
+    test rax, rax
+    jz .restore_ctx
+    mov dword [rax + LITEM_KIND], LKIND_BUTTON
+    mov esi, [rbx + LCTX_CUR_X]
+    mov edx, [rbx + LCTX_CUR_Y]
+    mov [rax + LITEM_X], esi
+    mov [rax + LITEM_Y], edx
+    mov [rax + LITEM_W], r10d
+    mov dword [rax + LITEM_H], 32
+    mov [rax + LITEM_FG], r15d
+    mov [rax + LITEM_BG], r14d
+    mov rcx, [rsp + 72]
+    mov [rax + LITEM_PTR], rcx
+    mov ecx, [rsp + 80]
+    mov [rax + LITEM_LEN], ecx
+    movzx ecx, byte [r13 + NODE_STYLE_RADIUS]
+    test ecx, ecx
+    jnz .btn_rad_ok
+    mov ecx, 6
+.btn_rad_ok:
+    shl ecx, 8
+    or ecx, LFLAG_ROUNDED
+    mov [rax + LITEM_FLAGS], ecx
+    mov [rax + LITEM_NODE_IDX], r12d
+
+    push r10
+    mov edi, HKIND_BUTTON
+    mov ecx, r10d
+    mov r8d, 32
+    mov r9d, r12d
+    call lay_add_hit
+    pop r10
+
+    mov eax, [rbx + LCTX_CUR_X]
+    add eax, r10d
+    cmp eax, [rbx + LCTX_LINE_MAX_X]
+    jle .btn_cx
+    mov [rbx + LCTX_LINE_MAX_X], eax
+.btn_cx:
+    add eax, 10
+    mov [rbx + LCTX_CUR_X], eax
+    cmp dword [rbx + LCTX_LINE_H], 40
+    jge .restore_ctx
+    mov dword [rbx + LCTX_LINE_H], 40
+    jmp .restore_ctx
+
+    ; --- Generic Block Element ---
+.generic_block:
+    xor edi, edi
+    call lay_flush_line
+    movzx ecx, byte [r13 + NODE_STYLE_ALIGN]
+    test ecx, ecx
+    jz .gb_flags
+    mov [rbx + LCTX_ALIGN], ecx
+.gb_flags:
+    mov dword [rsp + 60], 1
+    mov eax, [r13 + NODE_STYLE_M_TOP]
+    add [rbx + LCTX_CUR_Y], eax
+    mov eax, [r13 + NODE_STYLE_M_BOT]
+    mov [rsp + 64], eax
+
+    ; Apply left/right margins & padding (keeping at least 64px width)
+    mov eax, [r13 + NODE_STYLE_M_LEFT]
+    add eax, [r13 + NODE_STYLE_P_LEFT]
+    mov ecx, [r13 + NODE_STYLE_M_RIGHT]
+    add ecx, [r13 + NODE_STYLE_P_RIGHT]
+    mov edx, [rbx + LCTX_LEFT_X]
+    add edx, eax
+    mov esi, [rbx + LCTX_RIGHT_X]
+    sub esi, ecx
+    lea edi, [edx + 64]
+    cmp edi, esi
+    jg .check_box_bg
+    mov [rbx + LCTX_LEFT_X], edx
+    mov [rbx + LCTX_RIGHT_X], esi
+    mov [rbx + LCTX_CUR_X], edx
+    mov [rbx + LCTX_LINE_MAX_X], edx
+
+.check_box_bg:
+    ; Emit optional CSS background/border rect (skip for TAG_BODY, painted full-screen)
+    cmp r14d, TAG_BODY
+    je .walk_children
+    movzx eax, byte [r13 + NODE_STYLE_FLAGS]
+    test al, (SFLAG_HAS_BG | SFLAG_HAS_BORDER)
+    jz .walk_children
+    mov ecx, [rbx + LCTX_CUR_Y]
+    mov [rsp + 56], ecx         ; box_start_y
+    test al, SFLAG_HAS_BG
+    jz .chk_box_bdr
+    push rax
+    call lay_alloc_item
+    mov r8, rax
+    pop rax
+    test r8, r8
+    jz .chk_box_bdr
+    mov [rsp + 48], edx
+    mov dword [r8 + LITEM_KIND], LKIND_RECT
+    mov ecx, [rbx + LCTX_LEFT_X]
+    mov [r8 + LITEM_X], ecx
+    mov esi, [rbx + LCTX_CUR_Y]
+    mov [r8 + LITEM_Y], esi
+    mov edi, [rbx + LCTX_RIGHT_X]
+    sub edi, ecx
+    mov [r8 + LITEM_W], edi
+    mov dword [r8 + LITEM_H], 16
+    mov ecx, [r13 + NODE_STYLE_BG]
+    mov [r8 + LITEM_BG], ecx
+    movzx ecx, byte [r13 + NODE_STYLE_RADIUS]
+    test ecx, ecx
+    jz .chk_box_bdr
+    shl ecx, 8
+    or ecx, LFLAG_ROUNDED
+    mov [r8 + LITEM_FLAGS], ecx
+.chk_box_bdr:
+    test al, SFLAG_HAS_BORDER
+    jz .box_pad
+    call lay_alloc_item
+    test rax, rax
+    jz .box_pad
+    mov [rsp + 52], edx
+    mov dword [rax + LITEM_KIND], LKIND_RECT_OUTLINE
+    mov ecx, [rbx + LCTX_LEFT_X]
+    mov [rax + LITEM_X], ecx
+    mov esi, [rbx + LCTX_CUR_Y]
+    mov [rax + LITEM_Y], esi
+    mov edi, [rbx + LCTX_RIGHT_X]
+    sub edi, ecx
+    mov [rax + LITEM_W], edi
+    mov dword [rax + LITEM_H], 16
+    mov ecx, [r13 + NODE_STYLE_BORDER_COL]
+    mov [rax + LITEM_FG], ecx
+.box_pad:
+    ; Advance LINE_START_I past the full-width box/border items so inline centering never shifts them!
+    mov rax, [rbx + LCTX_LAY]
+    mov ecx, [rax + LAY_ITEM_COUNT]
+    mov [rbx + LCTX_LINE_START_I], ecx
+    mov eax, [r13 + NODE_STYLE_P_TOP]
+    test eax, eax
+    jnz .bp_t
+    mov eax, 6
+.bp_t:
+    add [rbx + LCTX_CUR_Y], eax
+    mov eax, [r13 + NODE_STYLE_P_BOT]
+    test eax, eax
+    jnz .bp_b
+    mov eax, 6
+.bp_b:
+    mov [rsp + 68], eax
+    ; Slight inner horizontal inset when box has bg/border and no explicit padding
+    cmp dword [r13 + NODE_STYLE_P_LEFT], 0
+    jne .walk_children
+    mov eax, [rbx + LCTX_RIGHT_X]
+    sub eax, [rbx + LCTX_LEFT_X]
+    cmp eax, 96
+    jl .walk_children
+    add dword [rbx + LCTX_LEFT_X], 8
+    sub dword [rbx + LCTX_RIGHT_X], 8
+    mov eax, [rbx + LCTX_LEFT_X]
+    mov [rbx + LCTX_CUR_X], eax
+    mov [rbx + LCTX_LINE_MAX_X], eax
+
+    ; ------------------------------------------------------------------------
+    ; Walk all child nodes
+    ; ------------------------------------------------------------------------
+.walk_children:
+    mov r15d, [r13 + NODE_FIRST_CHILD]
+.ch_loop:
+    test r15d, r15d
+    js .after_children
+    mov edi, r15d
+    call lay_walk_node
+    movsxd rax, r15d
+    shl rax, 7
+    add rax, [rbx + LCTX_NODES]
+    mov r15d, [rax + NODE_NEXT_SIBLING]
+    jmp .ch_loop
+
+.after_children:
+    cmp dword [rsp + 60], 0     ; is_block?
+    je .restore_ctx
+    xor edi, edi
+    call lay_flush_line
+    mov eax, [rsp + 68]         ; p_bot
+    add [rbx + LCTX_CUR_Y], eax
+
+    ; Patch reserved background / border box heights
+    mov ecx, [rbx + LCTX_CUR_Y]
+    sub ecx, [rsp + 56]         ; total_h
+    cmp ecx, 4
+    jge .patch_h_ok
+    mov ecx, 4
+.patch_h_ok:
+    mov rax, [rbx + LCTX_LAY]
+    mov rsi, [rax + LAY_ITEMS_PTR]
+    mov edx, [rsp + 48]         ; box_item_idx
+    test edx, edx
+    js .patch_bdr
+    movsxd rdx, edx
+    shl rdx, 6
+    mov [rsi + rdx + LITEM_H], ecx
+.patch_bdr:
+    mov edx, [rsp + 52]         ; border_item_idx
+    test edx, edx
+    js .add_mbot
+    movsxd rdx, edx
+    shl rdx, 6
+    mov [rsi + rdx + LITEM_H], ecx
+.add_mbot:
+    mov eax, [rsp + 64]         ; m_bot
+    add [rbx + LCTX_CUR_Y], eax
+
+.restore_ctx:
+    lea rdi, [rbx + LCTX_LEFT_X]
+    mov rsi, rsp
+    mov edx, 48
+    call mem_copy
+    mov eax, [rsp + 104]
+    mov [rbx + LCTX_IN_CODE], eax
+    ; If block ended, align cur_x to restored left_x
+    cmp dword [rsp + 60], 0
+    je .epilogue
+    mov eax, [rbx + LCTX_LEFT_X]
+    mov [rbx + LCTX_CUR_X], eax
+    mov [rbx + LCTX_LINE_MAX_X], eax
+
+.epilogue:
+    dec dword [rbx + LCTX_DEPTH]
+    add rsp, 128
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+.ret_early:
+    ret
+
+; ============================================================================
+; layout_build(rdi=state_ptr)
+; Builds all LayoutItems and HitRegions from BrowserState's DomDoc.
+; ============================================================================
+layout_build:
+    push rbx
+    push r12
+    sub rsp, LCTX_SIZE + 8      ; aligned
+
+    mov rbx, rsp                ; rbx = LayoutCtx*
+    mov r12, rdi                ; BrowserState*
+    mov rdi, rbx
+    mov esi, LCTX_SIZE
+    call mem_zero
+
+    mov [rbx + LCTX_STATE], r12
+    lea rax, [r12 + BS_DOC]
+    mov [rbx + LCTX_DOC], rax
+    mov rcx, [rax + DOC_NODES_PTR]
+    mov [rbx + LCTX_NODES], rcx
+    mov rcx, [rax + DOC_ATTRS_PTR]
+    mov [rbx + LCTX_ATTRS], rcx
+    mov rcx, [rax + DOC_IMAGES_PTR]
+    mov [rbx + LCTX_IMAGES], rcx
+
+    lea rdx, [r12 + BS_LAYOUT]
+    mov [rbx + LCTX_LAY], rdx
+    mov dword [rdx + LAY_ITEM_COUNT], 0
+    mov dword [rdx + LAY_HIT_COUNT], 0
+
+    ; Viewport dimensions from framebuffer
+    mov eax, [r12 + BS_FB + FB_WIDTH]
+    test eax, eax
+    jnz .w_ok
+    mov eax, ASSEMBLIUM_DEFAULT_W
+.w_ok:
+    mov [rdx + LAY_VIEWPORT_W], eax
+    mov ecx, [r12 + BS_FB + FB_HEIGHT]
+    test ecx, ecx
+    jnz .h_ok
+    mov ecx, ASSEMBLIUM_DEFAULT_H
+.h_ok:
+    cmp dword [r12 + BS_DRAW_CHROME], 0
+    je .vp_set
+    sub ecx, CHROME_HEADER_H + CHROME_BOT_H
+    cmp dword [r12 + BS_DEVTOOLS_OPEN], 0
+    je .vp_chk_min
+    sub ecx, DEVTOOLS_H
+.vp_chk_min:
+    cmp ecx, 64
+    jge .vp_set
+    mov ecx, 64
+.vp_set:
+    mov [rdx + LAY_VIEWPORT_H], ecx
+
+    ; Initialize cursor, margins (24px), defaults
+    mov dword [rbx + LCTX_LEFT_X], 24
+    sub eax, 24
+    cmp eax, 88
+    jge .rx_ok
+    mov eax, 88
+.rx_ok:
+    mov [rbx + LCTX_RIGHT_X], eax
+    mov dword [rbx + LCTX_CUR_X], 24
+    mov dword [rbx + LCTX_LINE_MAX_X], 24
+    mov dword [rbx + LCTX_CUR_Y], 20
+    mov dword [rbx + LCTX_FG], COL_TEXT_DEFAULT
+    mov dword [rbx + LCTX_BG], COL_WHITE
+    mov dword [rbx + LCTX_SCALE], 1
+    mov dword [rbx + LCTX_LINK_NODE], -1
+
+    ; Walk from DOC_BODY_NODE if valid, else node 0
+    mov rax, [rbx + LCTX_DOC]
+    cmp dword [rax + DOC_NODE_COUNT], 0
+    jle .finish
+    mov edi, [rax + DOC_BODY_NODE]
+    test edi, edi
+    jns .do_walk
+    xor edi, edi
+.do_walk:
+    call lay_walk_node
+    xor edi, edi
+    call lay_flush_line
+
+.finish:
+    mov eax, [rbx + LCTX_CUR_Y]
+    add eax, 32                 ; bottom breathing room
+    mov rdx, [rbx + LCTX_LAY]
+    mov [rdx + LAY_CONTENT_H], eax
+
+    add rsp, LCTX_SIZE + 8
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; Internal helper: append_bytes(rdi=dst_ptr_ptr, rsi=src, rdx=len)
+; ============================================================================
+append_bytes:
+    push rbx
+    push r12
+    mov rbx, rdi
+    mov r12, rdx
+    mov rdi, [rbx]
+    call mem_copy
+    add [rbx], r12
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; Internal helper: append_fixed1(rdi=dst_ptr_ptr, rsi=val_x10)
+; Formats val_x10 (tenths) as "<int>.<frac>" into *dst_ptr_ptr.
+; ============================================================================
+append_fixed1:
+    push rbx
+    sub rsp, 40
+    mov rbx, rdi
+    mov rax, rsi
+    xor edx, edx
+    mov rcx, 10
+    div rcx                     ; rax = int part, rdx = frac (0..9)
+    push rdx
+    mov rdi, rax
+    lea rsi, [rsp + 8]
+    call u64_to_dec
+    mov rdi, [rbx]
+    lea rsi, [rsp + 8]
+    mov rdx, rax
+    push rax
+    call mem_copy
+    pop rax
+    add [rbx], rax
+    pop rdx
+    mov rcx, [rbx]
+    mov byte [rcx], '.'
+    add dl, '0'
+    mov [rcx + 1], dl
+    add qword [rbx], 2
+    add rsp, 40
+    pop rbx
+    ret
+
+; ============================================================================
+; Internal helper: lay_fit_text_len(rdi=ptr, esi=len, edx=flags, ecx=max_px) -> eax = fit_len
+; Binary searches max prefix length whose font_measure_text width <= max_px.
+; ============================================================================
+lay_fit_text_len:
+    test rdi, rdi
+    jz .ret0
+    test esi, esi
+    jle .ret0
+    test ecx, ecx
+    jle .ret0
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rbx, rdi                ; ptr
+    mov r12d, edx               ; flags
+    mov r13d, ecx               ; max_px
+    mov r14d, esi               ; hi = len
+
+    ; Fast check: does whole string already fit?
+    mov rdi, rbx
+    mov esi, r14d
+    mov edx, r12d
+    call font_measure_text
+    cmp eax, r13d
+    jle .fits_all
+
+    ; Binary search [0 .. hi]
+    xor r15d, r15d              ; best = 0
+    mov ecx, 1                  ; lo = 1
+.bs:
+    cmp ecx, r14d
+    jg .bs_done
+    mov eax, ecx
+    add eax, r14d
+    shr eax, 1                  ; mid
+    push rcx
+    push rax
+    mov rdi, rbx
+    mov esi, eax
+    mov edx, r12d
+    call font_measure_text
+    mov edx, eax
+    pop rax                     ; mid
+    pop rcx                     ; lo
+    cmp edx, r13d
+    jg .too_wide
+    mov r15d, eax               ; best = mid
+    lea ecx, [eax + 1]
+    jmp .bs
+.too_wide:
+    lea r14d, [eax - 1]
+    jmp .bs
+.bs_done:
+    mov eax, r15d
+    jmp .out
+.fits_all:
+    mov eax, r14d
+.out:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.ret0:
+    xor eax, eax
+    ret
+
+; ============================================================================
+; Internal helper: lay_tail_fit_text(rdi=ptr, esi=len, edx=flags, ecx=max_px,
+;                                    r8=out_start_off_ptr) -> eax = vis_len
+; Finds shortest tail-scroll start offset so ptr[start..len) fits in max_px.
+; ============================================================================
+lay_tail_fit_text:
+    test r8, r8
+    jz .tf_chk
+    mov dword [r8], 0
+.tf_chk:
+    test rdi, rdi
+    jz .ret0
+    test esi, esi
+    jle .ret0
+    test ecx, ecx
+    jle .ret0
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    push rbp
+    sub rsp, 8                  ; 6 pushes + ret + 8 = 64 (16-byte aligned)
+
+    mov rbx, rdi                ; ptr
+    mov r12d, esi               ; total_len
+    mov r13d, edx               ; flags
+    mov r14d, ecx               ; max_px
+    mov rbp, r8                 ; out_start_off_ptr
+
+    ; Fast check: does full string fit?
+    mov rdi, rbx
+    mov esi, r12d
+    mov edx, r13d
+    call font_measure_text
+    cmp eax, r14d
+    jle .tf_all
+
+    ; Binary search smallest start in [1 .. total_len] whose suffix fits <= max_px
+    mov ecx, 1                  ; lo = 1
+    mov r15d, r12d              ; hi = total_len, best_start = total_len
+    mov r8d, r12d               ; best_start
+.bs:
+    cmp ecx, r15d
+    jg .bs_done
+    mov eax, ecx
+    add eax, r15d
+    shr eax, 1                  ; mid = start candidate
+    sub rsp, 8
+    push rcx
+    push r8
+    push rax
+    lea rdi, [rbx + rax]
+    mov esi, r12d
+    sub esi, eax
+    mov edx, r13d
+    call font_measure_text
+    mov edx, eax
+    pop rax                     ; mid
+    pop r8                      ; best_start
+    pop rcx                     ; lo
+    add rsp, 8
+    cmp edx, r14d
+    jg .need_more_skip
+    mov r8d, eax                ; mid fits -> try smaller start
+    lea r15d, [eax - 1]
+    jmp .bs
+.need_more_skip:
+    lea ecx, [eax + 1]
+    jmp .bs
+.bs_done:
+    test rbp, rbp
+    jz .tf_ret
+    mov [rbp], r8d
+.tf_ret:
+    mov eax, r12d
+    sub eax, r8d                ; vis_len
+    jmp .out
+.tf_all:
+    mov eax, r12d
+.out:
+    add rsp, 8
+    pop rbp
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.ret0:
+    xor eax, eax
+    ret
+
+; ============================================================================
+; Internal helper: chrome_tab_width(edi=fb_w, esi=tab_count) -> eax = tab_w
+; Shared exact tab pill stride between layout_paint and layout_hit_test.
+; ============================================================================
+chrome_tab_width:
+    cmp esi, 1
+    jge .tc_ok
+    mov esi, 1
+.tc_ok:
+    mov eax, edi
+    sub eax, 60
+    cmp eax, 64
+    jge .av_ok
+    mov eax, 64
+.av_ok:
+    xor edx, edx
+    div esi
+    cmp eax, 210
+    jle .max_ok
+    mov eax, 210
+.max_ok:
+    cmp eax, 64
+    jge .min_ok
+    mov eax, 64
+.min_ok:
+    ret
+
+; ============================================================================
+; layout_paint(rdi=state_ptr, rsi=draw_chrome)
+; Paints page background, clipped LayoutItems, scrollbar, Multi-Tab Chrome,
+; Split-Pane F12 DevTools drawer, and Bottom Live Telemetry HUD.
+; ============================================================================
+layout_paint:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 376                ; 6 pushes + ret + 376 = 432 (16-byte aligned!)
+
+    ; Locals:
+    ; [rbp - 48]  = state_ptr
+    ; [rbp - 56]  = draw_chrome (i32)
+    ; [rbp - 60]  = vp_y0 (i32)
+    ; [rbp - 64]  = vp_y1 (i32)
+    ; [rbp - 72]  = fb_ptr
+    ; [rbp - 80]  = cur_ptr (for telemetry formatting)
+    ; [rbp - 84]  = tmp_start_off (i32)
+    ; [rbp - 88]  = tab_count (i32)
+    ; [rbp - 92]  = active_tab (i32)
+    ; [rbp - 96]  = tab_w (i32)
+    ; [rbp - 100] = tab_idx (i32)
+    ; [rbp - 104] = tab_x (i32)
+    ; [rbp - 384] = telem_buf[256]
+    mov [rbp - 48], rdi
+    mov [rbp - 56], esi
+    mov rbx, rdi                ; BrowserState*
+    lea r12, [rbx + BS_FB]      ; Framebuffer*
+    mov [rbp - 72], r12
+
+    ; Determine viewport [vp_y0, vp_y1)
+    xor eax, eax
+    mov ecx, [r12 + FB_HEIGHT]
+    test esi, esi
+    jz .vp_ok
+    mov eax, CHROME_HEADER_H
+    sub ecx, CHROME_BOT_H
+    cmp dword [rbx + BS_DEVTOOLS_OPEN], 0
+    je .vp_ok
+    sub ecx, DEVTOOLS_H
+    lea edx, [eax + 32]
+    cmp ecx, edx
+    jge .vp_ok
+    mov ecx, edx
+.vp_ok:
+    mov [rbp - 60], eax
+    mov [rbp - 64], ecx
+
+    ; Fill page background from body NODE_STYLE_BG (default white)
+    mov esi, COL_WHITE
+    mov eax, [rbx + BS_DOC + DOC_BODY_NODE]
+    test eax, eax
+    js .do_clear
+    cmp eax, [rbx + BS_DOC + DOC_NODE_COUNT]
+    jge .do_clear
+    mov rdx, [rbx + BS_DOC + DOC_NODES_PTR]
+    test rdx, rdx
+    jz .do_clear
+    shl rax, 7
+    test byte [rdx + rax + NODE_STYLE_FLAGS], SFLAG_HAS_BG
+    jz .do_clear
+    mov esi, [rdx + rax + NODE_STYLE_BG]
+.do_clear:
+    mov rdi, r12
+    call fb_clear
+
+    ; Iterate over all LayoutItems
+    mov r13, [rbx + BS_LAYOUT + LAY_ITEMS_PTR]
+    test r13, r13
+    jz .after_items
+    xor r14d, r14d              ; i = 0
+    mov r15d, [rbx + BS_LAYOUT + LAY_ITEM_COUNT]
+
+.item_loop:
+    cmp r14d, r15d
+    jge .after_items
+    mov rax, r14
+    shl rax, 6
+    lea rcx, [r13 + rax]        ; LayoutItem*
+
+    ; screen_y = LITEM_Y - BS_SCROLL_Y + vp_y0
+    mov edx, [rcx + LITEM_Y]
+    sub edx, [rbx + BS_SCROLL_Y]
+    add edx, [rbp - 60]
+
+    ; Cull items completely outside [vp_y0, vp_y1)
+    mov eax, edx
+    add eax, [rcx + LITEM_H]
+    cmp eax, [rbp - 60]
+    jle .next_item
+    cmp edx, [rbp - 64]
+    jge .next_item
+
+    mov eax, [rcx + LITEM_KIND]
+    cmp eax, LKIND_RECT
+    je .paint_rect
+    cmp eax, LKIND_RECT_OUTLINE
+    je .paint_outline
+    cmp eax, LKIND_HLINE
+    je .paint_hline
+    cmp eax, LKIND_TEXT
+    je .paint_text
+    cmp eax, LKIND_IMAGE
+    je .paint_image
+    cmp eax, LKIND_INPUT
+    je .paint_input
+    cmp eax, LKIND_BUTTON
+    je .paint_button
+    jmp .next_item
+
+.paint_rect:
+    mov rdi, r12
+    mov esi, [rcx + LITEM_X]
+    ; edx = screen_y
+    mov r8d, [rcx + LITEM_H]
+    mov r9d, [rcx + LITEM_BG]
+    test dword [rcx + LITEM_FLAGS], LFLAG_ROUNDED
+    jnz .pr_round
+    mov ecx, [rcx + LITEM_W]
+    mov eax, [rbp - 64]
+    push rax                    ; clip_y1
+    mov eax, [rbp - 60]
+    push rax                    ; clip_y0
+    call fb_fill_rect_clipped
+    add rsp, 16
+    jmp .next_item
+.pr_round:
+    mov eax, [rcx + LITEM_FLAGS]
+    shr eax, 8
+    and eax, 0xFF
+    test eax, eax
+    jnz .pr_r_ok
+    mov eax, 4
+.pr_r_ok:
+    mov ecx, [rcx + LITEM_W]
+    sub rsp, 16
+    mov [rsp], rax              ; radius
+    call fb_fill_rounded_rect_r
+    add rsp, 16
+    jmp .next_item
+
+.paint_outline:
+    mov rdi, r12
+    mov esi, [rcx + LITEM_X]
+    mov r8d, [rcx + LITEM_H]
+    mov r9d, [rcx + LITEM_FG]
+    mov ecx, [rcx + LITEM_W]
+    call fb_draw_rect_outline
+    jmp .next_item
+
+.paint_hline:
+    cmp edx, [rbp - 60]
+    jl .next_item
+    cmp edx, [rbp - 64]
+    jge .next_item
+    mov rdi, r12
+    mov esi, [rcx + LITEM_X]
+    mov r8d, [rcx + LITEM_FG]
+    mov ecx, [rcx + LITEM_W]
+    call fb_draw_hline
+    jmp .next_item
+
+.paint_text:
+    mov rdi, r12
+    mov esi, [rcx + LITEM_X]
+    mov r8d, [rcx + LITEM_LEN]
+    mov r9d, [rcx + LITEM_FG]
+    mov eax, [rcx + LITEM_FLAGS]
+    and eax, 0xFF
+    mov rcx, [rcx + LITEM_PTR]
+    sub rsp, 16
+    mov [rsp], rax
+    call fb_draw_text
+    add rsp, 16
+    jmp .next_item
+
+.paint_image:
+    mov eax, [rcx + LITEM_LEN]  ; img_index
+    test eax, eax
+    js .next_item
+    cmp eax, [rbx + BS_DOC + DOC_IMAGE_COUNT]
+    jge .next_item
+    mov r10, [rbx + BS_DOC + DOC_IMAGES_PTR]
+    test r10, r10
+    jz .next_item
+    imul rax, IMG_SIZE
+    add r10, rax                ; ImageAsset*
+    cmp dword [r10 + IMG_VALID], 0
+    je .next_item
+    mov rdi, r12
+    mov esi, [rcx + LITEM_X]
+    mov r8d, [rcx + LITEM_H]
+    mov r9, [r10 + IMG_PIXELS]
+    mov ecx, [rcx + LITEM_W]
+    mov eax, [r10 + IMG_HEIGHT]
+    push rax                    ; [rsp+16] = src_h
+    mov eax, [r10 + IMG_WIDTH]
+    push rax                    ; [rsp+8] = src_w
+    call fb_blit_image_scaled
+    add rsp, 16
+    jmp .next_item
+
+.paint_input:
+    push rcx                    ; [rsp+8] = LayoutItem*
+    push rdx                    ; [rsp+0] = screen_y
+    ; Outer rounded border ring (2px blue if focused, 1px light gray otherwise)
+    mov eax, [rcx + LITEM_FLAGS]
+    shr eax, 8
+    and eax, 0xFF
+    test eax, eax
+    jnz .pin_r_ok
+    mov eax, 6
+.pin_r_ok:
+    mov r10d, eax               ; radius
+    mov r9d, COL_BORDER_LIGHT
+    mov r11d, 1                 ; inset = 1px
+    mov eax, [rcx + LITEM_NODE_IDX]
+    cmp eax, [rbx + BS_FOCUSED_NODE]
+    jne .pin_outer
+    mov r9d, COL_INPUT_FOCUS
+    mov r11d, 2                 ; 2px focus ring
+.pin_outer:
+    push r10
+    push r11
+    mov rdi, r12
+    mov esi, [rcx + LITEM_X]
+    mov r8d, [rcx + LITEM_H]
+    mov ecx, [rcx + LITEM_W]
+    sub rsp, 16
+    mov [rsp], r10
+    call fb_fill_rounded_rect_r
+    add rsp, 16
+    pop r11
+    pop r10
+
+    ; Inner white rounded fill inset by r11d
+    mov rcx, [rsp + 8]
+    mov edx, [rsp]
+    mov rdi, r12
+    mov esi, [rcx + LITEM_X]
+    add esi, r11d
+    add edx, r11d
+    mov eax, [rcx + LITEM_W]
+    sub eax, r11d
+    sub eax, r11d
+    mov r8d, [rcx + LITEM_H]
+    sub r8d, r11d
+    sub r8d, r11d
+    mov ecx, eax
+    mov r9d, COL_WHITE
+    sub r10d, 1
+    test r10d, r10d
+    jns .pin_ir_ok
+    xor r10d, r10d
+.pin_ir_ok:
+    sub rsp, 16
+    mov [rsp], r10
+    call fb_fill_rounded_rect_r
+    add rsp, 16
+
+    ; Measure and draw input text (or placeholder)
+    mov rcx, [rsp + 8]
+    mov edx, [rsp]
+    mov r10d, [rcx + LITEM_W]
+    sub r10d, 20                ; avail_px
+    cmp r10d, 16
+    jge .it_m_ok
+    mov r10d, 16
+.it_m_ok:
+    ; Check live NODE_INPUT_BUF on DomNode
+    mov eax, [rcx + LITEM_NODE_IDX]
+    test eax, eax
+    js .inp_try_ph
+    cmp eax, [rbx + BS_DOC + DOC_NODE_COUNT]
+    jge .inp_try_ph
+    mov r11, [rbx + BS_DOC + DOC_NODES_PTR]
+    test r11, r11
+    jz .inp_try_ph
+    shl rax, 7
+    mov rsi, [r11 + rax + NODE_INPUT_BUF]
+    mov r8d, [r11 + rax + NODE_INPUT_LEN]
+    test rsi, rsi
+    jz .inp_try_ph
+    test r8d, r8d
+    jg .inp_clip_txt
+
+.inp_try_ph:
+    mov rsi, [rcx + LITEM_PTR]
+    mov r8d, [rcx + LITEM_LEN]
+    xor r11d, r11d              ; cursor_px = 0 (placeholder)
+    test rsi, rsi
+    jz .inp_cursor
+    test r8d, r8d
+    jle .inp_cursor
+    push rsi
+    sub rsp, 8
+    mov rdi, rsi
+    mov esi, r8d
+    xor edx, edx
+    mov ecx, r10d
+    call lay_fit_text_len
+    add rsp, 8
+    pop rsi
+    test eax, eax
+    jle .inp_cursor
+    mov rcx, [rsp + 8]
+    mov edx, [rsp]
+    mov rdi, r12
+    mov r8d, eax
+    mov eax, [rcx + LITEM_X]
+    add eax, 10
+    add edx, 9
+    mov rcx, rsi
+    mov esi, eax
+    mov r9d, COL_TEXT_MUTED
+    sub rsp, 16
+    mov qword [rsp], 0
+    call fb_draw_text
+    add rsp, 16
+    xor r11d, r11d
+    jmp .inp_cursor
+
+.inp_clip_txt:
+    ; Tail-scroll input text proportionally so end is always visible
+    push rsi
+    sub rsp, 8
+    mov rdi, rsi
+    mov esi, r8d
+    xor edx, edx
+    mov ecx, r10d
+    lea r8, [rbp - 84]
+    call lay_tail_fit_text
+    add rsp, 8
+    pop rsi
+    mov r8d, eax                ; vis_len
+    mov eax, [rbp - 84]
+    add rsi, rax                ; vis_ptr
+    test r8d, r8d
+    jle .inp_zero_cur
+
+    ; Measure visible text width for exact cursor x
+    push rsi
+    push r8
+    mov rdi, rsi
+    mov esi, r8d
+    xor edx, edx
+    call font_measure_text
+    mov r11d, eax               ; cursor_px
+    pop r8
+    pop rsi
+
+    push r11
+    sub rsp, 8
+    mov rcx, [rsp + 8 + 16]
+    mov edx, [rsp + 16]
+    mov rdi, r12
+    mov eax, [rcx + LITEM_X]
+    add eax, 10
+    add edx, 9
+    mov rcx, rsi
+    mov esi, eax
+    mov r9d, COL_TEXT_DEFAULT
+    sub rsp, 16
+    mov qword [rsp], 0
+    call fb_draw_text
+    add rsp, 16
+    add rsp, 8
+    pop r11
+    jmp .inp_cursor
+.inp_zero_cur:
+    xor r11d, r11d
+
+.inp_cursor:
+    mov rcx, [rsp + 8]
+    mov edx, [rsp]
+    mov eax, [rcx + LITEM_NODE_IDX]
+    cmp eax, [rbx + BS_FOCUSED_NODE]
+    jne .inp_pop
+    mov rdi, r12
+    mov esi, [rcx + LITEM_X]
+    add esi, 10
+    add esi, r11d
+    add edx, 8
+    mov ecx, 2
+    mov r8d, 18
+    mov r9d, COL_INPUT_FOCUS
+    call fb_fill_rect
+.inp_pop:
+    add rsp, 16
+    jmp .next_item
+
+.paint_button:
+    push rcx                    ; [rsp+8] = LayoutItem*
+    push rdx                    ; [rsp+0] = screen_y
+    mov eax, [rcx + LITEM_FLAGS]
+    shr eax, 8
+    and eax, 0xFF
+    test eax, eax
+    jnz .pbtn_r_ok
+    mov eax, 6
+.pbtn_r_ok:
+    mov r10d, eax               ; radius
+
+    ; Light button gets crisp 1px rounded border
+    cmp dword [rcx + LITEM_BG], COL_BTN_LIGHT_BG
+    jne .pbtn_solid
+    push r10
+    sub rsp, 8
+    mov rdi, r12
+    mov esi, [rcx + LITEM_X]
+    mov r8d, [rcx + LITEM_H]
+    mov r9d, COL_BORDER_LIGHT
+    mov ecx, [rcx + LITEM_W]
+    sub rsp, 16
+    mov [rsp], r10
+    call fb_fill_rounded_rect_r
+    add rsp, 16
+    add rsp, 8
+    pop r10
+
+    mov rcx, [rsp + 8]
+    mov edx, [rsp]
+    mov rdi, r12
+    mov esi, [rcx + LITEM_X]
+    inc esi
+    inc edx
+    mov eax, [rcx + LITEM_W]
+    sub eax, 2
+    mov r8d, [rcx + LITEM_H]
+    sub r8d, 2
+    mov r9d, [rcx + LITEM_BG]
+    mov ecx, eax
+    dec r10d
+    test r10d, r10d
+    jns .pbtn_ir_ok
+    xor r10d, r10d
+.pbtn_ir_ok:
+    sub rsp, 16
+    mov [rsp], r10
+    call fb_fill_rounded_rect_r
+    add rsp, 16
+    jmp .pbtn_txt
+
+.pbtn_solid:
+    mov rdi, r12
+    mov esi, [rcx + LITEM_X]
+    mov r8d, [rcx + LITEM_H]
+    mov r9d, [rcx + LITEM_BG]
+    mov ecx, [rcx + LITEM_W]
+    sub rsp, 16
+    mov [rsp], r10
+    call fb_fill_rounded_rect_r
+    add rsp, 16
+
+.pbtn_txt:
+    mov rcx, [rsp + 8]
+    ; Measure proportional label width for pixel-perfect centering!
+    mov rdi, [rcx + LITEM_PTR]
+    mov esi, [rcx + LITEM_LEN]
+    xor edx, edx
+    call font_measure_text
+    mov rcx, [rsp + 8]
+    mov edx, [rsp]
+    mov esi, [rcx + LITEM_W]
+    sub esi, eax
+    sar esi, 1
+    test esi, esi
+    jns .pbtn_xok
+    xor esi, esi
+.pbtn_xok:
+    add esi, [rcx + LITEM_X]
+    add edx, 8                  ; (32 - 16) / 2
+    mov rdi, r12
+    mov r8d, [rcx + LITEM_LEN]
+    mov r9d, [rcx + LITEM_FG]
+    mov rcx, [rcx + LITEM_PTR]
+    sub rsp, 16
+    mov qword [rsp], 0
+    call fb_draw_text
+    add rsp, 16
+    add rsp, 16
+
+.next_item:
+    inc r14d
+    jmp .item_loop
+
+.after_items:
+    ; ------------------------------------------------------------------------
+    ; Vertical Scrollbar (if LAY_CONTENT_H > vp_h)
+    ; ------------------------------------------------------------------------
+    mov r13d, [rbp - 64]
+    sub r13d, [rbp - 60]        ; vp_h
+    mov r14d, [rbx + BS_LAYOUT + LAY_CONTENT_H]
+    cmp r14d, r13d
+    jle .paint_chrome
+
+    ; Scrollbar track
+    mov rdi, r12
+    mov esi, [r12 + FB_WIDTH]
+    sub esi, 8
+    mov edx, [rbp - 60]
+    add edx, 2
+    mov ecx, 6
+    lea r8d, [r13d - 4]
+    mov r9d, COL_SCROLL_TRACK
+    call fb_fill_rect
+
+    ; Thumb height = max(24, vp_h * vp_h / content_h)
+    mov eax, r13d
+    imul eax, r13d
+    xor edx, edx
+    div r14d
+    cmp eax, 24
+    jge .th_ok
+    mov eax, 24
+.th_ok:
+    cmp eax, r13d
+    jle .th_cap
+    mov eax, r13d
+.th_cap:
+    mov r15d, eax               ; thumb_h
+
+    ; Thumb y = vp_y0 + 2 + scroll_y * (vp_h - 4 - thumb_h) / max(1, content_h - vp_h)
+    mov ecx, r14d
+    sub ecx, r13d               ; max_scroll
+    cmp ecx, 1
+    jge .ms_ok
+    mov ecx, 1
+.ms_ok:
+    mov eax, [rbx + BS_SCROLL_Y]
+    test eax, eax
+    jns .sy_pos
+    xor eax, eax
+.sy_pos:
+    cmp eax, ecx
+    jle .sy_cap
+    mov eax, ecx
+.sy_cap:
+    mov edx, r13d
+    sub edx, 4
+    sub edx, r15d
+    test edx, edx
+    jns .sp_ok
+    xor edx, edx
+.sp_ok:
+    imul rax, rdx
+    xor edx, edx
+    div rcx                     ; offset in track
+    add eax, [rbp - 60]
+    add eax, 2
+
+    mov rdi, r12
+    mov esi, [r12 + FB_WIDTH]
+    sub esi, 8
+    mov edx, eax
+    mov ecx, 6
+    mov r8d, r15d
+    mov r9d, COL_SCROLL_THUMB
+    sub rsp, 16
+    mov qword [rsp], 3
+    call fb_fill_rounded_rect_r
+    add rsp, 16
+
+    ; ------------------------------------------------------------------------
+    ; Browser Chrome (Row 0 Multi-Tab Strip + Row 1 Toolbar + DevTools + Bottom HUD)
+    ; Drawn AFTER page content so scrolled content clips cleanly at bar edges!
+    ; ------------------------------------------------------------------------
+.paint_chrome:
+    cmp dword [rbp - 56], 0
+    je .done
+
+    ; === Row 0: Multi-Tab Strip (y = 0..30, bg #0D1117) ===
+    mov rdi, r12
+    xor esi, esi
+    xor edx, edx
+    mov ecx, [r12 + FB_WIDTH]
+    mov r8d, CHROME_TAB_H
+    mov r9d, COL_CHROME_TAB_BG
+    call fb_fill_rect
+
+    mov eax, [rbx + BS_TAB_COUNT]
+    cmp eax, 1
+    jge .tc_min_ok
+    mov eax, 1
+.tc_min_ok:
+    cmp eax, MAX_TABS
+    jle .tc_max_ok
+    mov eax, MAX_TABS
+.tc_max_ok:
+    mov [rbp - 88], eax         ; tab_count
+
+    mov ecx, [rbx + BS_ACTIVE_TAB]
+    test ecx, ecx
+    jns .at_min_ok
+    xor ecx, ecx
+.at_min_ok:
+    cmp ecx, eax
+    jl .at_max_ok
+    lea ecx, [eax - 1]
+.at_max_ok:
+    mov [rbp - 92], ecx         ; active_tab
+
+    mov edi, [r12 + FB_WIDTH]
+    mov esi, eax
+    call chrome_tab_width
+    mov [rbp - 96], eax         ; tab_w
+
+    mov dword [rbp - 100], 0    ; t = 0
+.tab_loop:
+    mov r13d, [rbp - 100]
+    cmp r13d, [rbp - 88]
+    jge .tab_plus
+
+    ; tx = 8 + t * tab_w, pill_w = tab_w - 4
+    mov eax, r13d
+    imul eax, [rbp - 96]
+    add eax, 8
+    mov [rbp - 104], eax        ; tab_x
+    mov r14d, [rbp - 96]
+    sub r14d, 4                 ; pill_w
+
+    cmp r13d, [rbp - 92]
+    jne .tab_inactive
+
+    ; Active tab: #1E242B rounded top merged into toolbar + #58A6FF 2px top bar
+    mov rdi, r12
+    mov esi, eax
+    mov edx, 4
+    mov ecx, r14d
+    mov r8d, 26
+    mov r9d, COL_CHROME_TOP_BG
+    sub rsp, 16
+    mov qword [rsp], 6
+    call fb_fill_rounded_rect_r
+    add rsp, 16
+
+    mov rdi, r12
+    mov esi, [rbp - 104]
+    mov edx, 22
+    mov ecx, r14d
+    mov r8d, 8
+    mov r9d, COL_CHROME_TOP_BG
+    call fb_fill_rect
+
+    mov rdi, r12
+    mov esi, [rbp - 104]
+    add esi, 4
+    mov edx, 4
+    lea ecx, [r14d - 8]
+    mov r8d, 2
+    mov r9d, COL_CHROME_ACCENT
+    call fb_fill_rect
+    mov r15d, COL_CHROME_TEXT
+    jmp .tab_title
+
+.tab_inactive:
+    mov rdi, r12
+    mov esi, eax
+    mov edx, 5
+    mov ecx, r14d
+    mov r8d, 23
+    mov r9d, COL_CHROME_TAB_IN
+    sub rsp, 16
+    mov qword [rsp], 6
+    call fb_fill_rounded_rect_r
+    add rsp, 16
+    mov r15d, COL_CHROME_MUTED
+
+.tab_title:
+    ; Resolve title ptr/len for tab t
+    xor rsi, rsi
+    xor ecx, ecx
+    cmp r13d, [rbp - 92]
+    jne .tt_from_tabs
+    mov eax, [rbx + BS_DOC + DOC_TITLE_LEN]
+    test eax, eax
+    jle .tt_from_tabs
+    mov rdx, [rbx + BS_DOC + DOC_TITLE_PTR]
+    test rdx, rdx
+    jz .tt_from_tabs
+    mov rsi, rdx
+    mov ecx, eax
+    jmp .tt_have
+
+.tt_from_tabs:
+    mov rdx, [rbx + BS_TABS_PTR]
+    test rdx, rdx
+    jz .tt_fallback_url
+    movsxd rax, r13d
+    imul rax, TAB_SIZE
+    add rdx, rax                ; TabInfo*
+    mov eax, [rdx + TAB_TITLE_LEN]
+    test eax, eax
+    jle .tt_tab_url
+    lea rsi, [rdx + TAB_TITLE]
+    mov ecx, eax
+    jmp .tt_have
+.tt_tab_url:
+    mov eax, [rdx + TAB_URL_LEN]
+    test eax, eax
+    jle .tt_default
+    lea rsi, [rdx + TAB_URL]
+    mov ecx, eax
+    jmp .tt_have
+
+.tt_fallback_url:
+    mov eax, [rbx + BS_URL_LEN]
+    test eax, eax
+    jle .tt_default
+    lea rsi, [rbx + BS_URL_BUF]
+    mov ecx, eax
+    jmp .tt_have
+
+.tt_default:
+    lea rsi, [rel str_new_tab]
+    mov ecx, 7
+
+.tt_have:
+    ; Max title width = pill_w - (tab_count > 1 ? 34 : 18)
+    mov eax, r14d
+    sub eax, 18
+    cmp dword [rbp - 88], 1
+    jle .tt_max_ok
+    sub eax, 16
+.tt_max_ok:
+    push rsi
+    sub rsp, 8
+    mov rdi, rsi
+    mov esi, ecx
+    xor edx, edx
+    mov ecx, eax
+    call lay_fit_text_len
+    add rsp, 8
+    pop rsi
+    test eax, eax
+    jle .tab_close_x
+
+    mov rdi, r12
+    mov rcx, rsi
+    mov esi, [rbp - 104]
+    add esi, 10
+    mov edx, 9
+    mov r8d, eax
+    mov r9d, r15d
+    sub rsp, 16
+    mov qword [rsp], 0
+    call fb_draw_text
+    add rsp, 16
+
+.tab_close_x:
+    cmp dword [rbp - 88], 1
+    jle .tab_next
+    mov rdi, r12
+    mov esi, [rbp - 104]
+    add esi, [rbp - 96]
+    sub esi, 22
+    mov edx, 9
+    lea rcx, [rel str_close_lbl]
+    mov r8d, 1
+    mov r9d, COL_CHROME_MUTED
+    sub rsp, 16
+    mov qword [rsp], 0
+    call fb_draw_text
+    add rsp, 16
+
+.tab_next:
+    inc dword [rbp - 100]
+    jmp .tab_loop
+
+    ; [+] New Tab button right after last tab
+.tab_plus:
+    mov eax, [rbp - 88]
+    imul eax, [rbp - 96]
+    add eax, 10                 ; plus_x = 8 + tab_count * tab_w + 2
+    mov r13d, eax
+    mov ecx, [r12 + FB_WIDTH]
+    sub ecx, 28
+    cmp r13d, ecx
+    jg .row1_toolbar
+
+    mov rdi, r12
+    mov esi, r13d
+    mov edx, 5
+    mov ecx, 24
+    mov r8d, 22
+    mov r9d, COL_CHROME_TAB_IN
+    sub rsp, 16
+    mov qword [rsp], 6
+    call fb_fill_rounded_rect_r
+    add rsp, 16
+
+    mov rdi, r12
+    lea esi, [r13d + 8]
+    mov edx, 8
+    lea rcx, [rel str_plus_lbl]
+    mov r8d, 1
+    mov r9d, COL_CHROME_TEXT
+    sub rsp, 16
+    mov qword [rsp], LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+    ; === Row 1: Navigation Toolbar (y = 30..74, bg #1E242B) ===
+.row1_toolbar:
+    mov rdi, r12
+    xor esi, esi
+    mov edx, CHROME_TAB_H
+    mov ecx, [r12 + FB_WIDTH]
+    mov r8d, CHROME_TOP_H
+    mov r9d, COL_CHROME_TOP_BG
+    call fb_fill_rect
+
+    ; Bottom 1px border of header at y = 73
+    mov rdi, r12
+    xor esi, esi
+    mov edx, CHROME_HEADER_H - 1
+    mov ecx, [r12 + FB_WIDTH]
+    mov r8d, COL_CHROME_BORDER
+    call fb_draw_hline
+
+    ; Back button [<] at (10, 38, 30, 28)
+    mov rdi, r12
+    mov esi, 10
+    mov edx, 38
+    mov ecx, 30
+    mov r8d, 28
+    mov r9d, COL_CHROME_BTN_BG
+    sub rsp, 16
+    mov qword [rsp], 6
+    call fb_fill_rounded_rect_r
+    add rsp, 16
+
+    mov r9d, COL_CHROME_TEXT
+    cmp dword [rbx + BS_HIST_POS], 0
+    jg .back_col_ok
+    mov r9d, COL_CHROME_DIM
+.back_col_ok:
+    mov rdi, r12
+    mov esi, 21
+    mov edx, 44
+    lea rcx, [rel str_back_lbl]
+    mov r8d, 1
+    sub rsp, 16
+    mov qword [rsp], LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+    ; Forward button [>] at (46, 38, 30, 28)
+    mov rdi, r12
+    mov esi, 46
+    mov edx, 38
+    mov ecx, 30
+    mov r8d, 28
+    mov r9d, COL_CHROME_BTN_BG
+    sub rsp, 16
+    mov qword [rsp], 6
+    call fb_fill_rounded_rect_r
+    add rsp, 16
+
+    mov r9d, COL_CHROME_TEXT
+    mov eax, [rbx + BS_HIST_POS]
+    inc eax
+    cmp eax, [rbx + BS_HIST_COUNT]
+    jl .fwd_col_ok
+    mov r9d, COL_CHROME_DIM
+.fwd_col_ok:
+    mov rdi, r12
+    mov esi, 57
+    mov edx, 44
+    lea rcx, [rel str_fwd_lbl]
+    mov r8d, 1
+    sub rsp, 16
+    mov qword [rsp], LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+    ; Rounded Pill URL Bar at (86, 37, FB_WIDTH - 156, 30), radius 14
+    mov r13d, [r12 + FB_WIDTH]
+    sub r13d, 156               ; url_bar_w
+    cmp r13d, 64
+    jge .ubw_ok
+    mov r13d, 64
+.ubw_ok:
+    ; Outer rounded border ring (1px)
+    mov r9d, COL_CHROME_BORDER
+    cmp dword [rbx + BS_URL_FOCUSED], 0
+    je .ub_ring
+    mov r9d, COL_CHROME_ACCENT
+.ub_ring:
+    mov rdi, r12
+    mov esi, 85
+    mov edx, 36
+    lea ecx, [r13d + 2]
+    mov r8d, 32
+    sub rsp, 16
+    mov qword [rsp], 15
+    call fb_fill_rounded_rect_r
+    add rsp, 16
+
+    ; Inner dark pill
+    mov rdi, r12
+    mov esi, 86
+    mov edx, 37
+    mov ecx, r13d
+    mov r8d, 30
+    mov r9d, COL_CHROME_URL_BG
+    sub rsp, 16
+    mov qword [rsp], 14
+    call fb_fill_rounded_rect_r
+    add rsp, 16
+
+    ; Security badge inside left edge of URL pill when BS_USED_TLS != 0
+    mov r14d, 100               ; url text start x
+    cmp dword [rbx + BS_USED_TLS], 0
+    je .url_text
+    cmp dword [rbx + BS_CERT_VERIFIED], 0
+    je .tls_unver_badge
+
+    ; Green X.509 verified pill
+    mov rdi, r12
+    mov esi, 92
+    mov edx, 41
+    mov ecx, 48
+    mov r8d, 22
+    mov r9d, COL_CHROME_TLS_BG
+    sub rsp, 16
+    mov qword [rsp], 10
+    call fb_fill_rounded_rect_r
+    add rsp, 16
+    mov rdi, r12
+    mov esi, 99
+    mov edx, 44
+    lea rcx, [rel str_x509_badge]
+    mov r8d, 5
+    mov r9d, COL_WHITE
+    sub rsp, 16
+    mov qword [rsp], LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+    mov r14d, 148
+    jmp .url_text
+
+.tls_unver_badge:
+    mov rdi, r12
+    mov esi, 92
+    mov edx, 41
+    mov ecx, 36
+    mov r8d, 22
+    mov r9d, COL_CHROME_TLS_WARN
+    sub rsp, 16
+    mov qword [rsp], 10
+    call fb_fill_rounded_rect_r
+    add rsp, 16
+    mov rdi, r12
+    mov esi, 99
+    mov edx, 44
+    lea rcx, [rel str_tls_badge]
+    mov r8d, 3
+    mov r9d, COL_WHITE
+    sub rsp, 16
+    mov qword [rsp], LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+    mov r14d, 136
+
+.url_text:
+    ; Available px inside URL pill = 86 + url_bar_w - r14d - 14
+    mov eax, 86
+    add eax, r13d
+    sub eax, r14d
+    sub eax, 14
+    cmp eax, 16
+    jge .uav_ok
+    mov eax, 16
+.uav_ok:
+    mov ecx, eax                ; avail_px
+    xor r15d, r15d              ; cursor_px = 0
+    mov eax, [rbx + BS_URL_LEN]
+    test eax, eax
+    jle .url_cursor
+
+    cmp dword [rbx + BS_URL_FOCUSED], 0
+    je .url_fit_left
+
+    ; Focused: tail-scroll URL proportionally
+    lea rdi, [rbx + BS_URL_BUF]
+    mov esi, eax
+    xor edx, edx
+    lea r8, [rbp - 84]
+    call lay_tail_fit_text
+    mov r8d, eax                ; vis_len
+    lea rsi, [rbx + BS_URL_BUF]
+    mov eax, [rbp - 84]
+    add rsi, rax
+    jmp .url_draw
+
+.url_fit_left:
+    lea rdi, [rbx + BS_URL_BUF]
+    mov esi, eax
+    xor edx, edx
+    call lay_fit_text_len
+    mov r8d, eax
+    lea rsi, [rbx + BS_URL_BUF]
+
+.url_draw:
+    test r8d, r8d
+    jle .url_cursor
+    push rsi
+    push r8
+    mov rdi, rsi
+    mov esi, r8d
+    xor edx, edx
+    call font_measure_text
+    mov r15d, eax               ; cursor_px
+    pop r8
+    pop rsi
+
+    mov rdi, r12
+    mov rcx, rsi
+    mov esi, r14d
+    mov edx, 44
+    mov r9d, COL_CHROME_TEXT
+    sub rsp, 16
+    mov qword [rsp], 0
+    call fb_draw_text
+    add rsp, 16
+
+.url_cursor:
+    cmp dword [rbx + BS_URL_FOCUSED], 0
+    je .f12_btn
+    mov rdi, r12
+    mov esi, r14d
+    add esi, r15d
+    inc esi
+    mov edx, 43
+    mov ecx, 2
+    mov r8d, 18
+    mov r9d, COL_CHROME_ACCENT
+    call fb_fill_rect
+
+    ; [F12] DevTools toggle button at (FB_WIDTH - 62, 38, 52, 28)
+.f12_btn:
+    mov r13d, [r12 + FB_WIDTH]
+    sub r13d, 62
+    mov r9d, COL_CHROME_BTN_BG
+    mov r14d, COL_CHROME_TEXT
+    cmp dword [rbx + BS_DEVTOOLS_OPEN], 0
+    je .f12_draw
+    mov r9d, COL_CHROME_F12_ON
+    mov r14d, COL_WHITE
+.f12_draw:
+    mov rdi, r12
+    mov esi, r13d
+    mov edx, 38
+    mov ecx, 52
+    mov r8d, 28
+    sub rsp, 16
+    mov qword [rsp], 6
+    call fb_fill_rounded_rect_r
+    add rsp, 16
+
+    lea rdi, [rel str_f12_lbl]
+    mov esi, 3
+    mov edx, LFLAG_BOLD
+    call font_measure_text
+    mov esi, 52
+    sub esi, eax
+    sar esi, 1
+    add esi, r13d
+    mov rdi, r12
+    mov edx, 44
+    lea rcx, [rel str_f12_lbl]
+    mov r8d, 3
+    mov r9d, r14d
+    sub rsp, 16
+    mov qword [rsp], LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+    ; === Split-Pane DevTools Drawer (when BS_DEVTOOLS_OPEN != 0) ===
+    cmp dword [rbx + BS_DEVTOOLS_OPEN], 0
+    je .bot_bar
+    mov rdi, rbx
+    call devtools_paint
+
+    ; === Bottom Live Telemetry Status Bar (y = FB_HEIGHT - 26 .. FB_HEIGHT) ===
+.bot_bar:
+    mov r13d, [r12 + FB_HEIGHT]
+    sub r13d, CHROME_BOT_H      ; bot_y
+
+    mov rdi, r12
+    xor esi, esi
+    mov edx, r13d
+    mov ecx, [r12 + FB_WIDTH]
+    mov r8d, CHROME_BOT_H
+    mov r9d, COL_CHROME_BOT_BG
+    call fb_fill_rect
+
+    ; Top 1px border of status bar
+    mov rdi, r12
+    xor esi, esi
+    mov edx, r13d
+    mov ecx, [r12 + FB_WIDTH]
+    mov r8d, COL_CHROME_BORDER
+    call fb_draw_hline
+
+    ; Format live telemetry string into [rbp - 384]
+    lea rax, [rbp - 384]
+    mov [rbp - 80], rax         ; cur_ptr
+
+    ; 1) "<elf_kb> KB ELF | "
+    mov rax, [rbx + BS_ELF_SIZE]
+    shr rax, 10                 ; / 1024
+    mov rdi, rax
+    mov rsi, [rbp - 80]
+    call u64_to_dec
+    add [rbp - 80], rax
+    lea rdi, [rbp - 80]
+    lea rsi, [rel str_kb_elf]
+    mov edx, 10
+    call append_bytes
+
+    ; 2) "<boot_us> us boot | " when < 1000 us, else "<boot_ms.1> ms boot | "
+    mov rax, [rbx + BS_BOOT_US]
+    cmp rax, 1000
+    jae .boot_ms
+    mov rdi, rax
+    mov rsi, [rbp - 80]
+    call u64_to_dec
+    add [rbp - 80], rax
+    lea rdi, [rbp - 80]
+    lea rsi, [rel str_us_boot]
+    mov edx, 11
+    call append_bytes
+    jmp .boot_done
+.boot_ms:
+    xor edx, edx
+    mov rcx, 100
+    div rcx
+    lea rdi, [rbp - 80]
+    mov rsi, rax
+    call append_fixed1
+    lea rdi, [rbp - 80]
+    lea rsi, [rel str_ms_boot]
+    mov edx, 11
+    call append_bytes
+.boot_done:
+
+    ; 3) "<rss_mb.1> MB RSS | "
+    mov rax, [rbx + BS_RSS_KB]
+    imul rax, 10
+    shr rax, 10
+    lea rdi, [rbp - 80]
+    mov rsi, rax
+    call append_fixed1
+    lea rdi, [rbp - 80]
+    lea rsi, [rel str_mb_rss]
+    mov edx, 10
+    call append_bytes
+
+    ; 4) TLS / X.509 / HTTP status
+    cmp dword [rbx + BS_USED_TLS], 0
+    je .t_http
+    cmp dword [rbx + BS_CERT_VERIFIED], 0
+    je .t_tls_unver
+    lea rdi, [rbp - 80]
+    lea rsi, [rel str_tls_x509_ok]
+    mov edx, 18
+    call append_bytes
+    jmp .t_h2
+.t_tls_unver:
+    lea rdi, [rbp - 80]
+    lea rsi, [rel str_tls_unver]
+    mov edx, 20
+    call append_bytes
+    jmp .t_h2
+.t_http:
+    lea rdi, [rbp - 80]
+    lea rsi, [rel str_http_loc]
+    mov edx, 10
+    call append_bytes
+
+.t_h2:
+    ; 5) Optional " | h2"
+    cmp dword [rbx + BS_USED_H2], 0
+    je .t_jit
+    lea rdi, [rbp - 80]
+    lea rsi, [rel str_h2_tag]
+    mov edx, 5
+    call append_bytes
+
+.t_jit:
+    ; 6) Optional " | JIT"
+    cmp dword [rbx + BS_JIT_USED], 0
+    je .t_measure
+    lea rdi, [rbp - 80]
+    lea rsi, [rel str_jit_tag]
+    mov edx, 6
+    call append_bytes
+
+.t_measure:
+    ; Measure proportional telemetry width & draw right-aligned
+    mov r14, [rbp - 80]
+    lea rcx, [rbp - 384]
+    sub r14, rcx                ; telem_len
+    lea rdi, [rbp - 384]
+    mov esi, r14d
+    xor edx, edx
+    call font_measure_text
+    mov r15d, [r12 + FB_WIDTH]
+    sub r15d, eax
+    sub r15d, 12                ; telem_x
+    cmp r15d, 12
+    jge .tx_ok
+    mov r15d, 12
+.tx_ok:
+    mov rdi, r12
+    mov esi, r15d
+    lea edx, [r13d + 5]
+    lea rcx, [rbp - 384]
+    mov r8d, r14d
+    mov r9d, COL_CHROME_GREEN
+    sub rsp, 16
+    mov qword [rsp], 0
+    call fb_draw_text
+    add rsp, 16
+
+    ; Left side of status bar (clipped to max_left_px = telem_x - 28)
+    mov r14d, r15d
+    sub r14d, 28
+    cmp r14d, 16
+    jl .done
+
+    cmp dword [rbx + BS_HOVER_URL_LEN], 0
+    jg .bot_hover
+    cmp dword [rbx + BS_STATUS_MSG_LEN], 0
+    jg .bot_status
+
+    ; Default: "Assemblium v0.2" + page title
+    lea rdi, [rel str_brand]
+    mov esi, 15
+    mov edx, LFLAG_BOLD
+    mov ecx, r14d
+    call lay_fit_text_len
+    test eax, eax
+    jle .done
+    push rax
+    sub rsp, 8
+    mov rdi, r12
+    mov esi, 12
+    lea edx, [r13d + 5]
+    lea rcx, [rel str_brand]
+    mov r8d, eax
+    mov r9d, COL_CHROME_ACCENT
+    sub rsp, 16
+    mov qword [rsp], LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+    add rsp, 8
+    pop rax
+    cmp eax, 15
+    jl .done
+
+    ; Measure brand width to place title cleanly after it
+    lea rdi, [rel str_brand]
+    mov esi, 15
+    mov edx, LFLAG_BOLD
+    call font_measure_text
+    add eax, 14                 ; gap after brand
+    sub r14d, eax
+    cmp r14d, 16
+    jl .done
+    add eax, 12                 ; title_x
+    mov r15d, eax
+
+    mov esi, [rbx + BS_DOC + DOC_TITLE_LEN]
+    test esi, esi
+    jle .done
+    mov rdi, [rbx + BS_DOC + DOC_TITLE_PTR]
+    test rdi, rdi
+    jz .done
+    xor edx, edx
+    mov ecx, r14d
+    call lay_fit_text_len
+    test eax, eax
+    jle .done
+
+    mov rdi, r12
+    mov esi, r15d
+    lea edx, [r13d + 5]
+    mov rcx, [rbx + BS_DOC + DOC_TITLE_PTR]
+    mov r8d, eax
+    mov r9d, COL_CHROME_TEXT
+    sub rsp, 16
+    mov qword [rsp], 0
+    call fb_draw_text
+    add rsp, 16
+    jmp .done
+
+.bot_hover:
+    lea rdi, [rbx + BS_HOVER_URL]
+    mov esi, [rbx + BS_HOVER_URL_LEN]
+    xor edx, edx
+    mov ecx, r14d
+    call lay_fit_text_len
+    test eax, eax
+    jle .done
+    mov rdi, r12
+    mov esi, 12
+    lea edx, [r13d + 5]
+    lea rcx, [rbx + BS_HOVER_URL]
+    mov r8d, eax
+    mov r9d, COL_CHROME_ACCENT
+    sub rsp, 16
+    mov qword [rsp], 0
+    call fb_draw_text
+    add rsp, 16
+    jmp .done
+
+.bot_status:
+    lea rdi, [rbx + BS_STATUS_MSG]
+    mov esi, [rbx + BS_STATUS_MSG_LEN]
+    xor edx, edx
+    mov ecx, r14d
+    call lay_fit_text_len
+    test eax, eax
+    jle .done
+    mov rdi, r12
+    mov esi, 12
+    lea edx, [r13d + 5]
+    lea rcx, [rbx + BS_STATUS_MSG]
+    mov r8d, eax
+    mov r9d, COL_CHROME_WARN
+    sub rsp, 16
+    mov qword [rsp], 0
+    call fb_draw_text
+    add rsp, 16
+
+.done:
+    add rsp, 376
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; ============================================================================
+; layout_hit_test(rdi=state_ptr, rsi=mouse_x, rdx=mouse_y,
+;                 rcx=out_kind_ptr, r8=out_node_ptr) -> rax (1 hit, 0 none)
+; ============================================================================
+layout_hit_test:
+    ; Initialize outputs to NONE / -1
+    test rcx, rcx
+    jz .init_node
+    mov dword [rcx], HKIND_NONE
+.init_node:
+    test r8, r8
+    jz .chk_chrome
+    mov dword [r8], -1
+
+.chk_chrome:
+    cmp dword [rdi + BS_DRAW_CHROME], 0
+    je .doc_test_nochrome
+
+    ; === Row 0: Multi-Tab Strip [0 .. CHROME_TAB_H) ===
+    cmp edx, CHROME_TAB_H
+    jge .chk_toolbar
+    cmp edx, 3
+    jl .miss
+    cmp esi, 8
+    jl .miss
+
+    ; Compute tab_count (clamped 1..MAX_TABS) and tab_w matching chrome_tab_width
+    mov r9d, [rdi + BS_TAB_COUNT]
+    cmp r9d, 1
+    jge .ht_tc1
+    mov r9d, 1
+.ht_tc1:
+    cmp r9d, MAX_TABS
+    jle .ht_tc2
+    mov r9d, MAX_TABS
+.ht_tc2:
+    ; tab_w = clamp((FB_WIDTH - 60) / tab_count, 64, 210)
+    push rdx
+    mov eax, [rdi + BS_FB + FB_WIDTH]
+    sub eax, 60
+    cmp eax, 64
+    jge .ht_av
+    mov eax, 64
+.ht_av:
+    xor edx, edx
+    div r9d
+    pop rdx
+    cmp eax, 210
+    jle .ht_tw1
+    mov eax, 210
+.ht_tw1:
+    cmp eax, 64
+    jge .ht_tw2
+    mov eax, 64
+.ht_tw2:
+    mov r10d, eax               ; r10d = tab_w
+
+    ; Check [+] New Tab button: plus_x = 8 + tab_count * tab_w + 2, w = 24
+    mov r11d, r9d
+    imul r11d, r10d
+    add r11d, 10                ; plus_x
+    cmp esi, r11d
+    jl .ht_check_tabs
+    add r11d, 24
+    cmp esi, r11d
+    jge .miss
+    mov eax, HKIND_CHROME_TAB_NEW
+    jmp .hit_chrome
+
+.ht_check_tabs:
+    ; Determine tab index t = (mouse_x - 8) / tab_w
+    push rdx
+    mov eax, esi
+    sub eax, 8
+    xor edx, edx
+    div r10d                    ; eax = t, edx = offset_in_tab
+    mov r11d, edx               ; offset_in_tab
+    pop rdx
+    cmp eax, r9d
+    jge .miss
+    ; Check within visible pill [0 .. tab_w - 4)
+    lea r9d, [r10d - 4]
+    cmp r11d, r9d
+    jge .miss
+    ; Write tab index into out_node_ptr
+    test r8, r8
+    jz .ht_chk_close
+    mov [r8], eax
+.ht_chk_close:
+    ; Check close 'x' region when tab_count > 1: offset_in_tab >= tab_w - 26
+    mov eax, [rdi + BS_TAB_COUNT]
+    cmp eax, 1
+    jle .ht_tab_body
+    mov r9d, r10d
+    sub r9d, 26
+    cmp r11d, r9d
+    jl .ht_tab_body
+    mov eax, HKIND_CHROME_TAB_CLOSE
+    jmp .hit_chrome
+.ht_tab_body:
+    mov eax, HKIND_CHROME_TAB
+    jmp .hit_chrome
+
+    ; === Row 1: Navigation Toolbar [CHROME_TAB_H .. CHROME_HEADER_H) ===
+.chk_toolbar:
+    cmp edx, CHROME_HEADER_H
+    jge .chk_bot_bar
+    cmp edx, 37
+    jl .miss
+    cmp edx, 67
+    jg .miss
+
+    ; Back button: (10, 38, 30, 28) -> x in [10..40)
+    cmp esi, 10
+    jl .miss
+    cmp esi, 40
+    jge .chk_fwd
+    mov eax, HKIND_CHROME_BACK
+    jmp .hit_chrome
+
+.chk_fwd:
+    ; Forward button: (46, 38, 30, 28) -> x in [46..76)
+    cmp esi, 46
+    jl .miss
+    cmp esi, 76
+    jge .chk_url
+    mov eax, HKIND_CHROME_FWD
+    jmp .hit_chrome
+
+.chk_url:
+    ; URL bar: (86, 37, FB_WIDTH - 156, 30) -> x in [86 .. FB_WIDTH - 70)
+    cmp esi, 86
+    jl .miss
+    mov r9d, [rdi + BS_FB + FB_WIDTH]
+    sub r9d, 70
+    cmp esi, r9d
+    jge .chk_f12
+    mov eax, HKIND_CHROME_URL
+    jmp .hit_chrome
+
+.chk_f12:
+    ; [F12] DevTools button: (FB_WIDTH - 62, 38, 52, 28) -> x in [FB_WIDTH - 62 .. FB_WIDTH - 10)
+    mov r9d, [rdi + BS_FB + FB_WIDTH]
+    sub r9d, 62
+    cmp esi, r9d
+    jl .miss
+    add r9d, 52
+    cmp esi, r9d
+    jge .miss
+    mov eax, HKIND_CHROME_DEVTOOLS
+
+.hit_chrome:
+    test rcx, rcx
+    jz .hc_ret
+    mov [rcx], eax
+.hc_ret:
+    mov eax, 1
+    ret
+
+.chk_bot_bar:
+    ; Reject hits at or below vp_y1 (DevTools drawer when open + bottom HUD)
+    mov r9d, [rdi + BS_FB + FB_HEIGHT]
+    sub r9d, CHROME_BOT_H
+    cmp dword [rdi + BS_DEVTOOLS_OPEN], 0
+    je .chk_vp1
+    sub r9d, DEVTOOLS_H
+.chk_vp1:
+    cmp edx, r9d
+    jge .miss
+    ; Convert screen Y to document Y
+    sub edx, CHROME_HEADER_H
+    add edx, [rdi + BS_SCROLL_Y]
+    jmp .scan_hits
+
+.doc_test_nochrome:
+    add edx, [rdi + BS_SCROLL_Y]
+
+.scan_hits:
+    mov r9, [rdi + BS_LAYOUT + LAY_HITS_PTR]
+    test r9, r9
+    jz .miss
+    mov r10d, [rdi + BS_LAYOUT + LAY_HIT_COUNT]
+    test r10d, r10d
+    jle .miss
+
+    ; Scan in reverse so topmost region wins
+.hloop:
+    dec r10d
+    js .miss
+    mov rax, r10
+    shl rax, 5                  ; * HIT_SIZE (32)
+    lea r11, [r9 + rax]
+
+    mov eax, [r11 + HIT_X]
+    cmp esi, eax
+    jl .hloop
+    add eax, [r11 + HIT_W]
+    cmp esi, eax
+    jge .hloop
+
+    mov eax, [r11 + HIT_Y]
+    cmp edx, eax
+    jl .hloop
+    add eax, [r11 + HIT_H]
+    cmp edx, eax
+    jge .hloop
+
+    ; Hit!
+    test rcx, rcx
+    jz .set_node
+    mov eax, [r11 + HIT_KIND]
+    mov [rcx], eax
+.set_node:
+    test r8, r8
+    jz .hit_ok
+    mov eax, [r11 + HIT_NODE_IDX]
+    mov [r8], eax
+.hit_ok:
+    mov eax, 1
+    ret
+
+.miss:
+    xor eax, eax
+    ret

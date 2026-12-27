@@ -1,0 +1,75 @@
+# Assemblium - 100% Pure x86-64 Assembly Web Browser
+# Zero C, zero libc, zero shared libraries.
+
+NASM       := nasm
+LD         := ld
+STRIP      := strip
+
+NASM_FLAGS := -f elf64 -Iinclude/
+NASM_DBG   := -f elf64 -g -F dwarf -Iinclude/
+LD_FLAGS   := --nostdlib -static -z noexecstack -z noseparate-code -z max-page-size=0x1000 --gc-sections
+
+SRCS := \
+	src/main.asm \
+	src/sys.asm \
+	src/mem.asm \
+	src/util.asm \
+	src/net/dns.asm \
+	src/net/x509.asm \
+	src/net/tls13.asm \
+	src/net/h2.asm \
+	src/net/inflate.asm \
+	src/net/http.asm \
+	src/net/cdp.asm \
+	src/dom/html.asm \
+	src/dom/css.asm \
+	src/js/vm.asm \
+	src/js/jit.asm \
+	src/render/png.asm \
+	src/render/jpeg.asm \
+	src/render/font.asm \
+	src/render/fb.asm \
+	src/render/layout.asm \
+	src/render/devtools.asm \
+	src/render/x11.asm \
+	src/cli/markdown.asm
+
+OBJS     := $(patsubst src/%.asm,build/rel/%.o,$(SRCS))
+DBG_OBJS := $(patsubst src/%.asm,build/dbg/%.o,$(SRCS))
+
+.PHONY: all clean test bench verify
+
+all: assemblium assemblium-debug
+
+build/rel/%.o: src/%.asm include/syscall.inc include/abi.inc
+	@mkdir -p $(dir $@)
+	$(NASM) $(NASM_FLAGS) $< -o $@
+
+build/dbg/%.o: src/%.asm include/syscall.inc include/abi.inc
+	@mkdir -p $(dir $@)
+	$(NASM) $(NASM_DBG) $< -o $@
+
+assemblium-debug: $(DBG_OBJS)
+	$(LD) $(LD_FLAGS) -o $@ $^
+
+assemblium: $(OBJS)
+	$(LD) $(LD_FLAGS) -o $@ $^
+	$(STRIP) --strip-all --remove-section=.comment --remove-section=.note.gnu.property $@ 2>/dev/null || $(STRIP) --strip-all $@
+
+verify: assemblium
+	@echo "=== Binary Verification ==="
+	@ls -lh assemblium
+	@wc -c assemblium
+	@echo "--- ldd ---"
+	@ldd ./assemblium 2>&1 || true
+	@echo "--- readelf -d ---"
+	@readelf -d ./assemblium
+
+test: assemblium
+	@python3 tests/run_all.py
+
+bench: assemblium
+	@bash scripts/bench.sh
+
+clean:
+	rm -rf build assemblium assemblium-debug tests/crypto_test
