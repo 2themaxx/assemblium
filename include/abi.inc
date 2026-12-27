@@ -77,6 +77,7 @@
 %define RESP_DNS_US             1288    ; dword: DNS lookup microseconds
 %define RESP_TLS_US             1292    ; dword: TLS+X.509 microseconds
 %define RESP_RAW_WIRE_LEN       1296    ; qword: compressed bytes on wire
+%define RESP_USED_H3            1304    ; dword: 1 if HTTP/3 (QUIC v1 over UDP)
 %define RESP_SIZE               1344
 
 ; ============================================================================
@@ -183,7 +184,8 @@
 %define TAG_CENTER              42
 %define TAG_LINK                43
 %define TAG_CANVAS              44
-%define TAG_UNKNOWN             45
+%define TAG_SVG                 45
+%define TAG_UNKNOWN             46
 
 ; CSS Display & Alignment
 %define DISPLAY_NONE            0
@@ -191,6 +193,7 @@
 %define DISPLAY_INLINE          2
 %define DISPLAY_INLINE_BLOCK    3
 %define DISPLAY_FLEX            4
+%define DISPLAY_GRID            5
 
 ; CSS Flexbox Constants
 %define FLEX_DIR_ROW            0
@@ -216,10 +219,14 @@
 %define SFLAG_UNDERLINE         0x04
 %define SFLAG_HAS_BORDER        0x08
 
-; Node flags
+; Node flags (low byte = flags, byte+1 = CSS Grid column count 0..255)
 %define NFLAG_HIDDEN            0x01
 %define NFLAG_IMG_LOADED        0x02
 %define NFLAG_HAS_CLICK         0x04
+%define NFLAG_POS_FIXED         0x08
+%define NFLAG_POS_STICKY        0x10
+%define NFLAG_IS_SVG            0x20
+%define NODE_GRID_COLS_OFF      (NODE_FLAGS + 1)
 
 ; ============================================================================
 ; DomNode Struct (128 bytes exact, shift by 7)
@@ -457,7 +464,8 @@
 ; Network Log Entry Struct (128 bytes each, stored in BS_NETLOG_PTR)
 ; ============================================================================
 %define NLOG_STATUS             0       ; dword
-%define NLOG_USED_H2            4       ; dword (1=h2, 0=h1.1, 2=file)
+%define NLOG_USED_H2            4       ; dword (0=h1.1, 1=h2, 2=file, 3=h3)
+%define NLOG_PROTO              4       ; alias for NLOG_USED_H2
 %define NLOG_CERT_OK            8       ; dword (1=X.509 verified)
 %define NLOG_DNS_US             12      ; dword
 %define NLOG_TLS_US             16      ; dword
@@ -472,6 +480,7 @@
 %define DTAB_NETWORK            1
 %define DTAB_CONSOLE            2
 %define DTAB_JIT                3
+%define DTAB_SYS                4
 
 ; ============================================================================
 ; Canvas 2D Struct (64 bytes, managed by src/render/canvas.asm)
@@ -496,7 +505,12 @@
 %define JITINFO_CALL_COUNT      24      ; qword
 %define JITINFO_LAST_US         32      ; qword
 %define JITINFO_PROT_FLAGS      40      ; dword (PROT_RX = 5)
+%define JITINFO_KIND            44      ; dword (0=[JS JIT], 1=[WASM JIT])
+%define JITINFO_INTERP_US       48      ; qword (optional interpreter reference us)
 %define JITINFO_SIZE            64
+
+%define JITKIND_JS              0
+%define JITKIND_WASM            1
 
 ; ============================================================================
 ; CDP Server State Struct (64 bytes)
@@ -559,6 +573,17 @@
 %define BS_ACTIVE_TAB           3540    ; dword (0..TAB_COUNT-1)
 %define BS_TABS_PTR             3544    ; qword (pointer to TabInfo array in main.asm)
 %define BS_CONSOLE_IN           3552    ; 256 bytes: DevTools console input line (3552..3807)
+; Phase 4 Extensions (3808..4095)
+%define BS_USED_H3              3808    ; dword (1 if last load used HTTP/3 QUIC v1)
+%define BS_SANDBOX_ACTIVE       3812    ; dword (1 if seccomp-bpf sandbox installed)
+%define BS_TTF_ACTIVE           3816    ; dword (1 if TrueType .ttf font loaded)
+%define BS_FIND_OPEN            3820    ; dword (1 if Ctrl+F Find Bar open)
+%define BS_FIND_LEN             3824    ; dword (length of Ctrl+F query)
+%define BS_FIND_MATCH_IDX       3828    ; dword (0-based active match index)
+%define BS_FIND_MATCH_CNT       3832    ; dword (total matches on current page)
+%define BS_PREFER_H3            3836    ; dword (1 to prefer HTTP/3 QUIC v1)
+%define BS_FIND_BUF             3840    ; 128 bytes: Ctrl+F query string (3840..3967)
+%define BS_THREAD_COUNT         3968    ; dword (active clone+futex worker count)
 %define BS_SIZE                 4096
 
 ; Per-Tab Snapshot Struct (stored in main.asm, 1408 bytes per tab)
@@ -579,6 +604,7 @@
 %define TAB_TITLE               68      ; 124 bytes (NUL-terminated)
 %define TAB_URL                 192     ; 1024 bytes (NUL-terminated)
 %define TAB_DOC                 1216    ; DomDoc (256 bytes: 1216..1471)
+%define TAB_USED_H3             1472    ; dword
 %define TAB_SIZE                1536
 
 %endif

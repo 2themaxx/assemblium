@@ -5,9 +5,15 @@
 
 extern sys_mmap, sys_munmap
 
+section .bss
+align 8
+g_mem_mmap_count: resq 1
+g_mem_mmap_bytes: resq 1
+
 section .text
 
 global mem_alloc_pages, mem_free_pages
+global g_mem_mmap_count, g_mem_mmap_bytes
 global arena_init, arena_alloc, arena_alloc_unaligned, arena_strdup, arena_reset, arena_free
 global mem_copy, mem_zero, mem_set, mem_cmp
 
@@ -20,6 +26,7 @@ mem_alloc_pages:
     jz .fail
     add rdi, 4095
     and rdi, ~4095
+    push rdi                    ; save rounded size
     mov rsi, rdi                ; length
     xor edi, edi                ; addr = NULL
     mov edx, PROT_RW
@@ -27,9 +34,12 @@ mem_alloc_pages:
     mov r8, -1                  ; fd = -1
     xor r9d, r9d                ; offset = 0
     call sys_mmap
+    pop rdi
     ; Linux mmap returns -4095..-1 on error
     cmp rax, -4096
     jae .fail
+    lock inc qword [rel g_mem_mmap_count]
+    lock add qword [rel g_mem_mmap_bytes], rdi
     ret
 .fail:
     xor eax, eax

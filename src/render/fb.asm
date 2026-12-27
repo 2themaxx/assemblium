@@ -5,13 +5,15 @@
 
 extern mem_alloc_pages, mem_free_pages, font_get_glyph
 extern font_prop_advance, font_prop_glyph, font_measure_text
+extern ttf_is_active, ttf_draw_char, ttf_measure_char, ttf_measure_text
 
 section .text
 
 global fb_init, fb_resize, fb_free, fb_clear
 global fb_fill_rect, fb_fill_rect_clipped, fb_draw_rect_outline
 global fb_fill_rounded_rect, fb_fill_rounded_rect_r, fb_draw_hline
-global fb_draw_char, fb_draw_text, fb_blit_image_scaled
+global fb_draw_char, fb_draw_text, fb_draw_text_bold, fb_draw_text_scaled, fb_draw_text_mono
+global fb_measure_text, fb_measure_text_scaled, fb_blit_image_scaled
 
 ; ----------------------------------------------------------------------------
 ; fb_init(rdi=fb_ptr, rsi=width, rdx=height) -> rax (0 ok, -1 err)
@@ -555,9 +557,104 @@ _fb_plot_aa_px:
     ret
 
 ; ----------------------------------------------------------------------------
+; Internal: _fb_byte_to_cp(edi=byte) -> eax=unicode_codepoint
+; ----------------------------------------------------------------------------
+_fb_byte_to_cp:
+    and edi, 0xFF
+    cmp edi, 0x20
+    jb .sp
+    cmp edi, 0x7E
+    jbe .direct
+    cmp edi, 0xA0
+    jae .direct
+    cmp edi, 0x80
+    je .euro
+    cmp edi, 0x95
+    je .bullet
+    cmp edi, 0x96
+    je .ndash
+    cmp edi, 0x97
+    je .mdash
+.sp:
+    mov eax, 0x20
+    ret
+.direct:
+    mov eax, edi
+    ret
+.euro:
+    mov eax, 0x20AC
+    ret
+.bullet:
+    mov eax, 0x2022
+    ret
+.ndash:
+    mov eax, 0x2013
+    ret
+.mdash:
+    mov eax, 0x2014
+    ret
+
+; ----------------------------------------------------------------------------
+; fb_measure_text(rdi=str_ptr, rsi=str_len, rdx=flags) -> rax (width px)
+; Uses TrueType when active and non-monospace; seamlessly falls back to font.asm.
+; ----------------------------------------------------------------------------
+fb_measure_text:
+    test rdi, rdi
+    jz .ret_zero
+    test rsi, rsi
+    jle .ret_zero
+    test edx, LFLAG_MONO
+    jnz font_measure_text
+
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13d, edx
+    call ttf_is_active
+    test eax, eax
+    jz .fallback
+
+    mov edx, 15                 ; body/UI TrueType size
+    test r13d, LFLAG_SCALE2
+    jz .px_ok
+    mov edx, 26                 ; H1/scaled TrueType size
+.px_ok:
+    mov rdi, rbx
+    mov esi, r12d
+    call ttf_measure_text
+    test r13d, LFLAG_BOLD
+    jz .done
+    add rax, r12                ; +1px per char for faux-bold overstrike
+.done:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.fallback:
+    mov rdi, rbx
+    mov rsi, r12
+    mov edx, r13d
+    pop r13
+    pop r12
+    pop rbx
+    jmp font_measure_text
+.ret_zero:
+    xor eax, eax
+    ret
+
+; ----------------------------------------------------------------------------
+; fb_measure_text_scaled(rdi=str_ptr, rsi=str_len, rdx=flags) -> rax (width px)
+; ----------------------------------------------------------------------------
+fb_measure_text_scaled:
+    or edx, LFLAG_SCALE2
+    jmp fb_measure_text
+
+; ----------------------------------------------------------------------------
 ; fb_draw_char(rdi=fb_ptr, rsi=x, rdx=y, rcx=ch, r8=fg_color, r9=flags) -> rax (advance_px)
 ; flags: bit0=bold, bit2=scale2, bit5=LFLAG_MONO (8x16 1-bit monospace)
-; Default (LFLAG_MONO=0): proportional 12x16 4-bit AA sans-serif font.
+; Proportional text uses TrueType (.ttf) when active, else 12x16 AA atlas.
 ; ----------------------------------------------------------------------------
 fb_draw_char:
     cmp qword [rdi + FB_PIXELS], 0
@@ -577,9 +674,47 @@ fb_draw_char:
     mov [rsp + 12], r9d         ; flags
     mov [rsp + 16], ecx         ; ch
 
+    test r9d, LFLAG_MONO
+    jnz .bitmap_char
+    call ttf_is_active
+    test eax, eax
+    jz .bitmap_char
+
+    ; TrueType proportional glyph path
+    movzx edi, byte [rsp + 16]
+    call _fb_byte_to_cp
+    mov r12d, eax               ; codepoint
+    mov r13d, 15                ; px_size
+    test dword [rsp + 12], LFLAG_SCALE2
+    jz .ttf_px_ok
+    mov r13d, 26
+.ttf_px_ok:
+    mov rdi, rbx
+    mov esi, [rsp]
+    mov edx, [rsp + 4]
+    mov ecx, r12d
+    mov r8d, r13d
+    mov r9d, [rsp + 8]
+    call ttf_draw_char
+    mov [rsp + 20], eax         ; adv
+    test dword [rsp + 12], LFLAG_BOLD
+    jz .done
+    ; Subtle 1px horizontal overstrike for bold weight
+    mov rdi, rbx
+    mov esi, [rsp]
+    inc esi
+    mov edx, [rsp + 4]
+    mov ecx, r12d
+    mov r8d, r13d
+    mov r9d, [rsp + 8]
+    call ttf_draw_char
+    inc dword [rsp + 20]
+    jmp .done
+
+.bitmap_char:
     ; Compute advance width in [rsp + 20] (returned in rax)
-    movzx edi, cl
-    mov esi, r9d
+    movzx edi, byte [rsp + 16]
+    mov esi, [rsp + 12]
     call font_prop_advance
     mov [rsp + 20], eax         ; advance_px
 
@@ -1012,6 +1147,39 @@ fb_draw_text:
     mov [rsp + 8], eax          ; flags
     xor ebp, ebp                ; total_adv = 0
 
+    test eax, LFLAG_MONO
+    jnz .ch_loop
+    call ttf_is_active
+    test eax, eax
+    jz .ch_loop
+
+    ; TrueType fast text loop
+.ttf_loop:
+    test r15, r15
+    jz .after_chars
+    cmp r12d, [rbx + FB_WIDTH]
+    jge .ttf_measure_tail
+    mov rdi, rbx
+    mov esi, r12d
+    mov edx, r13d
+    movzx ecx, byte [r14]
+    mov r8d, [rsp + 4]
+    mov r9d, [rsp + 8]
+    call fb_draw_char
+    add r12d, eax
+    add ebp, eax
+    inc r14
+    dec r15
+    jmp .ttf_loop
+
+.ttf_measure_tail:
+    mov rdi, r14
+    mov rsi, r15
+    mov edx, [rsp + 8]
+    call fb_measure_text
+    add ebp, eax
+    jmp .after_chars
+
 .ch_loop:
     test r15, r15
     jz .after_chars
@@ -1093,6 +1261,31 @@ fb_draw_text:
     ret
 .ret_zero:
     xor eax, eax
+    ret
+
+; ----------------------------------------------------------------------------
+; Convenience wrappers: fb_draw_text_bold, fb_draw_text_scaled, fb_draw_text_mono
+; Signature: (rdi=fb, rsi=x, rdx=y, rcx=str, r8=len, r9=fg) -> rax (advance_px)
+; ----------------------------------------------------------------------------
+fb_draw_text_bold:
+    sub rsp, 16
+    mov qword [rsp], LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+    ret
+
+fb_draw_text_scaled:
+    sub rsp, 16
+    mov qword [rsp], LFLAG_SCALE2
+    call fb_draw_text
+    add rsp, 16
+    ret
+
+fb_draw_text_mono:
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO
+    call fb_draw_text
+    add rsp, 16
     ret
 
 ; ----------------------------------------------------------------------------

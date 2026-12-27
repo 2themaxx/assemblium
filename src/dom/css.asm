@@ -63,6 +63,8 @@ cp_flex:            db "flex", 0
 cp_gap:             db "gap", 0
 cp_col_gap:         db "column-gap", 0
 cp_row_gap:         db "row-gap", 0
+cp_grid_cols:       db "grid-template-columns", 0
+cp_position:        db "position", 0
 
 ; CSS keyword values
 cv_none:            db "none", 0
@@ -72,6 +74,13 @@ cv_inline_block:    db "inline-block", 0
 cv_flex:            db "flex", 0
 cv_inline_flex:     db "inline-flex", 0
 cv_grid:            db "grid", 0
+cv_inline_grid:     db "inline-grid", 0
+cv_repeat_lp:       db "repeat(", 0
+cv_fixed:           db "fixed", 0
+cv_sticky:          db "sticky", 0
+cv_static:          db "static", 0
+cv_relative:        db "relative", 0
+cv_absolute:        db "absolute", 0
 cv_row:             db "row", 0
 cv_column:          db "column", 0
 cv_flex_start:      db "flex-start", 0
@@ -1048,6 +1057,22 @@ css_parse_inline_prop:
     call str_eq_ci
     test eax, eax
     jnz .do_gap
+
+    ; --- CSS Grid & Position properties ---
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel cp_grid_cols]
+    mov ecx, 21
+    call str_eq_ci
+    test eax, eax
+    jnz .do_grid_cols
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel cp_position]
+    mov ecx, 8
+    call str_eq_ci
+    test eax, eax
+    jnz .do_position
     jmp .done
 
 .do_color:
@@ -1117,7 +1142,14 @@ css_parse_inline_prop:
     mov ecx, 4
     call str_eq_ci
     test eax, eax
-    jnz .set_blk
+    jnz .set_grid
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_inline_grid]
+    mov ecx, 11
+    call str_eq_ci
+    test eax, eax
+    jnz .set_grid
     mov rdi, r14
     mov rsi, r15
     lea rdx, [rel cv_inline]
@@ -1139,6 +1171,9 @@ css_parse_inline_prop:
     jmp .done
 .set_flex:
     mov byte [rbx + NODE_STYLE_DISPLAY], DISPLAY_FLEX
+    jmp .done
+.set_grid:
+    mov byte [rbx + NODE_STYLE_DISPLAY], DISPLAY_GRID
     jmp .done
 .set_blk:
     mov byte [rbx + NODE_STYLE_DISPLAY], DISPLAY_BLOCK
@@ -1586,6 +1621,103 @@ css_parse_inline_prop:
     mov eax, 255
 .gap_ok:
     mov [rbx + NODE_STYLE_FLEX_GAP], al
+    jmp .done
+
+.do_grid_cols:
+    ; Parse repeat(N, ...) or count space-separated track tokens (respecting parens)
+    cmp r15, 8
+    jb .gc_tokens
+    mov rdi, r14
+    lea rsi, [rel cv_repeat_lp]
+    mov edx, 7
+    call str_casecmp
+    test rax, rax
+    jnz .gc_tokens
+    ; Parse N after "repeat("
+    lea rdi, [r14 + 7]
+    lea rsi, [r15 - 7]
+    call trim_ws
+    mov rdi, rax
+    mov rsi, rdx
+    mov rdx, rsp
+    call dec_to_i64
+    test rax, rax
+    jz .gc_tokens
+    mov rax, [rsp]
+    jmp .gc_store
+.gc_tokens:
+    xor rax, rax                ; count = 0
+    xor rcx, rcx                ; pos = 0
+    xor r8d, r8d                ; paren_depth = 0
+    xor r9d, r9d                ; in_tok = 0
+.gc_loop:
+    cmp rcx, r15
+    jae .gc_store
+    movzx edx, byte [r14 + rcx]
+    cmp dl, '('
+    jne .gc_rp
+    inc r8d
+    jmp .gc_char
+.gc_rp:
+    cmp dl, ')'
+    jne .gc_ws
+    test r8d, r8d
+    jz .gc_char
+    dec r8d
+    jmp .gc_char
+.gc_ws:
+    test r8d, r8d
+    jnz .gc_char
+    cmp dl, ' '
+    ja .gc_char
+    xor r9d, r9d
+    inc rcx
+    jmp .gc_loop
+.gc_char:
+    test r9d, r9d
+    jnz .gc_next
+    mov r9d, 1
+    inc rax
+.gc_next:
+    inc rcx
+    jmp .gc_loop
+.gc_store:
+    cmp rax, 1
+    jge .gc_hi
+    mov eax, 1
+.gc_hi:
+    cmp rax, 16
+    jle .gc_wr
+    mov eax, 16
+.gc_wr:
+    mov [rbx + NODE_GRID_COLS_OFF], al
+    jmp .done
+
+.do_position:
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_fixed]
+    mov ecx, 5
+    call str_eq_ci
+    test eax, eax
+    jnz .pos_fixed
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_sticky]
+    mov ecx, 6
+    call str_eq_ci
+    test eax, eax
+    jnz .pos_sticky
+    ; static / relative / absolute: clear fixed/sticky flags
+    and dword [rbx + NODE_FLAGS], ~(NFLAG_POS_FIXED | NFLAG_POS_STICKY)
+    jmp .done
+.pos_fixed:
+    and dword [rbx + NODE_FLAGS], ~NFLAG_POS_STICKY
+    or dword [rbx + NODE_FLAGS], NFLAG_POS_FIXED
+    jmp .done
+.pos_sticky:
+    and dword [rbx + NODE_FLAGS], ~NFLAG_POS_FIXED
+    or dword [rbx + NODE_FLAGS], NFLAG_POS_STICKY
 
 .done:
     add rsp, 24
@@ -2105,6 +2237,8 @@ css_apply_ua_defaults:
     je .ua_inline
     cmp eax, TAG_IMG
     je .ua_inline
+    cmp eax, TAG_SVG
+    je .ua_inline
     cmp eax, TAG_INPUT
     je .ua_input
     cmp eax, TAG_BUTTON
@@ -2430,7 +2564,8 @@ css_style_subtree:
     mov dword [r14 + NODE_STYLE_P_BOT], 0
     mov dword [r14 + NODE_STYLE_P_LEFT], 0
     mov dword [r14 + NODE_STYLE_P_RIGHT], 0
-    and dword [r14 + NODE_FLAGS], ~NFLAG_HIDDEN
+    and dword [r14 + NODE_FLAGS], ~(NFLAG_HIDDEN | NFLAG_POS_FIXED | NFLAG_POS_STICKY)
+    mov byte [r14 + NODE_GRID_COLS_OFF], 0
 
     ; 1. Inherit from parent (fg, weight, italic, align, scale, underline, display:none)
     test r13d, r13d

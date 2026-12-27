@@ -61,6 +61,7 @@ tname_label:      db "label", 0
 tname_center:     db "center", 0
 tname_link:       db "link", 0
 tname_canvas:     db "canvas", 0
+tname_svg:        db "svg", 0
 tname_unknown:    db "unknown", 0
 
 ; Tag aliases
@@ -137,7 +138,7 @@ tag_name_table:
     dq tname_code, tname_blockquote, tname_b, tname_i, tname_hr, tname_br
     dq tname_table, tname_tr, tname_th, tname_td, tname_img, tname_span
     dq tname_form, tname_input, tname_button, tname_label, tname_center, tname_link
-    dq tname_canvas, tname_unknown
+    dq tname_canvas, tname_svg, tname_unknown
 
 tag_name_lens:
     db 0, 4, 4, 5, 5, 6
@@ -147,7 +148,7 @@ tag_name_lens:
     db 4, 10, 1, 1, 2, 2
     db 5, 2, 2, 2, 3, 4
     db 4, 5, 6, 5, 6, 4
-    db 6, 7
+    db 6, 3, 7
 
 align 8
 void_extra_ptrs:
@@ -408,11 +409,11 @@ dom_tag_from_name:
     mov r12, rdi
     mov r13, rsi
 
-    ; Loop TAG_HTML (1) .. TAG_CANVAS (44)
+    ; Loop TAG_HTML (1) .. TAG_SVG (45)
     mov ebx, 1
     lea r14, [rel tag_name_table]
 .loop:
-    cmp ebx, TAG_CANVAS
+    cmp ebx, TAG_SVG
     ja .check_aliases
     lea rax, [rel tag_name_lens]
     movzx ecx, byte [rax + rbx]
@@ -1811,33 +1812,20 @@ html_parse_into:
     sub rbx, r15
     mov [rbp - HP_TNAME_LEN], rbx
 
-    ; Check for <noscript> or <svg> -> skip entire subtree cleanly!
+    ; Check for <noscript> -> skip entire subtree cleanly! (Keep inline <svg> in DOM!)
     cmp rbx, 8
-    jne .chk_svg
+    jne .create_elem
     mov rdi, [rbp - HP_TNAME_PTR]
     lea rsi, [rel s_noscript]
     mov edx, 8
     call str_casecmp
     test rax, rax
     jz .skip_noscript
-.chk_svg:
-    cmp rbx, 3
-    jne .create_elem
-    mov rdi, [rbp - HP_TNAME_PTR]
-    lea rsi, [rel s_svg]
-    mov edx, 3
-    call str_casecmp
-    test rax, rax
-    jz .skip_svg
     jmp .create_elem
 
 .skip_noscript:
     lea rsi, [rel s_end_noscript]
     mov ecx, 10
-    jmp .skip_subtree
-.skip_svg:
-    lea rsi, [rel s_end_svg]
-    mov ecx, 5
 .skip_subtree:
     ; First skip opening tag attributes to '>'; check if self-closing '/>'
     xor edx, edx                ; prev char
@@ -1908,6 +1896,15 @@ html_parse_into:
     jmp .parse_attrs
 
 .chk_body:
+    cmp ebx, TAG_SVG
+    jne .chk_body2
+    mov rdi, [rbp - HP_DOC]
+    mov rdx, [rdi + DOC_NODES_PTR]
+    mov rcx, [rbp - HP_NEW_NODE]
+    shl rcx, 7
+    or dword [rdx + rcx + NODE_FLAGS], NFLAG_IS_SVG
+    jmp .parse_attrs
+.chk_body2:
     cmp ebx, TAG_BODY
     jne .parse_attrs
     mov rdi, [rbp - HP_DOC]

@@ -7,9 +7,14 @@ extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero
 extern str_eq_ci, u64_to_dec, dec_to_i64
 extern fb_clear, fb_fill_rect, fb_fill_rect_clipped, fb_draw_rect_outline
 extern fb_fill_rounded_rect, fb_fill_rounded_rect_r, fb_draw_hline, fb_draw_text, fb_blit_image_scaled
-extern font_measure_text
+extern fb_measure_text
 extern devtools_paint
 extern canvas_find_by_node, canvas_create, canvas_get_info
+
+%define LFLAG_FIXED         0x40
+%define LFLAG_STICKY        0x80
+%define COL_FIND_MATCH      0xFFFFEB3B
+%define COL_FIND_ACTIVE     0xFFFF9800
 
 ; ============================================================================
 ; Color Palette (0xAARRGGBB)
@@ -103,16 +108,24 @@ str_f12_lbl:        db "F12"
 str_new_tab:        db "New Tab"
 str_x509_badge:     db "X.509"
 str_tls_badge:      db "TLS"
-str_brand:          db "Assemblium v0.3"
+str_brand:          db "Assemblium v0.4"
 str_kb_elf:         db " KB ELF | "
 str_us_boot:        db " us boot | "
 str_ms_boot:        db " ms boot | "
 str_mb_rss:         db " MB RSS | "
 str_tls_x509_ok:    db "TLS 1.3 (X.509 OK)"
 str_tls_unver:      db "TLS 1.3 (unverified)"
+str_tls_h2_ok:      db "TLS 1.3 (h2 ", 0xB7, " X.509 OK)"
+str_tls_h2_unver:   db "TLS 1.3 (h2 ", 0xB7, " unverified)"
+str_tls_h3_ok:      db "TLS 1.3 (h3 ", 0xB7, " X.509 OK)"
+str_tls_h3_unver:   db "TLS 1.3 (h3 ", 0xB7, " unverified)"
 str_http_loc:       db "HTTP/Local"
 str_h2_tag:         db " | h2"
 str_jit_tag:        db " | JIT"
+str_ttf_tag:        db " | TTF"
+str_sandbox_tag:    db " | sandbox"
+str_find_lbl:       db "Find: "
+str_find_zero:      db "0/0"
 
 ; Pre-formatted ordered list prefixes " 1. " .. "20. " (4 bytes each)
 ol_prefixes:
@@ -445,7 +458,7 @@ lay_emit_text_slice:
     mov rdi, r12
     mov esi, r13d
     mov edx, r15d
-    call font_measure_text
+    call fb_measure_text
     mov ecx, eax                ; pixel_w
 
     mov r8d, 20
@@ -544,7 +557,7 @@ lay_flow_text:
     lea rdi, [rel str_space]
     mov esi, 1
     mov edx, eax
-    call font_measure_text
+    call fb_measure_text
     cmp eax, 2
     jge .spw_ok
     mov eax, 4
@@ -633,7 +646,7 @@ lay_flow_text:
     mov esi, ecx
     sub esi, r9d                ; cand_len
     mov edx, [rsp]              ; flags
-    call font_measure_text
+    call fb_measure_text
     add eax, [rbx + LCTX_CUR_X]
     cmp eax, [rbx + LCTX_RIGHT_X]
     jle .word_fits
@@ -677,7 +690,7 @@ lay_flow_text:
     lea rdi, [r12 + r9]
     mov esi, eax
     mov edx, [rsp + 16]         ; flags
-    call font_measure_text
+    call fb_measure_text
     mov r8d, eax                ; measured_w
     pop rax                     ; mid
     pop rcx                     ; hi
@@ -2161,6 +2174,218 @@ lay_layout_flex:
     ret
 
 ; ============================================================================
+; Internal helper: lay_layout_grid(rbx=ctx, rdi=container_node_ptr)
+; CSS Grid container layout (display: grid + grid-template-columns + gap).
+; ============================================================================
+lay_layout_grid:
+    push rbp
+    mov rbp, rsp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 336                ; 5 pushes + ret = 48B; 336 % 16 == 0 -> aligned!
+
+    ; Locals:
+    ; [rbp-40]  = cols (i32)
+    ; [rbp-44]  = gap (i32)
+    ; [rbp-48]  = count (i32)
+    ; [rbp-52]  = orig_left (i32)
+    ; [rbp-56]  = orig_right (i32)
+    ; [rbp-60]  = col_w (i32)
+    ; [rbp-64]  = row_y (i32)
+    ; [rbp-68]  = max_row_h (i32)
+    ; [rbp-72]  = row_base_k (i32)
+    ; [rbp-328..rbp-73] = child_idx[64] (256 bytes)
+    movzx eax, byte [rdi + NODE_GRID_COLS_OFF]
+    cmp eax, 1
+    jge .cols_ok
+    mov eax, 1
+.cols_ok:
+    cmp eax, 16
+    jle .cols_cap
+    mov eax, 16
+.cols_cap:
+    mov [rbp - 40], eax
+    movzx eax, byte [rdi + NODE_STYLE_FLEX_GAP]
+    mov [rbp - 44], eax
+
+    ; Collect up to 64 visible direct children
+    xor r12d, r12d              ; count = 0
+    mov r13, [rbx + LCTX_NODES]
+    mov rax, [rbx + LCTX_DOC]
+    mov r14d, [rax + DOC_NODE_COUNT]
+    mov r15d, [rdi + NODE_FIRST_CHILD]
+.gcol_loop:
+    test r15d, r15d
+    js .gcol_done
+    cmp r15d, r14d
+    jge .gcol_done
+    cmp r12d, 64
+    jge .gcol_done
+    movsxd rcx, r15d
+    shl rcx, 7
+    lea r8, [r13 + rcx]
+    test dword [r8 + NODE_FLAGS], NFLAG_HIDDEN
+    jnz .gcol_next
+    mov eax, [r8 + NODE_TYPE]
+    cmp eax, NODE_ELEMENT
+    je .gcol_elem
+    cmp eax, NODE_TEXT
+    jne .gcol_next
+    mov rsi, [r8 + NODE_TEXT_PTR]
+    mov edx, [r8 + NODE_TEXT_LEN]
+    test rsi, rsi
+    jz .gcol_next
+    xor r9d, r9d
+.gws:
+    cmp r9d, edx
+    jge .gcol_next
+    cmp byte [rsi + r9], ' '
+    ja .gcol_add
+    inc r9d
+    jmp .gws
+.gcol_elem:
+    cmp byte [r8 + NODE_STYLE_DISPLAY], DISPLAY_NONE
+    je .gcol_next
+    mov eax, [r8 + NODE_TAG_ID]
+    cmp eax, TAG_HEAD
+    je .gcol_next
+    cmp eax, TAG_TITLE
+    je .gcol_next
+    cmp eax, TAG_STYLE
+    je .gcol_next
+    cmp eax, TAG_SCRIPT
+    je .gcol_next
+.gcol_add:
+    lea rax, [rbp - 328]
+    mov [rax + r12 * 4], r15d
+    inc r12d
+.gcol_next:
+    mov r15d, [r8 + NODE_NEXT_SIBLING]
+    jmp .gcol_loop
+
+.gcol_done:
+    mov [rbp - 48], r12d
+    test r12d, r12d
+    jle .done
+
+    mov eax, [rbx + LCTX_LEFT_X]
+    mov [rbp - 52], eax
+    mov ecx, [rbx + LCTX_RIGHT_X]
+    mov [rbp - 56], ecx
+    sub ecx, eax                ; avail_w
+    ; col_w = (avail_w - (cols - 1) * gap) / cols
+    mov eax, [rbp - 40]
+    dec eax
+    imul eax, [rbp - 44]
+    sub ecx, eax
+    cmp ecx, 24
+    jge .gn_ok
+    mov ecx, 24
+.gn_ok:
+    mov eax, ecx
+    xor edx, edx
+    div dword [rbp - 40]
+    cmp eax, 24
+    jge .gcw_ok
+    mov eax, 24
+.gcw_ok:
+    mov [rbp - 60], eax         ; col_w
+
+    mov dword [rbp - 72], 0     ; row_base_k = 0
+.grow_loop:
+    mov r14d, [rbp - 72]
+    cmp r14d, [rbp - 48]
+    jge .restore
+    test r14d, r14d
+    jz .grow_nogap
+    mov eax, [rbp - 44]
+    add [rbx + LCTX_CUR_Y], eax
+.grow_nogap:
+    mov eax, [rbx + LCTX_CUR_Y]
+    mov [rbp - 64], eax         ; row_y
+    mov dword [rbp - 68], 0     ; max_row_h = 0
+
+    xor r15d, r15d              ; c = 0..cols-1
+.gcell_loop:
+    cmp r15d, [rbp - 40]
+    jge .grow_finish
+    lea r12d, [r14d + r15d]     ; k = row_base_k + c
+    cmp r12d, [rbp - 48]
+    jge .grow_finish
+
+    ; cell_x = orig_left + c * (col_w + gap)
+    mov eax, [rbp - 60]
+    add eax, [rbp - 44]
+    imul eax, r15d
+    add eax, [rbp - 52]         ; cell_x
+    mov ecx, eax
+    add ecx, [rbp - 60]         ; cell_r
+    lea edx, [r15d + 1]
+    cmp edx, [rbp - 40]
+    jne .gcr_ok
+    mov ecx, [rbp - 56]         ; snap last column to right edge
+.gcr_ok:
+    mov [rbx + LCTX_LEFT_X], eax
+    mov [rbx + LCTX_RIGHT_X], ecx
+    mov [rbx + LCTX_CUR_X], eax
+    mov [rbx + LCTX_LINE_MAX_X], eax
+    mov edx, [rbp - 64]
+    mov [rbx + LCTX_CUR_Y], edx
+    mov dword [rbx + LCTX_LINE_H], 0
+    mov r10, [rbx + LCTX_LAY]
+    mov eax, [r10 + LAY_ITEM_COUNT]
+    mov [rbx + LCTX_LINE_START_I], eax
+    mov eax, [r10 + LAY_HIT_COUNT]
+    mov [rbx + LCTX_LINE_START_H], eax
+
+    lea rax, [rbp - 328]
+    mov edi, [rax + r12 * 4]
+    call lay_walk_node
+    xor edi, edi
+    call lay_flush_line
+
+    mov eax, [rbx + LCTX_CUR_Y]
+    sub eax, [rbp - 64]
+    cmp eax, [rbp - 68]
+    jle .gcell_next
+    mov [rbp - 68], eax
+.gcell_next:
+    inc r15d
+    jmp .gcell_loop
+
+.grow_finish:
+    mov eax, [rbp - 64]
+    add eax, [rbp - 68]
+    mov [rbx + LCTX_CUR_Y], eax
+    mov eax, [rbp - 40]
+    add [rbp - 72], eax
+    jmp .grow_loop
+
+.restore:
+    mov eax, [rbp - 52]
+    mov [rbx + LCTX_LEFT_X], eax
+    mov [rbx + LCTX_CUR_X], eax
+    mov [rbx + LCTX_LINE_MAX_X], eax
+    mov eax, [rbp - 56]
+    mov [rbx + LCTX_RIGHT_X], eax
+    mov dword [rbx + LCTX_LINE_H], 0
+    mov rax, [rbx + LCTX_LAY]
+    mov ecx, [rax + LAY_ITEM_COUNT]
+    mov [rbx + LCTX_LINE_START_I], ecx
+    mov ecx, [rax + LAY_HIT_COUNT]
+    mov [rbx + LCTX_LINE_START_H], ecx
+.done:
+    add rsp, 336
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    ret
+
+; ============================================================================
 ; Internal recursive DOM walker: lay_walk_node(rbx=ctx, edi=node_idx)
 ; ============================================================================
 lay_walk_node:
@@ -2178,7 +2403,7 @@ lay_walk_node:
     push r13
     push r14
     push r15
-    sub rsp, 128                ; saved ctx state (48B) + locals
+    sub rsp, 144                ; saved ctx state (48B) + locals + position tracking
 
     ; Saved inheritable context at [rsp..rsp+47]
     ; Locals at [rsp+48..rsp+119]:
@@ -2262,6 +2487,28 @@ lay_walk_node:
     mov dword [rsp + 108], 0    ; inline_mr
     mov dword [rsp + 112], 0    ; is_tr_row
 
+    ; Track position: fixed / sticky state
+    mov eax, [r13 + NODE_FLAGS]
+    and eax, (NFLAG_POS_FIXED | NFLAG_POS_STICKY)
+    mov [rsp + 124], eax        ; pos_flags
+    mov rcx, [rbx + LCTX_LAY]
+    mov edx, [rcx + LAY_ITEM_COUNT]
+    mov [rsp + 128], edx        ; pos_istart
+    mov edx, [rbx + LCTX_CUR_Y]
+    mov [rsp + 132], edx        ; pos_saved_y
+    test eax, NFLAG_POS_FIXED
+    jz .pos_not_fixed
+    ; Lay out position:fixed relative to viewport top (Y = 0)
+    xor edi, edi
+    call lay_flush_line
+    mov eax, [rbx + LCTX_CUR_Y]
+    mov [rsp + 132], eax        ; preserve document cur_y after flush
+    mov dword [rbx + LCTX_CUR_Y], 0
+    mov rcx, [rbx + LCTX_LAY]
+    mov edx, [rcx + LAY_ITEM_COUNT]
+    mov [rsp + 128], edx
+.pos_not_fixed:
+
     ; Apply CSS computed style overrides from DomNode
     movzx eax, byte [r13 + NODE_STYLE_FLAGS]
     test al, SFLAG_HAS_FG
@@ -2282,9 +2529,11 @@ lay_walk_node:
     mov dword [rbx + LCTX_UNDERLINE], 1
 
 .chk_flex_disp:
-    ; CSS Flexbox container (display: flex)
+    ; CSS Flexbox / Grid container (display: flex / display: grid)
     cmp byte [r13 + NODE_STYLE_DISPLAY], DISPLAY_FLEX
     je .tag_flex
+    cmp byte [r13 + NODE_STYLE_DISPLAY], DISPLAY_GRID
+    je .tag_grid
 
 .dispatch_tag:
     cmp r14d, TAG_BR
@@ -2293,6 +2542,8 @@ lay_walk_node:
     je .tag_hr
     cmp r14d, TAG_IMG
     je .tag_img
+    cmp r14d, TAG_SVG
+    je .tag_svg
     cmp r14d, TAG_CANVAS
     je .tag_canvas
     cmp r14d, TAG_INPUT
@@ -2556,6 +2807,111 @@ lay_walk_node:
 
     mov rdi, r13
     call lay_layout_flex
+    jmp .after_children
+
+    ; --- CSS Grid Container (display: grid) ---
+.tag_grid:
+    xor edi, edi
+    call lay_flush_line
+    mov dword [rsp + 60], 1
+    mov eax, [r13 + NODE_STYLE_M_TOP]
+    add [rbx + LCTX_CUR_Y], eax
+    mov eax, [r13 + NODE_STYLE_M_BOT]
+    mov [rsp + 64], eax
+
+    mov eax, [r13 + NODE_STYLE_M_LEFT]
+    mov ecx, [r13 + NODE_STYLE_M_RIGHT]
+    mov edx, [rbx + LCTX_LEFT_X]
+    add edx, eax
+    mov esi, [rbx + LCTX_RIGHT_X]
+    sub esi, ecx
+    lea edi, [edx + 64]
+    cmp edi, esi
+    jg .grid_box
+    mov [rbx + LCTX_LEFT_X], edx
+    mov [rbx + LCTX_RIGHT_X], esi
+    mov [rbx + LCTX_CUR_X], edx
+    mov [rbx + LCTX_LINE_MAX_X], edx
+
+.grid_box:
+    mov eax, [rbx + LCTX_CUR_Y]
+    mov [rsp + 56], eax
+    cmp r14d, TAG_BODY
+    je .grid_pad
+    movzx eax, byte [r13 + NODE_STYLE_FLAGS]
+    test al, (SFLAG_HAS_BG | SFLAG_HAS_BORDER)
+    jz .grid_pad
+    test al, SFLAG_HAS_BG
+    jz .grid_bdr
+    push rax
+    call lay_alloc_item
+    mov r8, rax
+    pop rax
+    test r8, r8
+    jz .grid_bdr
+    mov [rsp + 48], edx
+    mov dword [r8 + LITEM_KIND], LKIND_RECT
+    mov ecx, [rbx + LCTX_LEFT_X]
+    mov [r8 + LITEM_X], ecx
+    mov esi, [rbx + LCTX_CUR_Y]
+    mov [r8 + LITEM_Y], esi
+    mov edi, [rbx + LCTX_RIGHT_X]
+    sub edi, ecx
+    mov [r8 + LITEM_W], edi
+    mov dword [r8 + LITEM_H], 16
+    mov ecx, [r13 + NODE_STYLE_BG]
+    mov [r8 + LITEM_BG], ecx
+    movzx ecx, byte [r13 + NODE_STYLE_RADIUS]
+    test ecx, ecx
+    jz .grid_bdr
+    shl ecx, 8
+    or ecx, LFLAG_ROUNDED
+    mov [r8 + LITEM_FLAGS], ecx
+.grid_bdr:
+    test al, SFLAG_HAS_BORDER
+    jz .grid_pad
+    call lay_alloc_item
+    test rax, rax
+    jz .grid_pad
+    mov [rsp + 52], edx
+    mov dword [rax + LITEM_KIND], LKIND_RECT_OUTLINE
+    mov ecx, [rbx + LCTX_LEFT_X]
+    mov [rax + LITEM_X], ecx
+    mov esi, [rbx + LCTX_CUR_Y]
+    mov [rax + LITEM_Y], esi
+    mov edi, [rbx + LCTX_RIGHT_X]
+    sub edi, ecx
+    mov [rax + LITEM_W], edi
+    mov dword [rax + LITEM_H], 16
+    mov ecx, [r13 + NODE_STYLE_BORDER_COL]
+    mov [rax + LITEM_FG], ecx
+.grid_pad:
+    mov eax, [r13 + NODE_STYLE_P_TOP]
+    add [rbx + LCTX_CUR_Y], eax
+    mov eax, [r13 + NODE_STYLE_P_BOT]
+    mov [rsp + 68], eax
+    mov eax, [r13 + NODE_STYLE_P_LEFT]
+    mov ecx, [r13 + NODE_STYLE_P_RIGHT]
+    mov edx, [rbx + LCTX_LEFT_X]
+    add edx, eax
+    mov esi, [rbx + LCTX_RIGHT_X]
+    sub esi, ecx
+    lea edi, [edx + 64]
+    cmp edi, esi
+    jg .grid_go
+    mov [rbx + LCTX_LEFT_X], edx
+    mov [rbx + LCTX_RIGHT_X], esi
+    mov [rbx + LCTX_CUR_X], edx
+    mov [rbx + LCTX_LINE_MAX_X], edx
+.grid_go:
+    mov rax, [rbx + LCTX_LAY]
+    mov ecx, [rax + LAY_ITEM_COUNT]
+    mov [rbx + LCTX_LINE_START_I], ecx
+    mov ecx, [rax + LAY_HIT_COUNT]
+    mov [rbx + LCTX_LINE_START_H], ecx
+
+    mov rdi, r13
+    call lay_layout_grid
     jmp .after_children
 
     ; --- <h1> ---
@@ -2878,6 +3234,12 @@ lay_walk_node:
     jle .walk_children
     add dword [rbx + LCTX_CUR_X], 8
     jmp .walk_children
+
+    ; --- Inline <svg> (pre-rasterized via svg_render_dom_node into NODE_IMG_INDEX) ---
+.tag_svg:
+    cmp dword [r13 + NODE_IMG_INDEX], 0
+    jl .restore_ctx
+    ; Fall through to .tag_img to emit LKIND_IMAGE with exact aspect-ratio scaling!
 
     ; --- <img> ---
 .tag_img:
@@ -3434,7 +3796,7 @@ lay_walk_node:
     mov rdi, [rsp + 72]
     mov esi, [rsp + 80]
     xor edx, edx
-    call font_measure_text
+    call fb_measure_text
     add eax, 28
     cmp eax, 64
     jge .btn_w_ok
@@ -3718,6 +4080,34 @@ lay_walk_node:
     add [rbx + LCTX_CUR_Y], eax
 
 .restore_ctx:
+    ; Tag emitted items with LFLAG_FIXED / LFLAG_STICKY if positioned
+    mov eax, [rsp + 124]
+    test eax, eax
+    jz .pos_tag_done
+    mov ecx, LFLAG_FIXED
+    test eax, NFLAG_POS_FIXED
+    jnz .pos_mark
+    mov ecx, LFLAG_STICKY
+.pos_mark:
+    mov r8, [rbx + LCTX_LAY]
+    mov r9, [r8 + LAY_ITEMS_PTR]
+    mov edx, [rsp + 128]        ; pos_istart
+    mov esi, [r8 + LAY_ITEM_COUNT]
+.pm_loop:
+    cmp edx, esi
+    jge .pos_after_mark
+    movsxd r10, edx
+    shl r10, 6
+    or [r9 + r10 + LITEM_FLAGS], ecx
+    inc edx
+    jmp .pm_loop
+.pos_after_mark:
+    test dword [rsp + 124], NFLAG_POS_FIXED
+    jz .pos_tag_done
+    ; Restore document flow cur_y for position:fixed
+    mov eax, [rsp + 132]
+    mov [rbx + LCTX_CUR_Y], eax
+.pos_tag_done:
     lea rdi, [rbx + LCTX_LEFT_X]
     mov rsi, rsp
     mov edx, 48
@@ -3733,7 +4123,7 @@ lay_walk_node:
 
 .epilogue:
     dec dword [rbx + LCTX_DEPTH]
-    add rsp, 128
+    add rsp, 144
     pop r15
     pop r14
     pop r13
@@ -3910,7 +4300,7 @@ lay_fit_text_len:
     mov rdi, rbx
     mov esi, r14d
     mov edx, r12d
-    call font_measure_text
+    call fb_measure_text
     cmp eax, r13d
     jle .fits_all
 
@@ -3928,7 +4318,7 @@ lay_fit_text_len:
     mov rdi, rbx
     mov esi, eax
     mov edx, r12d
-    call font_measure_text
+    call fb_measure_text
     mov edx, eax
     pop rax                     ; mid
     pop rcx                     ; lo
@@ -3990,7 +4380,7 @@ lay_tail_fit_text:
     mov rdi, rbx
     mov esi, r12d
     mov edx, r13d
-    call font_measure_text
+    call fb_measure_text
     cmp eax, r14d
     jle .tf_all
 
@@ -4012,7 +4402,7 @@ lay_tail_fit_text:
     mov esi, r12d
     sub esi, eax
     mov edx, r13d
-    call font_measure_text
+    call fb_measure_text
     mov edx, eax
     pop rax                     ; mid
     pop r8                      ; best_start
@@ -4077,8 +4467,60 @@ chrome_tab_width:
     ret
 
 ; ============================================================================
+; Internal helper: lay_find_ci(rdi=hay, esi=hay_len, rdx=needle, ecx=nlen, r8d=start) -> eax
+; Case-insensitive substring search starting at offset r8d. Returns offset or -1.
+; ============================================================================
+lay_find_ci:
+    test rdi, rdi
+    jz .miss
+    test rdx, rdx
+    jz .miss
+    test ecx, ecx
+    jle .miss
+    mov r9d, esi
+    sub r9d, ecx                ; max_pos = hay_len - nlen
+    cmp r8d, r9d
+    jg .miss
+.outer:
+    cmp r8d, r9d
+    jg .miss
+    xor r10d, r10d              ; j = 0
+.inner:
+    cmp r10d, ecx
+    jge .hit
+    lea eax, [r8d + r10d]
+    movzx eax, byte [rdi + rax]
+    movzx r11d, byte [rdx + r10]
+    cmp al, 'A'
+    jb .a_ok
+    cmp al, 'Z'
+    ja .a_ok
+    add al, 32
+.a_ok:
+    cmp r11b, 'A'
+    jb .b_ok
+    cmp r11b, 'Z'
+    ja .b_ok
+    add r11b, 32
+.b_ok:
+    cmp al, r11b
+    jne .next_pos
+    inc r10d
+    jmp .inner
+.next_pos:
+    inc r8d
+    jmp .outer
+.hit:
+    mov eax, r8d
+    ret
+.miss:
+    mov eax, -1
+    ret
+
+; ============================================================================
 ; layout_paint(rdi=state_ptr, rsi=draw_chrome)
-; Paints page background, clipped LayoutItems, scrollbar, Multi-Tab Chrome,
+; Paints page background, clipped LayoutItems (2-pass: scrolled + fixed/sticky),
+; Ctrl+F match highlights + Find Bar, scrollbar, Multi-Tab Chrome,
 ; Split-Pane F12 DevTools drawer, and Bottom Live Telemetry HUD.
 ; ============================================================================
 layout_paint:
@@ -4089,7 +4531,7 @@ layout_paint:
     push r13
     push r14
     push r15
-    sub rsp, 376                ; 6 pushes + ret + 376 = 432 (16-byte aligned!)
+    sub rsp, 424                ; 6 pushes + ret + 424 = 480 (16-byte aligned!)
 
     ; Locals:
     ; [rbp - 48]  = state_ptr
@@ -4104,7 +4546,14 @@ layout_paint:
     ; [rbp - 96]  = tab_w (i32)
     ; [rbp - 100] = tab_idx (i32)
     ; [rbp - 104] = tab_x (i32)
+    ; [rbp - 108] = paint_pass (0=normal, 1=fixed/sticky overlay)
+    ; [rbp - 112] = find_match_cursor (running match index across LKIND_TEXT)
+    ; [rbp - 116] = find_active_flag (1 if BS_FIND_OPEN && BS_FIND_LEN > 0)
+    ; [rbp - 120] = tmp_item_flags
+    ; [rbp - 124] = tmp_screen_y
+    ; [rbp - 128] = tmp_search_off
     ; [rbp - 384] = telem_buf[256]
+    ; [rbp - 432] = find_cnt_buf[32]
     mov [rbp - 48], rdi
     mov [rbp - 56], esi
     mov rbx, rdi                ; BrowserState*
@@ -4147,32 +4596,147 @@ layout_paint:
     mov rdi, r12
     call fb_clear
 
-    ; Iterate over all LayoutItems
+    ; Ctrl+F pre-pass: count total matches across all LKIND_TEXT items
+    mov dword [rbp - 116], 0
+    mov dword [rbp - 112], 0
+    cmp dword [rbx + BS_FIND_OPEN], 0
+    je .start_passes
+    cmp dword [rbx + BS_FIND_LEN], 0
+    jle .find_zero_cnt
+    mov dword [rbp - 116], 1
+    mov r13, [rbx + BS_LAYOUT + LAY_ITEMS_PTR]
+    test r13, r13
+    jz .find_zero_cnt
+    xor r14d, r14d              ; i = 0
+    mov r15d, [rbx + BS_LAYOUT + LAY_ITEM_COUNT]
+    xor ecx, ecx                ; total_matches = 0
+.fcnt_item:
+    cmp r14d, r15d
+    jge .fcnt_done
+    mov rax, r14
+    shl rax, 6
+    lea r9, [r13 + rax]
+    cmp dword [r9 + LITEM_KIND], LKIND_TEXT
+    jne .fcnt_next
+    xor r8d, r8d                ; off = 0
+.fcnt_sub:
+    push rcx
+    push r9
+    mov rdi, [r9 + LITEM_PTR]
+    mov esi, [r9 + LITEM_LEN]
+    lea rdx, [rbx + BS_FIND_BUF]
+    mov ecx, [rbx + BS_FIND_LEN]
+    call lay_find_ci
+    pop r9
+    pop rcx
+    test eax, eax
+    js .fcnt_next
+    inc ecx
+    mov r8d, eax
+    add r8d, [rbx + BS_FIND_LEN]
+    jmp .fcnt_sub
+.fcnt_next:
+    inc r14d
+    jmp .fcnt_item
+.fcnt_done:
+    mov [rbx + BS_FIND_MATCH_CNT], ecx
+    test ecx, ecx
+    jz .find_clamp0
+    mov eax, [rbx + BS_FIND_MATCH_IDX]
+    test eax, eax
+    js .find_clamp0
+    cmp eax, ecx
+    jl .start_passes
+    xor edx, edx
+    div ecx
+    mov [rbx + BS_FIND_MATCH_IDX], edx
+    jmp .start_passes
+.find_zero_cnt:
+    mov dword [rbx + BS_FIND_MATCH_CNT], 0
+.find_clamp0:
+    mov dword [rbx + BS_FIND_MATCH_IDX], 0
+
+.start_passes:
+    ; Iterate over all LayoutItems in 2 passes: pass 0 = normal, pass 1 = fixed/sticky overlay
     mov r13, [rbx + BS_LAYOUT + LAY_ITEMS_PTR]
     test r13, r13
     jz .after_items
+    mov dword [rbp - 108], 0    ; paint_pass = 0
+
+.pass_loop:
     xor r14d, r14d              ; i = 0
     mov r15d, [rbx + BS_LAYOUT + LAY_ITEM_COUNT]
 
 .item_loop:
     cmp r14d, r15d
-    jge .after_items
+    jge .pass_next
     mov rax, r14
     shl rax, 6
     lea rcx, [r13 + rax]        ; LayoutItem*
 
-    ; screen_y = LITEM_Y - BS_SCROLL_Y + vp_y0
+    ; Filter by pass (pass 0: non-positioned; pass 1: fixed or sticky)
+    mov eax, [rcx + LITEM_FLAGS]
+    and eax, (LFLAG_FIXED | LFLAG_STICKY)
+    cmp dword [rbp - 108], 0
+    jne .pass1_chk
+    test eax, eax
+    jnz .next_item
+    ; Normal scrolled screen_y = LITEM_Y - BS_SCROLL_Y + vp_y0
     mov edx, [rcx + LITEM_Y]
     sub edx, [rbx + BS_SCROLL_Y]
     add edx, [rbp - 60]
+    jmp .cull_item
+.pass1_chk:
+    test eax, eax
+    jz .next_item
+    test eax, LFLAG_FIXED
+    jz .sticky_y
+    ; position:fixed -> pinned to viewport top (no scroll subtraction!)
+    mov edx, [rcx + LITEM_Y]
+    add edx, [rbp - 60]
+    jmp .cull_item
+.sticky_y:
+    ; position:sticky -> max(vp_y0, LITEM_Y - scroll_y + vp_y0)
+    mov edx, [rcx + LITEM_Y]
+    sub edx, [rbx + BS_SCROLL_Y]
+    add edx, [rbp - 60]
+    cmp edx, [rbp - 60]
+    jge .cull_item
+    mov edx, [rbp - 60]
 
+.cull_item:
     ; Cull items completely outside [vp_y0, vp_y1)
     mov eax, edx
     add eax, [rcx + LITEM_H]
     cmp eax, [rbp - 60]
-    jle .next_item
+    jle .culled_item
     cmp edx, [rbp - 64]
-    jge .next_item
+    jge .culled_item
+    jmp .dispatch_paint
+
+.culled_item:
+    ; Keep Ctrl+F global match_cursor in sync for off-screen LKIND_TEXT items!
+    cmp dword [rbp - 116], 0
+    je .next_item
+    cmp dword [rcx + LITEM_KIND], LKIND_TEXT
+    jne .next_item
+    xor r8d, r8d
+.cull_fcnt:
+    push rcx
+    mov rdi, [rcx + LITEM_PTR]
+    mov esi, [rcx + LITEM_LEN]
+    lea rdx, [rbx + BS_FIND_BUF]
+    mov ecx, [rbx + BS_FIND_LEN]
+    call lay_find_ci
+    pop rcx
+    test eax, eax
+    js .next_item
+    inc dword [rbp - 112]
+    mov r8d, eax
+    add r8d, [rbx + BS_FIND_LEN]
+    jmp .cull_fcnt
+
+.dispatch_paint:
 
     mov eax, [rcx + LITEM_KIND]
     cmp eax, LKIND_RECT
@@ -4246,12 +4810,93 @@ layout_paint:
     jmp .next_item
 
 .paint_text:
+    ; If Ctrl+F active, highlight every matching substring behind the text
+    cmp dword [rbp - 116], 0
+    je .pt_draw_txt
+    mov [rbp - 124], edx        ; save screen_y
+    mov eax, [rcx + LITEM_FLAGS]
+    and eax, 0x3F               ; strip LFLAG_FIXED/STICKY for font measure
+    mov [rbp - 120], eax        ; save text_flags
+    mov dword [rbp - 128], 0    ; search_off = 0
+.pt_find_loop:
+    push rcx
+    mov rdi, [rcx + LITEM_PTR]
+    mov esi, [rcx + LITEM_LEN]
+    lea rdx, [rbx + BS_FIND_BUF]
+    mov ecx, [rbx + BS_FIND_LEN]
+    mov r8d, [rbp - 128]
+    call lay_find_ci
+    pop rcx
+    test eax, eax
+    js .pt_find_done
+
+    ; Measure prefix_w = fb_measure_text(ptr, m_off, flags)
+    push rcx
+    push rax                    ; m_off
+    mov rdi, [rcx + LITEM_PTR]
+    mov esi, eax
+    mov edx, [rbp - 120]
+    call fb_measure_text
+    mov r10d, eax               ; prefix_w
+    pop rax                     ; m_off
+    pop rcx
+
+    ; Measure match_w = fb_measure_text(ptr + m_off, q_len, flags)
+    push rcx
+    push rax                    ; m_off
+    push r10                    ; prefix_w
+    sub rsp, 8
+    mov rdi, [rcx + LITEM_PTR]
+    add rdi, rax
+    mov esi, [rbx + BS_FIND_LEN]
+    mov edx, [rbp - 120]
+    call fb_measure_text
+    mov r11d, eax               ; match_w
+    add rsp, 8
+    pop r10
+    pop rax
+    pop rcx
+
+    ; Choose bright orange for active match, bright yellow for all other matches
+    mov r9d, COL_FIND_MATCH
+    mov edx, [rbp - 112]
+    cmp edx, [rbx + BS_FIND_MATCH_IDX]
+    jne .pt_hl_col
+    mov r9d, COL_FIND_ACTIVE
+.pt_hl_col:
+    inc dword [rbp - 112]
+    ; Advance search_off past this match
+    add eax, [rbx + BS_FIND_LEN]
+    mov [rbp - 128], eax
+
+    ; Draw clipped highlight rectangle behind matched substring
+    push rcx
+    sub rsp, 8
+    mov rdi, r12
+    mov esi, [rcx + LITEM_X]
+    add esi, r10d               ; hx
+    mov edx, [rbp - 124]        ; hy = screen_y
+    mov r8d, [rcx + LITEM_H]    ; hh
+    mov ecx, r11d               ; hw
+    mov eax, [rbp - 64]
+    push rax                    ; clip_y1
+    mov eax, [rbp - 60]
+    push rax                    ; clip_y0
+    call fb_fill_rect_clipped
+    add rsp, 16
+    add rsp, 8
+    pop rcx
+    jmp .pt_find_loop
+
+.pt_find_done:
+    mov edx, [rbp - 124]        ; restore screen_y
+.pt_draw_txt:
     mov rdi, r12
     mov esi, [rcx + LITEM_X]
     mov r8d, [rcx + LITEM_LEN]
     mov r9d, [rcx + LITEM_FG]
     mov eax, [rcx + LITEM_FLAGS]
-    and eax, 0xFF
+    and eax, 0x3F
     mov rcx, [rcx + LITEM_PTR]
     sub rsp, 16
     mov [rsp], rax
@@ -4466,7 +5111,7 @@ layout_paint:
     mov rdi, rsi
     mov esi, r8d
     xor edx, edx
-    call font_measure_text
+    call fb_measure_text
     mov r11d, eax               ; cursor_px
     pop r8
     pop rsi
@@ -4580,7 +5225,7 @@ layout_paint:
     mov rdi, [rcx + LITEM_PTR]
     mov esi, [rcx + LITEM_LEN]
     xor edx, edx
-    call font_measure_text
+    call fb_measure_text
     mov rcx, [rsp + 8]
     mov edx, [rsp]
     mov esi, [rcx + LITEM_W]
@@ -4606,7 +5251,146 @@ layout_paint:
     inc r14d
     jmp .item_loop
 
+.pass_next:
+    inc dword [rbp - 108]
+    cmp dword [rbp - 108], 2
+    jl .pass_loop
+
 .after_items:
+    ; ------------------------------------------------------------------------
+    ; Floating Ctrl+F Find Bar (top-right of viewport when BS_FIND_OPEN != 0)
+    ; ------------------------------------------------------------------------
+    cmp dword [rbx + BS_FIND_OPEN], 0
+    je .after_find_bar
+    mov r13d, [r12 + FB_WIDTH]
+    sub r13d, 338               ; bar_x = FB_WIDTH - 320 - 18
+    cmp r13d, 12
+    jge .fbx_ok
+    mov r13d, 12
+.fbx_ok:
+    mov r14d, [rbp - 60]
+    add r14d, 10                ; bar_y = vp_y0 + 10
+
+    ; Outer accent border pill (322 x 36, r=9)
+    mov rdi, r12
+    lea esi, [r13d - 1]
+    lea edx, [r14d - 1]
+    mov ecx, 322
+    mov r8d, 36
+    mov r9d, COL_CHROME_ACCENT
+    sub rsp, 16
+    mov qword [rsp], 9
+    call fb_fill_rounded_rect_r
+    add rsp, 16
+
+    ; Inner dark pill (320 x 34, r=8)
+    mov rdi, r12
+    mov esi, r13d
+    mov edx, r14d
+    mov ecx, 320
+    mov r8d, 34
+    mov r9d, COL_CHROME_TOP_BG
+    sub rsp, 16
+    mov qword [rsp], 8
+    call fb_fill_rounded_rect_r
+    add rsp, 16
+
+    ; Draw "Find: " label
+    mov rdi, r12
+    lea esi, [r13d + 12]
+    lea edx, [r14d + 9]
+    lea rcx, [rel str_find_lbl]
+    mov r8d, 6
+    mov r9d, COL_CHROME_MUTED
+    sub rsp, 16
+    mov qword [rsp], 0
+    call fb_draw_text
+    add rsp, 16
+
+    ; Format match count "<idx+1>/<cnt>" or "0/0" into [rbp - 432]
+    lea r15, [rbp - 432]
+    cmp dword [rbx + BS_FIND_MATCH_CNT], 0
+    jg .fmt_find_nz
+    mov dword [r15], '0/0'
+    mov ecx, 3
+    jmp .draw_find_cnt
+.fmt_find_nz:
+    mov eax, [rbx + BS_FIND_MATCH_IDX]
+    inc eax
+    mov edi, eax
+    mov rsi, r15
+    call u64_to_dec
+    mov rcx, rax
+    mov byte [r15 + rcx], '/'
+    inc rcx
+    push rcx
+    mov edi, [rbx + BS_FIND_MATCH_CNT]
+    lea rsi, [r15 + rcx]
+    call u64_to_dec
+    pop rcx
+    add rcx, rax
+.draw_find_cnt:
+    push rcx
+    mov rdi, r15
+    mov esi, ecx
+    xor edx, edx
+    call fb_measure_text
+    pop rcx
+    mov esi, r13d
+    add esi, 308
+    sub esi, eax                ; right-aligned x inside bar
+    mov rdi, r12
+    lea edx, [r14d + 9]
+    mov r8d, ecx
+    mov rcx, r15
+    mov r9d, COL_CHROME_ACCENT
+    cmp dword [rbx + BS_FIND_MATCH_CNT], 0
+    jg .fc_col_ok
+    mov r9d, COL_CHROME_MUTED
+.fc_col_ok:
+    sub rsp, 16
+    mov qword [rsp], 0
+    call fb_draw_text
+    add rsp, 16
+
+    ; Draw query string (tail-fitted to 180px) + blue caret
+    xor r15d, r15d              ; query_w = 0
+    mov eax, [rbx + BS_FIND_LEN]
+    test eax, eax
+    jle .find_caret
+    lea rdi, [rbx + BS_FIND_BUF]
+    mov esi, eax
+    xor edx, edx
+    mov ecx, 180
+    lea r8, [rbp - 84]
+    call lay_tail_fit_text
+    test eax, eax
+    jle .find_caret
+    mov r8d, eax                ; vis_len
+    lea rcx, [rbx + BS_FIND_BUF]
+    mov eax, [rbp - 84]
+    add rcx, rax
+    mov rdi, r12
+    lea esi, [r13d + 54]
+    lea edx, [r14d + 9]
+    mov r9d, COL_CHROME_TEXT
+    sub rsp, 16
+    mov qword [rsp], 0
+    call fb_draw_text
+    add rsp, 16
+    mov r15d, eax               ; exact drawn width
+
+.find_caret:
+    mov rdi, r12
+    lea esi, [r13d + 55]
+    add esi, r15d
+    lea edx, [r14d + 8]
+    mov ecx, 2
+    mov r8d, 18
+    mov r9d, COL_CHROME_ACCENT
+    call fb_fill_rect
+
+.after_find_bar:
     ; ------------------------------------------------------------------------
     ; Vertical Scrollbar (if LAY_CONTENT_H > vp_h)
     ; ------------------------------------------------------------------------
@@ -5042,7 +5826,7 @@ layout_paint:
     mov rdi, r12
     mov esi, 92
     mov edx, 41
-    mov ecx, 48
+    mov ecx, 56
     mov r8d, 22
     mov r9d, COL_CHROME_TLS_BG
     sub rsp, 16
@@ -5059,7 +5843,7 @@ layout_paint:
     mov qword [rsp], LFLAG_BOLD
     call fb_draw_text
     add rsp, 16
-    mov r14d, 148
+    mov r14d, 158
     jmp .url_text
 
 .tls_unver_badge:
@@ -5132,7 +5916,7 @@ layout_paint:
     mov rdi, rsi
     mov esi, r8d
     xor edx, edx
-    call font_measure_text
+    call fb_measure_text
     mov r15d, eax               ; cursor_px
     pop r8
     pop rsi
@@ -5184,7 +5968,7 @@ layout_paint:
     lea rdi, [rel str_f12_lbl]
     mov esi, 3
     mov edx, LFLAG_BOLD
-    call font_measure_text
+    call fb_measure_text
     mov esi, 52
     sub esi, eax
     sar esi, 1
@@ -5280,44 +6064,85 @@ layout_paint:
     mov edx, 10
     call append_bytes
 
-    ; 4) TLS / X.509 / HTTP status
+    ; 4) TLS / HTTP/3 / HTTP/2 / X.509 / HTTP status
     cmp dword [rbx + BS_USED_TLS], 0
     je .t_http
+    cmp dword [rbx + BS_USED_H3], 0
+    jne .t_tls_h3
+    cmp dword [rbx + BS_USED_H2], 0
+    jne .t_tls_h2
     cmp dword [rbx + BS_CERT_VERIFIED], 0
     je .t_tls_unver
     lea rdi, [rbp - 80]
     lea rsi, [rel str_tls_x509_ok]
     mov edx, 18
     call append_bytes
-    jmp .t_h2
+    jmp .t_jit
 .t_tls_unver:
     lea rdi, [rbp - 80]
     lea rsi, [rel str_tls_unver]
     mov edx, 20
     call append_bytes
-    jmp .t_h2
+    jmp .t_jit
+.t_tls_h3:
+    cmp dword [rbx + BS_CERT_VERIFIED], 0
+    je .t_tls_h3_u
+    lea rdi, [rbp - 80]
+    lea rsi, [rel str_tls_h3_ok]
+    mov edx, 23
+    call append_bytes
+    jmp .t_jit
+.t_tls_h3_u:
+    lea rdi, [rbp - 80]
+    lea rsi, [rel str_tls_h3_unver]
+    mov edx, 25
+    call append_bytes
+    jmp .t_jit
+.t_tls_h2:
+    cmp dword [rbx + BS_CERT_VERIFIED], 0
+    je .t_tls_h2_u
+    lea rdi, [rbp - 80]
+    lea rsi, [rel str_tls_h2_ok]
+    mov edx, 23
+    call append_bytes
+    jmp .t_jit
+.t_tls_h2_u:
+    lea rdi, [rbp - 80]
+    lea rsi, [rel str_tls_h2_unver]
+    mov edx, 25
+    call append_bytes
+    jmp .t_jit
 .t_http:
     lea rdi, [rbp - 80]
     lea rsi, [rel str_http_loc]
     mov edx, 10
     call append_bytes
 
-.t_h2:
-    ; 5) Optional " | h2"
-    cmp dword [rbx + BS_USED_H2], 0
-    je .t_jit
-    lea rdi, [rbp - 80]
-    lea rsi, [rel str_h2_tag]
-    mov edx, 5
-    call append_bytes
-
 .t_jit:
-    ; 6) Optional " | JIT"
+    ; 5) Optional " | JIT"
     cmp dword [rbx + BS_JIT_USED], 0
-    je .t_measure
+    je .t_ttf
     lea rdi, [rbp - 80]
     lea rsi, [rel str_jit_tag]
     mov edx, 6
+    call append_bytes
+
+.t_ttf:
+    ; 6) Optional " | TTF"
+    cmp dword [rbx + BS_TTF_ACTIVE], 0
+    je .t_sandbox
+    lea rdi, [rbp - 80]
+    lea rsi, [rel str_ttf_tag]
+    mov edx, 6
+    call append_bytes
+
+.t_sandbox:
+    ; 7) Optional " | sandbox"
+    cmp dword [rbx + BS_SANDBOX_ACTIVE], 0
+    je .t_measure
+    lea rdi, [rbp - 80]
+    lea rsi, [rel str_sandbox_tag]
+    mov edx, 10
     call append_bytes
 
 .t_measure:
@@ -5328,7 +6153,7 @@ layout_paint:
     lea rdi, [rbp - 384]
     mov esi, r14d
     xor edx, edx
-    call font_measure_text
+    call fb_measure_text
     mov r15d, [r12 + FB_WIDTH]
     sub r15d, eax
     sub r15d, 12                ; telem_x
@@ -5387,7 +6212,7 @@ layout_paint:
     lea rdi, [rel str_brand]
     mov esi, 15
     mov edx, LFLAG_BOLD
-    call font_measure_text
+    call fb_measure_text
     add eax, 14                 ; gap after brand
     sub r14d, eax
     cmp r14d, 16
@@ -5459,7 +6284,7 @@ layout_paint:
     add rsp, 16
 
 .done:
-    add rsp, 376
+    add rsp, 424
     pop r15
     pop r14
     pop r13

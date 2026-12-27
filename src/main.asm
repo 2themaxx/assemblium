@@ -1,5 +1,6 @@
-; src/main.asm - Assemblium v0.3 Entry Point, CLI, --mcp, assemblium://about,
-;                Multi-Tab Chrome, F12 DevTools, 60 FPS rAF Loop & H2 Multiplexing
+; src/main.asm - Assemblium v0.4 Entry Point, CLI, --mcp, --pdf, --audio-out,
+;                --sandbox (seccomp-bpf), assemblium://about, Multi-Tab Chrome,
+;                Ctrl+F Find Bar, F12 DevTools (5 tabs), 60 FPS rAF & HTTP/3
 ; Pure x86-64 Linux Assembly (authored directly in NASM, zero libc)
 
 %include "syscall.inc"
@@ -7,21 +8,29 @@
 
 extern sys_openat, sys_close, sys_write_all, sys_exit
 extern sys_now_us, sys_get_rss_kb, sys_get_self_size, sys_stat
+extern sys_install_seccomp_sandbox, sys_test_seccomp_violation, g_sys_sandbox_active
+extern threads_init, threads_shutdown, threads_get_count
 extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero
 extern str_len, str_cmp, str_ncmp, str_casecmp, str_eq_ci
 extern u64_to_dec, dec_to_i64, url_parse, url_resolve, url_encode
 extern print_str, print_cstr, print_u64
 
 extern g_tls_insecure
-extern http_fetch, http_fetch_batch_same_origin, http_response_free
+extern http_fetch, http_fetch_batch_same_origin, http_response_free, http_set_prefer_h3
 extern dom_init, dom_reset, dom_free, html_parse, dom_get_attr
 extern css_apply_document, css_parse_external_sheet
 extern js_vm_init, js_vm_free, js_run_scripts, js_trigger_click, js_vm_get_jit_used
 extern js_has_raf, js_tick_timers, js_dispatch_key
-extern js_jit_bench
+extern js_jit_bench, js_jit_reset_wasm
 extern cli_render_markdown, cli_render_text, cli_render_links
 extern png_decode, png_encode, jpeg_decode
+extern gif_decode, gif_tick_animations, gif_reset_animations
+extern svg_decode_xml, svg_render_dom_node
+extern ttf_init, ttf_is_active
 extern canvas_reset_all
+extern webgl_reset
+extern audio_reset, audio_write_wav
+extern pdf_export_file
 extern fb_init, fb_resize, fb_free
 extern layout_init, layout_free, layout_build, layout_paint, layout_hit_test
 extern devtools_handle_click, devtools_handle_key
@@ -33,7 +42,7 @@ extern mcp_serve_loop
 
 section .rodata
 str_version:
-    db "Assemblium 0.3.0 (Linux x86-64, pure NASM assembly, 0 shared libraries)", 10, 0
+    db "Assemblium 0.4.0 (Linux x86-64, pure NASM assembly, 0 shared libraries)", 10, 0
 str_usage:
     db "Usage: assemblium [OPTIONS] [URL]", 10
     db "Options:", 10
@@ -43,13 +52,21 @@ str_usage:
     db "  --markdown                    Output page as Markdown (headless)", 10
     db "  --text                        Output page as plain text (headless)", 10
     db "  --links                       Output extracted links (headless)", 10
-    db "  --stats                       Output fetch/TLS/HTTP2/memory telemetry", 10
+    db "  --stats                       Output fetch/TLS/HTTP3/HTTP2/memory telemetry", 10
     db "  --screenshot <file.png>       Render software framebuffer to PNG", 10
+    db "  --pdf <file.pdf>              Export laid-out page to PDF 1.4", 10
+    db "  --audio-out <file.wav>        Export Web Audio DSP synthesis to 16-bit PCM WAV", 10
+    db "  --font <file.ttf>             Load TrueType vector font (pure-ASM rasterizer)", 10
     db "  --width <px>                  Viewport width (default 1280)", 10
     db "  --height <px>                 Viewport height (default 800)", 10
+    db "  --http3                       Prefer HTTP/3 over QUIC v1 (default: auto)", 10
+    db "  --no-http3                    Disable HTTP/3 QUIC v1, use HTTP/2 or HTTP/1.1", 10
+    db "  --sandbox                     Install strict 30-syscall seccomp-bpf filter", 10
     db "  --insecure                    Disable X.509 cert verification (opt-in)", 10
     db "  --js-bench                    Benchmark pure-ASM JS interpreter vs x86-64 JIT", 10
     db "  --devtools                    Open GUI with F12 DevTools drawer active", 10
+    db "  --devtools-tab <0..4>         Initial DevTools tab (0=Elem 1=Net 2=Con 3=JIT 4=Sys)", 10
+    db "  --find <query>                Open Ctrl+F Find Bar with query", 10
     db "  --mcp                         Run stdio Model Context Protocol (MCP) server", 10
     db "  --remote-debugging-port=<N>   Start CDP WebSocket server on 127.0.0.1:N", 10, 0
 
@@ -61,11 +78,20 @@ opt_text:       db "--text", 0
 opt_links:      db "--links", 0
 opt_stats:      db "--stats", 0
 opt_screenshot: db "--screenshot", 0
+opt_pdf:        db "--pdf", 0
+opt_audio_out:  db "--audio-out", 0
+opt_font:       db "--font", 0
 opt_width:      db "--width", 0
 opt_height:     db "--height", 0
+opt_http3:      db "--http3", 0
+opt_no_http3:   db "--no-http3", 0
+opt_sandbox:    db "--sandbox", 0
+opt_sec_test:   db "--test-seccomp-violation", 0
 opt_insecure:   db "--insecure", 0
 opt_js_bench:   db "--js-bench", 0
 opt_devtools:   db "--devtools", 0
+opt_dt_tab:     db "--devtools-tab", 0
+opt_find:       db "--find", 0
 opt_mcp:        db "--mcp", 0
 opt_cdp_eq:     db "--remote-debugging-port=", 0
 opt_cdp:        db "--remote-debugging-port", 0
@@ -74,6 +100,9 @@ str_err_fetch:  db "assemblium: failed to fetch URL (TLS/X.509 or network error)
 str_err_x11:    db "assemblium: failed to connect to X11 display (use --headless for CLI)", 10, 0
 str_err_cdp:    db "assemblium: failed to bind CDP port on 127.0.0.1", 10, 0
 str_err_png:    db "assemblium: failed to write screenshot PNG", 10, 0
+str_err_pdf:    db "assemblium: failed to write PDF 1.4 file", 10, 0
+str_err_wav:    db "assemblium: failed to write WAV audio file", 10, 0
+str_err_sbx:    db "assemblium: failed to install seccomp-bpf sandbox", 10, 0
 str_cdp_ready:  db "DevTools listening on ws://127.0.0.1:", 0
 str_cdp_tail:   db "/devtools/page/1", 10, 0
 
@@ -90,10 +119,11 @@ str_bench_neq:  db "NO)", 10, 0
 str_stats_url:  db "URL:      ", 0
 str_stats_st:   db "Status:   ", 0
 str_stats_proto:db "Protocol: ", 0
+str_proto_h3:   db "HTTP/3 (QUIC v1 over UDP + QPACK + AES-NI)", 10, 0
 str_proto_h2:   db "HTTP/2 (h2 multiplexed)", 10, 0
 str_proto_h1:   db "HTTP/1.1", 10, 0
 str_stats_tls:  db "TLS 1.3:  ", 0
-str_stats_yes:  db "yes (pure ASM X25519 + ChaCha20-Poly1305)", 10, 0
+str_stats_yes:  db "yes (pure ASM X25519 + AES-128-GCM / ChaCha20-Poly1305)", 10, 0
 str_stats_no:   db "no", 10, 0
 str_stats_x509: db "X.509:    ", 0
 str_x509_ok:    db "verified (host CA store, fail-closed)", 10, 0
@@ -107,6 +137,14 @@ str_stats_rss:  db "Peak RSS: ", 0
 str_stats_kb:   db " KB", 10, 0
 str_stats_nodes:db "DOM:      ", 0
 str_stats_ncnt: db " nodes", 10, 0
+str_stats_ttf:  db "Font:     ", 0
+str_ttf_yes:    db "TrueType (.ttf) Bezier AA (pure ASM, 0 FreeType)", 10, 0
+str_ttf_no:     db "Embedded bitmap AA fallback", 10, 0
+str_stats_thr:  db "Threads:  ", 0
+str_thr_sfx:    db " raw clone+futex workers (0 libpthread)", 10, 0
+str_stats_sbx:  db "Sandbox:  ", 0
+str_sbx_yes:    db "seccomp-bpf ACTIVE (30-syscall allowlist)", 10, 0
+str_sbx_no:     db "inactive (pass --sandbox to enable)", 10, 0
 str_nl:         db 10, 0
 
 attr_href:      db "href"
@@ -123,59 +161,62 @@ str_post:       db "post"
 str_https_pre:  db "https://"
 str_file_pre:   db "file://"
 str_about_url:  db "assemblium://about", 0
-str_console_wel:db "Assemblium v0.3 JS Console (ASM Interpreter + W^X x86-64 JIT + WASM)", 10, 0
+str_console_wel:db "Assemblium v0.4 JS Console (ASM + W^X x86-64 JS/WASM JIT + WebGL + Audio)", 10, 0
 str_err_html_1: db "<html><body style='background:#fff;color:#1f2328;padding:32px'><h1>Connection / TLS Error</h1><p>Assemblium could not load: <b>", 0
 str_err_html_2: db "</b></p><p>Possible cause: TLS X.509 certificate verification failed (fail-closed), DNS error, or network unreachable.</p></body></html>", 0
 
-; Built-in assemblium://about page template (split for dynamic ELF size & CPUID SIMD)
+; Built-in assemblium://about v0.4 page template
 about_html_p1:
     db "<!DOCTYPE html><html><head><title>assemblium://about</title><style>"
-    db "body{background-color:#0d1117;color:#e6edf3;margin:18px;padding:12px;}"
-    db ".hero{background-color:#161b22;border-color:#30363d;border-radius:12px;padding:20px;margin-bottom:14px;}"
-    db ".row{display:flex;flex-direction:row;gap:14px;margin-bottom:14px;}"
-    db ".card{background-color:#161b22;border-color:#30363d;border-radius:10px;padding:14px;flex-grow:1;}"
-    db ".pill{background-color:#1f6feb;color:#ffffff;padding:6px;border-radius:6px;font-weight:bold;}"
+    db "body{background-color:#0d1117;color:#e6edf3;margin:16px;padding:10px;}"
+    db ".hero{background-color:#161b22;border-color:#30363d;border-radius:12px;padding:18px;margin-bottom:12px;}"
+    db ".grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px;}"
+    db ".card{background-color:#161b22;border-color:#30363d;border-radius:10px;padding:13px;}"
     db ".ok{color:#7ee787;font-weight:bold;}"
+    db ".cy{color:#79c0ff;font-weight:bold;}"
     db ".dim{color:#8b949e;}"
     db "a{color:#58a6ff;}"
     db "</style></head><body>"
     db "<div class='hero'><center>"
-    db "<h1>Assemblium v0.3</h1>"
+    db "<h1>Assemblium v0.4 &mdash; Extreme Edition</h1>"
     db "<p class='dim'>Pure x86-64 NASM Assembly Web Browser &mdash; Zero C/Rust, Zero libc, Zero Shared Libraries</p>"
     db "<p class='ok'>Static ELF: ", 0
 about_html_p2:
     db " KB (", 0
 about_html_p3:
-    db " bytes) &middot; 0 Shared Libraries &middot; CPU SIMD: ", 0
+    db " bytes) &middot; 0 Shared Libraries &middot; CPU: ", 0
+about_html_simd_full: db "SSE2 + AVX2 + AES-NI + PCLMULQDQ", 0
 about_html_simd_avx2: db "SSE2 + AVX2", 0
 about_html_simd_sse2: db "SSE2", 0
-about_html_p4:
-    db "</p></center></div>"
-    db "<div class='row'>"
+about_html_p3b:
+    db " &middot; Threads: ", 0
+about_html_p3c:
+    db " raw clone+futex</p></center></div>"
+    db "<div class='grid'>"
     db "<div class='card'><h2>Networking &amp; Security</h2>"
-    db "<p><span class='ok'>TLS 1.3:</span> X25519 + SSE2 ChaCha20-Poly1305 + SHA-256/384</p>"
-    db "<p><span class='ok'>X.509:</span> Fail-closed ECDSA P-256/P-384 &amp; RSA PKCS1/PSS</p>"
-    db "<p><span class='ok'>HTTP/2:</span> RFC 7540 multiplexing + RFC 7541 HPACK &amp; Huffman</p>"
-    db "<p><span class='ok'>Automation:</span> MCP stdio (--mcp) &amp; CDP WebSocket</p>"
+    db "<p><span class='ok'>HTTP/3 &amp; QUIC v1:</span> RFC 9000/9114 + QPACK + Hardware AES-NI/PCLMULQDQ</p>"
+    db "<p><span class='ok'>TLS 1.3 &amp; X.509:</span> Fail-closed ECDSA P-256/P-384 &amp; RSA PKCS1/PSS</p>"
+    db "<p><span class='ok'>HTTP/2 &amp; Sockets:</span> RFC 7540 multiplexing + Cookie jar + JS WebSocket</p>"
+    db "<p><span class='ok'>Sandbox &amp; Tools:</span> Pure-syscall seccomp-bpf (--sandbox), MCP &amp; CDP</p>"
     db "</div>"
-    db "<div class='card'><h2>Runtime &amp; Rendering</h2>"
-    db "<p><span class='ok'>JS Engine:</span> Pure-ASM JS + W^X x86-64 Baseline JIT (PROT_RX)</p>"
-    db "<p><span class='ok'>WebAssembly:</span> Pure-ASM wasm32 MVP runtime (i32/i64/f64/mem)</p>"
-    db "<p><span class='ok'>Media &amp; UI:</span> PNG + Baseline JPEG + HTML5 Canvas 2D + Flexbox</p>"
-    db "<p><span class='ok'>DevTools:</span> Press F12 for Elements, Network, Console &amp; JIT Disasm</p>"
+    db "<div class='card'><h2>JIT, Media &amp; Rendering</h2>"
+    db "<p><span class='cy'>W^X x86-64 JIT:</span> Compiles JS &amp; WebAssembly (wasm32) to native PROT_RX</p>"
+    db "<p><span class='cy'>Vector &amp; Media:</span> TrueType (.ttf) Bezier AA, SVG, PNG, JPEG &amp; Animated GIF</p>"
+    db "<p><span class='cy'>3D, Audio &amp; PDF:</span> SSE2 3D WebGL Z-Buffer, Web Audio DSP/WAV, PDF 1.4</p>"
+    db "<p><span class='cy'>Layout &amp; UI:</span> CSS Grid &amp; Flexbox, Ctrl+F Find, F12 5-Tab DevTools (Sys)</p>"
     db "</div></div>"
-    db "<div class='row'>"
-    db "<div class='card'><h2>Live Verified HTTPS / HTTP/2 Sites</h2>"
-    db "<p><a href='https://www.google.com/?hl=en'>Google Search (TLS 1.3 + X.509 + HTTP/2 + PNG)</a></p>"
-    db "<p><a href='https://news.ycombinator.com/'>Hacker News (External CSS + Horizontal Table)</a></p>"
-    db "<p><a href='https://en.wikipedia.org/wiki/X86-64'>Wikipedia: x86-64 (Inline JPEG + PNG + Latin-1)</a></p>"
-    db "<p><a href='https://example.com/'>Example.com (496 KB RSS Smoke Check)</a></p>"
+    db "<div class='grid'>"
+    db "<div class='card'><h2>Live Verified HTTPS / HTTP/3 Sites</h2>"
+    db "<p><a href='https://www.google.com/?hl=en'>Google Search (Live HTTP/3 QUIC v1 + X.509 + TrueType)</a></p>"
+    db "<p><a href='https://news.ycombinator.com/'>Hacker News (External CSS + Horizontal Table + Ctrl+F)</a></p>"
+    db "<p><a href='https://en.wikipedia.org/wiki/X86-64'>Wikipedia: x86-64 (Inline JPEG + SVG + TrueType)</a></p>"
+    db "<p><a href='https://cloudflare.com/'>Cloudflare (Live HTTP/3 QUIC v1 + Redirect)</a></p>"
     db "</div>"
-    db "<div class='card'><h2>Built-In Pure-ASM Demos</h2>"
-    db "<p><a href='file://demo/raycaster.html'>3D Wolfenstein Raycaster (Canvas 2D + W^X x86-64 JIT)</a></p>"
-    db "<p><a href='file://demo/wasm_demo.html'>WebAssembly Mandelbrot (Pure-ASM wasm32 on Canvas)</a></p>"
-    db "<p><a href='file://demo/interactive.html'>Interactive JS + Flexbox + JIT Benchmark Showcase</a></p>"
-    db "<p class='dim'>Shortcuts: Ctrl+T new tab &middot; Ctrl+L URL bar &middot; F12 DevTools</p>"
+    db "<div class='card'><h2>Built-In Pure-ASM Extreme Demos</h2>"
+    db "<p><a href='file://demo/webgl.html'>60 FPS SSE2 3D WebGL Torus &amp; Icosahedron (Z-Buffer)</a></p>"
+    db "<p><a href='file://demo/wasm_demo.html'>WebAssembly Mandelbrot (wasm32 -&gt; x86-64 W^X JIT)</a></p>"
+    db "<p><a href='file://demo/raycaster.html'>3D Wolfenstein Raycaster (Canvas 2D + JS W^X JIT)</a></p>"
+    db "<p><a href='file://demo/audio.html'>Web Audio DSP Synthesizer &amp; Live Oscilloscope</a> &middot; <a href='file://demo/interactive.html'>JS+Flexbox</a></p>"
     db "</div></div></body></html>", 0
 
 section .bss
@@ -192,8 +233,16 @@ g_opt_width:    resd 1
 g_opt_height:   resd 1
 g_opt_cdp_port: resd 1
 g_opt_devtools: resd 1
+g_opt_dt_tab:   resd 1
 g_opt_mcp:      resd 1
+g_opt_sandbox:  resd 1
+g_opt_sec_test: resd 1
+g_opt_h3_mode:  resd 1
 g_opt_shot:     resq 1
+g_opt_pdf:      resq 1
+g_opt_audio:    resq 1
+g_opt_font:     resq 1
+g_opt_find:     resq 1
 g_opt_url:      resq 1
 
 ; Scratch arrays for subresource loading
@@ -230,6 +279,8 @@ _start:
     mov dword [rel g_opt_width], ASSEMBLIUM_DEFAULT_W
     mov dword [rel g_opt_height], ASSEMBLIUM_DEFAULT_H
     mov dword [rel g_opt_cdp_port], 0
+    mov dword [rel g_opt_h3_mode], 1
+    mov dword [rel g_state + BS_PREFER_H3], 1
     mov dword [rel g_state + BS_FOCUSED_NODE], -1
     mov dword [rel g_state + BS_HOVER_NODE], -1
     mov dword [rel g_state + BS_HIST_POS], -1
@@ -303,8 +354,125 @@ _start:
     lea rsi, [rel opt_devtools]
     call str_cmp
     test rax, rax
-    jnz .chk_headless
+    jnz .chk_dt_tab
     mov dword [rel g_opt_devtools], 1
+    jmp .arg_next
+
+.chk_dt_tab:
+    mov rdi, r15
+    lea rsi, [rel opt_dt_tab]
+    call str_cmp
+    test rax, rax
+    jnz .chk_http3
+    inc rbx
+    cmp rbx, r12
+    jae .args_done
+    mov rdi, [r13 + rbx*8]
+    call str_len
+    mov rsi, rax
+    mov rdi, [r13 + rbx*8]
+    sub rsp, 16
+    mov rdx, rsp
+    call dec_to_i64
+    mov eax, [rsp]
+    add rsp, 16
+    cmp eax, 0
+    jl .arg_next
+    cmp eax, DTAB_SYS
+    jg .arg_next
+    mov [rel g_opt_dt_tab], eax
+    mov dword [rel g_opt_devtools], 1
+    jmp .arg_next
+
+.chk_http3:
+    mov rdi, r15
+    lea rsi, [rel opt_http3]
+    call str_cmp
+    test rax, rax
+    jnz .chk_no_http3
+    mov dword [rel g_opt_h3_mode], 2
+    jmp .arg_next
+
+.chk_no_http3:
+    mov rdi, r15
+    lea rsi, [rel opt_no_http3]
+    call str_cmp
+    test rax, rax
+    jnz .chk_sandbox
+    mov dword [rel g_opt_h3_mode], 0
+    jmp .arg_next
+
+.chk_sandbox:
+    mov rdi, r15
+    lea rsi, [rel opt_sandbox]
+    call str_cmp
+    test rax, rax
+    jnz .chk_sec_test
+    mov dword [rel g_opt_sandbox], 1
+    jmp .arg_next
+
+.chk_sec_test:
+    mov rdi, r15
+    lea rsi, [rel opt_sec_test]
+    call str_cmp
+    test rax, rax
+    jnz .chk_pdf
+    mov dword [rel g_opt_sec_test], 1
+    mov dword [rel g_opt_sandbox], 1
+    jmp .arg_next
+
+.chk_pdf:
+    mov rdi, r15
+    lea rsi, [rel opt_pdf]
+    call str_cmp
+    test rax, rax
+    jnz .chk_audio_out
+    inc rbx
+    cmp rbx, r12
+    jae .args_done
+    mov rax, [r13 + rbx*8]
+    mov [rel g_opt_pdf], rax
+    mov dword [rel g_opt_headless], 1
+    jmp .arg_next
+
+.chk_audio_out:
+    mov rdi, r15
+    lea rsi, [rel opt_audio_out]
+    call str_cmp
+    test rax, rax
+    jnz .chk_font
+    inc rbx
+    cmp rbx, r12
+    jae .args_done
+    mov rax, [r13 + rbx*8]
+    mov [rel g_opt_audio], rax
+    mov dword [rel g_opt_headless], 1
+    jmp .arg_next
+
+.chk_font:
+    mov rdi, r15
+    lea rsi, [rel opt_font]
+    call str_cmp
+    test rax, rax
+    jnz .chk_find
+    inc rbx
+    cmp rbx, r12
+    jae .args_done
+    mov rax, [r13 + rbx*8]
+    mov [rel g_opt_font], rax
+    jmp .arg_next
+
+.chk_find:
+    mov rdi, r15
+    lea rsi, [rel opt_find]
+    call str_cmp
+    test rax, rax
+    jnz .chk_headless
+    inc rbx
+    cmp rbx, r12
+    jae .args_done
+    mov rax, [r13 + rbx*8]
+    mov [rel g_opt_find], rax
     jmp .arg_next
 
 .chk_headless:
@@ -524,6 +692,78 @@ _start:
     mov [rel g_state + BS_DRAW_CHROME], eax
     mov eax, [rel g_opt_devtools]
     mov [rel g_state + BS_DEVTOOLS_OPEN], eax
+    mov eax, [rel g_opt_dt_tab]
+    mov [rel g_state + BS_DEVTOOLS_TAB], eax
+
+    ; Configure HTTP/3 preference
+    mov edi, [rel g_opt_h3_mode]
+    mov [rel g_state + BS_PREFER_H3], edi
+    call http_set_prefer_h3
+
+    ; Pre-populate Ctrl+F find query if --find was passed
+    mov rsi, [rel g_opt_find]
+    test rsi, rsi
+    jz .no_cli_find
+    mov rdi, rsi
+    call str_len
+    cmp rax, 126
+    jbe .cf_ok
+    mov rax, 126
+.cf_ok:
+    mov [rel g_state + BS_FIND_LEN], eax
+    mov dword [rel g_state + BS_FIND_OPEN], 1
+    lea rdi, [rel g_state + BS_FIND_BUF]
+    mov rsi, [rel g_opt_find]
+    mov edx, eax
+    push rdi
+    push rax
+    call mem_copy
+    pop rax
+    pop rdi
+    mov byte [rdi + rax], 0
+.no_cli_find:
+
+    ; Initialize TrueType (.ttf) Bezier rasterizer & raw clone+futex workers
+    ; (skip on pure text-only --links/--text/--markdown CLI for sub-12ms extraction!)
+    cmp dword [rel g_opt_headless], 0
+    je .init_gfx_thr
+    cmp qword [rel g_opt_shot], 0
+    jne .init_gfx_thr
+    cmp qword [rel g_opt_pdf], 0
+    jne .init_gfx_thr
+    cmp qword [rel g_opt_audio], 0
+    jne .init_gfx_thr
+    cmp dword [rel g_opt_stats], 0
+    jne .init_gfx_thr
+    cmp dword [rel g_opt_cdp_port], 0
+    jne .init_gfx_thr
+    cmp dword [rel g_opt_mcp], 0
+    jne .init_gfx_thr
+    jmp .skip_thr
+.init_gfx_thr:
+    mov rdi, [rel g_opt_font]
+    call ttf_init
+    mov [rel g_state + BS_TTF_ACTIVE], eax
+
+    mov edi, 4
+    call threads_init
+    call threads_get_count
+    mov [rel g_state + BS_THREAD_COUNT], eax
+.skip_thr:
+
+    ; Install pure-syscall seccomp-bpf sandbox if --sandbox was requested
+    cmp dword [rel g_opt_sandbox], 0
+    je .after_sandbox
+    call sys_install_seccomp_sandbox
+    test rax, rax
+    js .sbx_err
+    mov dword [rel g_state + BS_SANDBOX_ACTIVE], 1
+    cmp dword [rel g_opt_sec_test], 0
+    je .after_sandbox
+    call sys_test_seccomp_violation
+    mov edi, 99
+    call sys_exit
+.after_sandbox:
 
     ; --mcp stdio server mode!
     cmp dword [rel g_opt_mcp], 0
@@ -616,12 +856,41 @@ _start:
 .chk_out_shot:
     mov rdi, [rel g_opt_shot]
     test rdi, rdi
-    jz .chk_headless_cdp
+    jz .chk_out_pdf
     call save_screenshot_png
+    test rax, rax
+    jns .chk_out_pdf
+    mov edi, STDERR_FD
+    lea rsi, [rel str_err_png]
+    call print_cstr
+    mov edi, 1
+    call sys_exit
+
+.chk_out_pdf:
+    mov rsi, [rel g_opt_pdf]
+    test rsi, rsi
+    jz .chk_out_audio
+    lea rdi, [rel g_state]
+    call pdf_export_file
+    test rax, rax
+    jns .chk_out_audio
+    mov edi, STDERR_FD
+    lea rsi, [rel str_err_pdf]
+    call print_cstr
+    mov edi, 1
+    call sys_exit
+
+.chk_out_audio:
+    mov rdi, [rel g_opt_audio]
+    test rdi, rdi
+    jz .chk_headless_cdp
+    mov esi, 500
+    mov edx, 44100
+    call audio_write_wav
     test rax, rax
     jns .chk_headless_cdp
     mov edi, STDERR_FD
-    lea rsi, [rel str_err_png]
+    lea rsi, [rel str_err_wav]
     call print_cstr
     mov edi, 1
     call sys_exit
@@ -657,6 +926,21 @@ _start:
     mov dword [rel g_state + BS_NEEDS_REPAINT], 1
 
 .gui_loop:
+    ; Tick animated GIFs if present
+    cmp dword [rel g_state + BS_DOC + DOC_IMAGE_COUNT], 0
+    je .gui_chk_raf
+    call sys_now_us
+    xor edx, edx
+    mov rcx, 1000
+    div rcx
+    mov rsi, rax
+    lea rdi, [rel g_state + BS_DOC]
+    call gif_tick_animations
+    test eax, eax
+    jz .gui_chk_raf
+    mov dword [rel g_state + BS_NEEDS_REPAINT], 1
+
+.gui_chk_raf:
     ; Tick JS requestAnimationFrame / setTimeout timers
     lea rdi, [rel g_state + BS_DOC]
     call js_has_raf
@@ -778,29 +1062,43 @@ _start:
     mov edi, 1
     call sys_exit
 
+.sbx_err:
+    mov edi, STDERR_FD
+    lea rsi, [rel str_err_sbx]
+    call print_cstr
+    mov edi, 1
+    call sys_exit
+
 .fatal_exit:
     mov edi, 1
     call sys_exit
 
 ; ============================================================================
-; detect_cpu_avx2() -> eax = 1 if AVX2 supported via CPUID, else 0
+; detect_cpu_features() -> eax = bit0:AVX2, bit1:AES-NI+PCLMULQDQ
 ; ============================================================================
 detect_cpu_avx2:
     push rbx
+    xor r8d, r8d
+    mov eax, 1
+    cpuid
+    bt ecx, 25                  ; AES-NI
+    jnc .chk_leaf7
+    bt ecx, 1                   ; PCLMULQDQ
+    jnc .chk_leaf7
+    or r8d, 2
+.chk_leaf7:
     xor eax, eax
     cpuid
     cmp eax, 7
-    jb .no_avx2
+    jb .done_cpu
     mov eax, 7
     xor ecx, ecx
     cpuid
-    bt ebx, 5                   ; AVX2 = leaf 7 EBX bit 5
-    setc al
-    movzx eax, al
-    pop rbx
-    ret
-.no_avx2:
-    xor eax, eax
+    bt ebx, 5                   ; AVX2
+    jnc .done_cpu
+    or r8d, 1
+.done_cpu:
+    mov eax, r8d
     pop rbx
     ret
 
@@ -856,12 +1154,15 @@ build_about_html:
     call mem_copy
     add rbx, r13
 
-    ; CPUID SIMD string
+    ; CPUID SIMD + AES-NI string
     call detect_cpu_avx2
-    lea rsi, [rel about_html_simd_sse2]
-    test eax, eax
-    jz .copy_simd
+    lea rsi, [rel about_html_simd_full]
+    cmp eax, 3
+    je .copy_simd
     lea rsi, [rel about_html_simd_avx2]
+    test eax, 1
+    jnz .copy_simd
+    lea rsi, [rel about_html_simd_sse2]
 .copy_simd:
     push rsi
     mov rdi, rsi
@@ -873,11 +1174,25 @@ build_about_html:
     call mem_copy
     add rbx, r13
 
-    lea rdi, [rel about_html_p4]
+    lea rdi, [rel about_html_p3b]
     call str_len
     mov r13, rax
     mov rdi, rbx
-    lea rsi, [rel about_html_p4]
+    lea rsi, [rel about_html_p3b]
+    mov rdx, r13
+    call mem_copy
+    add rbx, r13
+
+    mov edi, [rel g_state + BS_THREAD_COUNT]
+    mov rsi, rbx
+    call u64_to_dec
+    add rbx, rax
+
+    lea rdi, [rel about_html_p3c]
+    call str_len
+    mov r13, rax
+    mov rdi, rbx
+    lea rsi, [rel about_html_p3c]
     mov rdx, r13
     call mem_copy
     add rbx, r13
@@ -990,6 +1305,11 @@ netlog_record:
     mov eax, [r12 + RESP_STATUS]
     mov [r13 + NLOG_STATUS], eax
     mov eax, [r12 + RESP_USED_H2]
+    cmp dword [r12 + RESP_USED_H3], 0
+    je .chk_file_proto
+    mov eax, 3
+    jmp .proto_set
+.chk_file_proto:
     cmp dword [r12 + RESP_USED_TLS], 0
     jne .proto_set
     cmp rdx, 7
@@ -1242,6 +1562,7 @@ browser_navigate_ex:
     mov dword [rbx + BS_HTTP_STATUS], 200
     mov dword [rbx + BS_USED_TLS], 0
     mov dword [rbx + BS_USED_H2], 0
+    mov dword [rbx + BS_USED_H3], 0
     mov dword [rbx + BS_CERT_VERIFIED], 0
     mov qword [rbx + BS_LOAD_US], 10
     cmp qword [rsp + RESP_SIZE], 0
@@ -1250,6 +1571,10 @@ browser_navigate_ex:
     call history_push
 .about_no_hist:
     call canvas_reset_all
+    call gif_reset_animations
+    call webgl_reset
+    call audio_reset
+    call js_jit_reset_wasm
     lea rdi, [rbx + BS_DOC]
     call dom_reset
     lea rdi, [rbx + BS_DOC]
@@ -1298,6 +1623,8 @@ browser_navigate_ex:
     mov [rbx + BS_USED_TLS], eax
     mov eax, [rsp + RESP_USED_H2]
     mov [rbx + BS_USED_H2], eax
+    mov eax, [rsp + RESP_USED_H3]
+    mov [rbx + BS_USED_H3], eax
     mov eax, [rsp + RESP_CERT_VERIFIED]
     mov [rbx + BS_CERT_VERIFIED], eax
     mov rax, [rsp + RESP_ELAPSED_US]
@@ -1331,6 +1658,10 @@ browser_navigate_ex:
 .skip_hist:
 
     call canvas_reset_all
+    call gif_reset_animations
+    call webgl_reset
+    call audio_reset
+    call js_jit_reset_wasm
     lea rdi, [rbx + BS_DOC]
     call dom_reset
     lea rdi, [rbx + BS_DOC]
@@ -1358,6 +1689,8 @@ browser_navigate_ex:
     cmp dword [rbx + BS_HEADLESS], 0
     je .do_subres
     cmp qword [rel g_opt_shot], 0
+    jne .do_subres
+    cmp qword [rel g_opt_pdf], 0
     jne .do_subres
     cmp dword [rel g_opt_cdp_port], 0
     jne .do_subres
@@ -1451,6 +1784,29 @@ browser_load_subresources:
     je .is_link
     cmp ecx, TAG_IMG
     je .is_img
+    cmp ecx, TAG_SVG
+    je .is_inline_svg
+    jmp .scan_next
+
+.is_inline_svg:
+    cmp dword [r12 + DOC_IMAGE_COUNT], DOM_MAX_IMAGES
+    jae .scan_next
+    mov eax, [r12 + DOC_IMAGE_COUNT]
+    imul rax, IMG_SIZE
+    add rax, [r12 + DOC_IMAGES_PTR]
+    mov rdi, r12
+    mov esi, r13d
+    mov rdx, rax
+    push rax
+    call svg_render_dom_node
+    pop rcx
+    test rax, rax
+    js .scan_next
+    mov dword [rcx + IMG_VALID], 1
+    mov edx, [r12 + DOC_IMAGE_COUNT]
+    mov [r14 + NODE_IMG_INDEX], edx
+    or dword [r14 + NODE_FLAGS], NFLAG_IMG_LOADED
+    inc dword [r12 + DOC_IMAGE_COUNT]
     jmp .scan_next
 
 .is_link:
@@ -1510,28 +1866,6 @@ browser_load_subresources:
     cmp byte [rsi + 4], ':'
     je .scan_next
 .q_resolve:
-    cmp r15d, 2
-    jne .do_res_url
-    cmp rdx, 4
-    jb .do_res_url
-    mov rcx, rdx
-    xor r8d, r8d
-.find_q:
-    cmp r8, rcx
-    jae .chk_svg
-    cmp byte [rsi + r8], '?'
-    je .chk_svg_at
-    inc r8
-    jmp .find_q
-.chk_svg_at:
-    mov rcx, r8
-.chk_svg:
-    cmp rcx, 4
-    jb .do_res_url
-    lea rdi, [rsi + rcx - 4]
-    cmp dword [rdi], ".svg"
-    je .scan_next
-
 .do_res_url:
     mov eax, [rsp + URL_SIZE + 24]
     lea rcx, [rel g_sub_urls]
@@ -1704,6 +2038,15 @@ browser_load_subresources:
     je .try_png
     cmp word [rdi], 0xD8FF
     je .try_jpeg
+    cmp dword [rdi], 0x38464947 ; "GIF8"
+    je .try_gif
+    ; Check for SVG XML ("<svg" or "<?xml")
+    cmp dword [rdi], "<svg"
+    je .try_svg
+    cmp dword [rdi], "<?xm"
+    je .try_svg
+    cmp byte [rdi], '<'
+    je .try_svg
     pop rax
     jmp .proc_free
 
@@ -1723,6 +2066,21 @@ browser_load_subresources:
     lea r8,  [rax + IMG_HEIGHT]
     lea r9,  [rax + IMG_ALLOC_SIZE]
     call jpeg_decode
+    jmp .img_decoded
+
+.try_gif:
+    mov rsi, [r15 + RESP_BODY_LEN]
+    mov rdx, rax
+    mov ecx, [r12 + DOC_IMAGE_COUNT]
+    call gif_decode
+    jmp .img_decoded
+
+.try_svg:
+    mov rsi, [r15 + RESP_BODY_LEN]
+    mov rdx, rax
+    xor ecx, ecx
+    xor r8d, r8d
+    call svg_decode_xml
 
 .img_decoded:
     pop rcx
@@ -1815,6 +2173,8 @@ tab_save_active:
     mov [r12 + TAB_USED_TLS], eax
     mov eax, [rbx + BS_USED_H2]
     mov [r12 + TAB_USED_H2], eax
+    mov eax, [rbx + BS_USED_H3]
+    mov [r12 + TAB_USED_H3], eax
     mov eax, [rbx + BS_CERT_VERIFIED]
     mov [r12 + TAB_CERT_VERIFIED], eax
     mov eax, [rbx + BS_HTTP_STATUS]
@@ -1873,6 +2233,8 @@ tab_switch:
     mov [rbx + BS_USED_TLS], eax
     mov eax, [r12 + TAB_USED_H2]
     mov [rbx + BS_USED_H2], eax
+    mov eax, [r12 + TAB_USED_H3]
+    mov [rbx + BS_USED_H3], eax
     mov eax, [r12 + TAB_CERT_VERIFIED]
     mov [rbx + BS_CERT_VERIFIED], eax
     mov eax, [r12 + TAB_HTTP_STATUS]
@@ -2029,6 +2391,8 @@ tab_close:
     mov [rbx + BS_USED_TLS], edx
     mov edx, [r13 + TAB_USED_H2]
     mov [rbx + BS_USED_H2], edx
+    mov edx, [r13 + TAB_USED_H3]
+    mov [rbx + BS_USED_H3], edx
     mov edx, [r13 + TAB_CERT_VERIFIED]
     mov [rbx + BS_CERT_VERIFIED], edx
     mov edx, [r13 + TAB_HTTP_STATUS]
@@ -2701,7 +3065,19 @@ gui_handle_event:
     je .focus_url_clear
     cmp eax, 'L'
     je .focus_url_clear
+    cmp eax, 'f'
+    je .open_find_bar
+    cmp eax, 'F'
+    je .open_find_bar
     jmp .chk_alt_nav
+
+.open_find_bar:
+    mov dword [r12 + BS_FIND_OPEN], 1
+    mov dword [r12 + BS_URL_FOCUSED], 0
+    mov dword [r12 + BS_FOCUSED_NODE], -1
+    mov dword [r12 + BS_CONSOLE_FOCUSED], 0
+    mov dword [r12 + BS_NEEDS_REPAINT], 1
+    jmp .cont
 
 .ctrl_w:
     mov rdi, r12
@@ -2727,6 +3103,65 @@ gui_handle_event:
     je .click_fwd
 
 .chk_dt_keys:
+    ; Handle Ctrl+F Find Bar typing when open
+    cmp dword [r12 + BS_FIND_OPEN], 0
+    je .chk_dt_keys_real
+    cmp eax, UIKEY_ESCAPE
+    jne .find_chk_enter
+    mov dword [r12 + BS_FIND_OPEN], 0
+    mov dword [r12 + BS_NEEDS_REPAINT], 1
+    jmp .cont
+.find_chk_enter:
+    cmp eax, UIKEY_ENTER
+    jne .find_chk_bs
+    mov edx, [r12 + BS_FIND_MATCH_CNT]
+    test edx, edx
+    jz .cont
+    mov r8d, [r12 + BS_FIND_MATCH_IDX]
+    test ecx, MOD_SHIFT
+    jnz .find_prev
+    inc r8d
+    cmp r8d, edx
+    jb .find_set_idx
+    xor r8d, r8d
+    jmp .find_set_idx
+.find_prev:
+    dec r8d
+    jns .find_set_idx
+    lea r8d, [edx - 1]
+.find_set_idx:
+    mov [r12 + BS_FIND_MATCH_IDX], r8d
+    mov dword [r12 + BS_NEEDS_REPAINT], 1
+    jmp .cont
+.find_chk_bs:
+    cmp eax, UIKEY_BACKSPACE
+    jne .find_chk_ch
+    mov edx, [r12 + BS_FIND_LEN]
+    test edx, edx
+    jz .cont
+    dec edx
+    mov [r12 + BS_FIND_LEN], edx
+    mov byte [r12 + BS_FIND_BUF + rdx], 0
+    mov dword [r12 + BS_FIND_MATCH_IDX], 0
+    mov dword [r12 + BS_NEEDS_REPAINT], 1
+    jmp .cont
+.find_chk_ch:
+    cmp eax, 32
+    jl .chk_dt_keys_real
+    cmp eax, 126
+    jg .chk_dt_keys_real
+    mov edx, [r12 + BS_FIND_LEN]
+    cmp edx, 126
+    jae .cont
+    mov [r12 + BS_FIND_BUF + rdx], al
+    inc edx
+    mov [r12 + BS_FIND_LEN], edx
+    mov byte [r12 + BS_FIND_BUF + rdx], 0
+    mov dword [r12 + BS_FIND_MATCH_IDX], 0
+    mov dword [r12 + BS_NEEDS_REPAINT], 1
+    jmp .cont
+
+.chk_dt_keys_real:
     cmp dword [r12 + BS_DEVTOOLS_OPEN], 0
     je .chk_url_focus
     ; Forward keys to DevTools when Console is focused OR JIT tab is open and navigating
@@ -3062,6 +3497,9 @@ print_stats_stdout:
     lea rsi, [rel str_stats_proto]
     call print_cstr
     mov edi, STDOUT_FD
+    lea rsi, [rel str_proto_h3]
+    cmp dword [rbx + BS_USED_H3], 0
+    jne .p_proto
     lea rsi, [rel str_proto_h2]
     cmp dword [rbx + BS_USED_H2], 0
     jne .p_proto
@@ -3139,6 +3577,38 @@ print_stats_stdout:
     call print_u64
     mov edi, STDOUT_FD
     lea rsi, [rel str_stats_ncnt]
+    call print_cstr
+
+    mov edi, STDOUT_FD
+    lea rsi, [rel str_stats_ttf]
+    call print_cstr
+    mov edi, STDOUT_FD
+    lea rsi, [rel str_ttf_yes]
+    cmp dword [rbx + BS_TTF_ACTIVE], 0
+    jne .p_ttf
+    lea rsi, [rel str_ttf_no]
+.p_ttf:
+    call print_cstr
+
+    mov edi, STDOUT_FD
+    lea rsi, [rel str_stats_thr]
+    call print_cstr
+    mov edi, STDOUT_FD
+    mov esi, [rbx + BS_THREAD_COUNT]
+    call print_u64
+    mov edi, STDOUT_FD
+    lea rsi, [rel str_thr_sfx]
+    call print_cstr
+
+    mov edi, STDOUT_FD
+    lea rsi, [rel str_stats_sbx]
+    call print_cstr
+    mov edi, STDOUT_FD
+    lea rsi, [rel str_sbx_yes]
+    cmp dword [rbx + BS_SANDBOX_ACTIVE], 0
+    jne .p_sbx
+    lea rsi, [rel str_sbx_no]
+.p_sbx:
     call print_cstr
 
     pop rbx

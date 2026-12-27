@@ -7,9 +7,11 @@
 extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero
 extern arena_strdup
 extern sys_write_all, sys_now_us
+extern sys_socket, sys_connect, sys_close, sys_poll, sys_read, sys_getrandom
 extern str_len, str_eq, str_eq_ci, str_casecmp, str_find_substr
 extern i64_to_dec, u64_to_hex, dec_to_i64, hex_to_u64, url_resolve
-extern http_fetch, http_response_free
+extern http_fetch, http_response_free, http_cookie_get, http_cookie_set
+extern dns_resolve, tls_connect, tls_write, tls_read, tls_close, base64_encode
 extern dom_create_node, dom_append_child, dom_remove_child, dom_tag_from_name
 extern dom_get_attr, dom_set_attr, dom_get_by_id, dom_query_selector, dom_query_selector_all
 extern dom_get_text_content, dom_set_text_content
@@ -17,6 +19,9 @@ extern dom_set_inner_html, dom_get_outer_html
 extern css_parse_inline_prop, css_parse_color
 extern canvas_create, canvas_find_by_node, canvas_get_info, canvas_set_fill_style
 extern canvas_fill_rect, canvas_clear_rect, canvas_fill_text, canvas_put_rgba
+extern webgl_init_canvas, webgl_clear, webgl_set_mvp, webgl_set_light
+extern webgl_set_wireframe, webgl_draw_triangles, webgl_draw_preset
+extern audio_add_osc, audio_get_waveform, audio_reset
 extern wasm_instantiate, wasm_call_export, wasm_get_memory, wasm_free
 extern js_jit_call_fn, js_jit_bench, js_jit_free
 
@@ -36,6 +41,9 @@ extern js_jit_call_fn, js_jit_bench, js_jit_free
 %define JVT_BYTES       10
 %define JVT_CTX2D       11
 %define JVT_WASM        12
+%define JVT_WS          13
+%define JVT_WEBGL       14
+%define JVT_AUDIOCTX    15
 
 ; Built-in singleton/callable handles (stored in VAL_DATA when VAL_TYPE == JVT_OBJ)
 %define OBJ_DOCUMENT        1
@@ -53,6 +61,11 @@ extern js_jit_call_fn, js_jit_bench, js_jit_free
 %define OBJ_PARSEINT_FN     13
 %define OBJ_PARSEFLOAT_FN   14
 %define OBJ_UINT8ARRAY_CTOR 15
+%define OBJ_LOCALSTORAGE    16
+%define OBJ_WEBSOCKET_CTOR  17
+%define OBJ_AUDIOCTX_CTOR   18
+%define OBJ_OFFLINEAUDIO_CT 19
+%define OBJ_AUDIO_DEST      20
 
 ; LValue kinds
 %define LV_NONE         0
@@ -64,6 +77,8 @@ extern js_jit_call_fn, js_jit_bench, js_jit_free
 %define LV_ARR_ELEM     6
 %define LV_BYTES_ELEM   7
 %define LV_CTX2D_PROP   8
+%define LV_DOC_COOKIE   9
+%define LV_WS_PROP      10
 
 ; JsVal (24 bytes)
 %define VAL_TYPE        0       ; dword
@@ -142,6 +157,29 @@ extern js_jit_call_fn, js_jit_bench, js_jit_free
 %define OBJF_PROMISE        0x02
 %define OBJF_RESPONSE       0x04
 %define OBJF_SELF_RESOLVE   0x08
+%define OBJF_AUDIONODE      0x10
+
+; localStorage KV entry (320 bytes, 64 entries in .bss)
+%define LS_ACTIVE           0
+%define LS_KEY_LEN          4
+%define LS_VAL_LEN          8
+%define LS_KEY              16          ; 64 bytes
+%define LS_VAL              80          ; 240 bytes
+%define LS_ENTRY_SIZE       320
+%define LS_MAX_ENTRIES      64
+
+; WebSocket client slot (512 bytes, 8 slots in .bss)
+%define WS_VM_PTR           0           ; qword
+%define WS_FD               8           ; dword (-1 if closed)
+%define WS_IS_TLS           12          ; dword (1=wss, 0=ws)
+%define WS_STATE            16          ; dword (0=connecting, 1=open, 2=closing, 3=closed)
+%define WS_ONOPEN_FN        20          ; dword (-1 if none)
+%define WS_ONMSG_FN         24          ; dword (-1 if none)
+%define WS_ONCLOSE_FN       28          ; dword (-1 if none)
+%define WS_OPEN_FIRED       32          ; dword
+%define WS_TLS_OFF          64          ; TlsConn (448 bytes)
+%define WS_SLOT_SIZE        512
+%define WS_MAX_SLOTS        8
 
 %define PROP_KEY_PTR    0       ; qword
 %define PROP_KEY_LEN    8       ; qword
@@ -550,6 +588,76 @@ err_oom:            db "RuntimeError: out of memory", 0
 err_json:           db "SyntaxError: invalid JSON", 0
 err_wasm:           db "RuntimeError: WebAssembly instantiate failed", 0
 
+; Phase 4 Web APIs: localStorage, cookie, WebSocket, WebGL, Web Audio
+align 8
+f64_255:            dq 0x406FE00000000000       ; 255.0
+f64_440:            dq 0x407B800000000000       ; 440.0
+
+s_localStorage:     db "localStorage", 0
+s_getItem:          db "getItem", 0
+s_setItem:          db "setItem", 0
+s_removeItem:       db "removeItem", 0
+s_clear:            db "clear", 0
+s_cookie:           db "cookie", 0
+s_localhost:        db "localhost", 0
+
+s_WebSocket:        db "WebSocket", 0
+s_readyState:       db "readyState", 0
+s_onmessage:        db "onmessage", 0
+s_onopen:           db "onopen", 0
+s_onclose:          db "onclose", 0
+s_send:             db "send", 0
+s_close:            db "close", 0
+s_poll:             db "poll", 0
+s_ws_hdr1:          db "GET "
+s_ws_hdr2:          db " HTTP/1.1", 13, 10, "Host: "
+s_ws_hdr3:          db 13, 10, "Upgrade: websocket", 13, 10, "Connection: Upgrade", 13, 10, "Sec-WebSocket-Key: "
+s_ws_hdr4:          db 13, 10, "Sec-WebSocket-Version: 13", 13, 10, 13, 10
+s_ws_101:           db " 101 ", 0
+
+s_webgl:            db "webgl", 0
+s_exp_webgl:        db "experimental-webgl", 0
+s_clearColor:       db "clearColor", 0
+s_viewport:         db "viewport", 0
+s_enable:           db "enable", 0
+s_setMVP:           db "setMVP", 0
+s_setLight:         db "setLight", 0
+s_setWireframe:     db "setWireframe", 0
+s_drawTriangles:    db "drawTriangles", 0
+s_drawTorus:        db "drawTorus", 0
+s_drawIcosahedron:  db "drawIcosahedron", 0
+s_drawCube:         db "drawCube", 0
+s_drawPreset:       db "drawPreset", 0
+s_COLOR_BUF_BIT:    db "COLOR_BUFFER_BIT", 0
+s_DEPTH_BUF_BIT:    db "DEPTH_BUFFER_BIT", 0
+s_DEPTH_TEST:       db "DEPTH_TEST", 0
+s_TRIANGLES:        db "TRIANGLES", 0
+
+s_AudioContext:     db "AudioContext", 0
+s_OfflineAudioCtx:  db "OfflineAudioContext", 0
+s_createOsc:        db "createOscillator", 0
+s_createGain:       db "createGain", 0
+s_getWaveform:      db "getWaveform", 0
+s_reset:            db "reset", 0
+s_destination:      db "destination", 0
+s_sampleRate:       db "sampleRate", 0
+s_currentTime:      db "currentTime", 0
+s_frequency:        db "frequency", 0
+s_gain:             db "gain", 0
+s_connect:          db "connect", 0
+s_start:            db "start", 0
+s_stop:             db "stop", 0
+s_sine:             db "sine", 0
+s_square:           db "square", 0
+s_sawtooth:         db "sawtooth", 0
+s_triangle:         db "triangle", 0
+
+section .bss
+alignb 16
+g_local_storage:    resb LS_MAX_ENTRIES * LS_ENTRY_SIZE
+g_ws_slots:         resb WS_MAX_SLOTS * WS_SLOT_SIZE
+g_webgl_clear_col:  resd MAX_CANVASES
+
 section .data
 global g_js_jit_enabled, g_js_jit_used
 g_js_jit_enabled:   dd 1
@@ -615,6 +723,10 @@ js_vm_free:
     ; Free JIT code pages
     mov rdi, r12
     call js_jit_free
+
+    ; Close any WebSocket connections owned by this VM
+    mov rdi, r12
+    call vm_ws_close_all
 
     ; Free tracked WasmInstance* handles
     xor r13d, r13d
@@ -1536,6 +1648,12 @@ val_to_str:
     cmp eax, JVT_CTX2D
     je .s_obj
     cmp eax, JVT_WASM
+    je .s_obj
+    cmp eax, JVT_WS
+    je .s_obj
+    cmp eax, JVT_WEBGL
+    je .s_obj
+    cmp eax, JVT_AUDIOCTX
     je .s_obj
     lea rax, [rel s_kw_undefined]
     mov ecx, 9
@@ -4085,9 +4203,39 @@ js_lval_store:
     je .st_bytes_elem
     cmp eax, LV_CTX2D_PROP
     je .st_ctx2d_prop
+    cmp eax, LV_DOC_COOKIE
+    je .st_doc_cookie
+    cmp eax, LV_WS_PROP
+    je .st_ws_prop
     mov rdi, rbx
     lea rsi, [rel err_lval]
     call vm_set_error
+    jmp .done
+
+.st_doc_cookie:
+    mov rdi, rbx
+    mov rsi, r13
+    lea rdx, [rsp + 1024]
+    lea rcx, [rsp + 1032]
+    call val_to_str
+    mov rdi, rbx
+    lea rsi, [rsp + 1040]
+    lea rdx, [rsp + 1048]
+    call vm_get_cookie_host
+    mov rdi, [rsp + 1040]
+    mov rsi, [rsp + 1048]
+    mov rdx, [rsp + 1024]
+    mov rcx, [rsp + 1032]
+    call http_cookie_set
+    jmp .done
+
+.st_ws_prop:
+    mov rdi, rbx
+    mov esi, [r12 + LV_NODE_IDX]
+    mov rdx, [r12 + LV_NAME_PTR]
+    mov rcx, [r12 + LV_NAME_LEN]
+    mov r8, r13
+    call vm_ws_set_prop
     jmp .done
 
 .st_var:
@@ -6910,6 +7058,15 @@ vm_exec_hobj_method:
     jmp .done
 
 .chk_resp:
+    test dword [r14 + HOBJ_FLAGS], OBJF_AUDIONODE
+    jz .chk_resp_real
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    mov rcx, r14
+    call vm_exec_audionode
+    jmp .done
+.chk_resp_real:
     test dword [r14 + HOBJ_FLAGS], OBJF_RESPONSE
     jz .user_prop
     ; r.text()
@@ -7529,8 +7686,48 @@ js_parse_primary:
     mov ecx, 18
     call str_eq
     test eax, eax
-    jz .lookup_var
+    jz .chk_ls
     mov eax, OBJ_JIT_BENCH
+    jmp .ret_builtin
+.chk_ls:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_localStorage]
+    mov ecx, 12
+    call str_eq
+    test eax, eax
+    jz .chk_ws
+    mov eax, OBJ_LOCALSTORAGE
+    jmp .ret_builtin
+.chk_ws:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_WebSocket]
+    mov ecx, 9
+    call str_eq
+    test eax, eax
+    jz .chk_ac
+    mov eax, OBJ_WEBSOCKET_CTOR
+    jmp .ret_builtin
+.chk_ac:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_AudioContext]
+    mov ecx, 12
+    call str_eq
+    test eax, eax
+    jz .chk_oac
+    mov eax, OBJ_AUDIOCTX_CTOR
+    jmp .ret_builtin
+.chk_oac:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_OfflineAudioCtx]
+    mov ecx, 19
+    call str_eq
+    test eax, eax
+    jz .lookup_var
+    mov eax, OBJ_OFFLINEAUDIO_CT
 .ret_builtin:
     mov dword [r12 + VAL_TYPE], JVT_OBJ
     mov [r12 + VAL_DATA], rax
@@ -7792,6 +7989,36 @@ js_parse_postfix:
     je .get_ctx2d_prop
     cmp eax, JVT_WASM
     je .get_wasm_prop
+    cmp eax, JVT_WS
+    je .get_ws_prop
+    cmp eax, JVT_WEBGL
+    je .get_webgl_prop
+    cmp eax, JVT_AUDIOCTX
+    je .get_audioctx_prop
+    jmp .loop
+
+.get_ws_prop:
+    mov rdi, rbx
+    mov esi, [rsp + PF_OBJ + VAL_DATA]
+    mov rdx, r13
+    mov rcx, r14
+    mov r8, r12
+    call vm_ws_get_prop
+    jmp .loop
+
+.get_webgl_prop:
+    mov rdi, r13
+    mov rsi, r14
+    mov rdx, r12
+    call vm_webgl_get_prop
+    jmp .loop
+
+.get_audioctx_prop:
+    mov rdi, [rsp + PF_OBJ + VAL_DATA]
+    mov rsi, r13
+    mov rdx, r14
+    mov rcx, r12
+    call vm_audioctx_get_prop
     jmp .loop
 
 .get_hobj_prop:
@@ -7880,6 +8107,21 @@ js_parse_postfix:
     je .get_style_prop
     cmp rax, OBJ_MATH
     je .get_math_prop
+    cmp rax, OBJ_LOCALSTORAGE
+    je .get_ls_prop
+    jmp .loop
+
+.get_ls_prop:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_length]
+    mov ecx, 6
+    call str_eq
+    test eax, eax
+    jz .loop
+    call vm_ls_get_length
+    mov dword [r12 + VAL_TYPE], JVT_INT
+    mov [r12 + VAL_DATA], rax
     jmp .loop
 
 .get_math_prop:
@@ -7924,7 +8166,7 @@ js_parse_postfix:
     mov ecx, 4
     call str_eq
     test eax, eax
-    jz .loop
+    jz .gd_cookie
     cmp dword [rbx + VM_SKIPPING], 0
     jne .loop
     mov r15, [rbx + VM_DOC]
@@ -7933,6 +8175,43 @@ js_parse_postfix:
     js .loop
     mov dword [r12 + VAL_TYPE], JVT_NODE
     mov [r12 + VAL_DATA], rax
+    jmp .loop
+.gd_cookie:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_cookie]
+    mov ecx, 6
+    call str_eq
+    test eax, eax
+    jz .loop
+    mov dword [rbx + VM_LAST_LV + LV_KIND], LV_DOC_COOKIE
+    cmp dword [rbx + VM_SKIPPING], 0
+    jne .loop
+    mov rdi, rbx
+    lea rsi, [rsp + PF_P1]
+    lea rdx, [rsp + PF_L1]
+    call vm_get_cookie_host
+    mov rdi, [rsp + PF_P1]
+    mov rsi, [rsp + PF_L1]
+    lea rdx, [rsp + PF_SCRATCH]
+    mov ecx, 1023
+    call http_cookie_get
+    test rax, rax
+    js .gd_ck_empty
+    mov r15, rax
+    mov rdi, rbx
+    lea rsi, [rsp + PF_SCRATCH]
+    mov rdx, r15
+    call vm_arena_strdup
+    mov dword [r12 + VAL_TYPE], JVT_STR
+    mov [r12 + VAL_DATA], rax
+    mov [r12 + VAL_LEN], r15
+    jmp .loop
+.gd_ck_empty:
+    mov dword [r12 + VAL_TYPE], JVT_STR
+    lea rax, [rel s_sp]
+    mov [r12 + VAL_DATA], rax
+    mov qword [r12 + VAL_LEN], 0
     jmp .loop
 
 .get_style_prop:
@@ -8273,6 +8552,33 @@ js_parse_postfix:
     je .mc_wasm
     cmp eax, JVT_HOBJ
     je .mc_hobj
+    cmp eax, JVT_WS
+    je .mc_ws
+    cmp eax, JVT_WEBGL
+    je .mc_webgl
+    cmp eax, JVT_AUDIOCTX
+    je .mc_audioctx
+    jmp .loop
+
+.mc_ws:
+    mov rdi, rbx
+    mov rsi, rsp
+    mov rdx, r12
+    call vm_exec_ws
+    jmp .loop
+
+.mc_webgl:
+    mov rdi, rbx
+    mov rsi, rsp
+    mov rdx, r12
+    call vm_exec_webgl
+    jmp .loop
+
+.mc_audioctx:
+    mov rdi, rbx
+    mov rsi, rsp
+    mov rdx, r12
+    call vm_exec_audioctx
     jmp .loop
 
 .mc_str:
@@ -8380,6 +8686,15 @@ js_parse_postfix:
     je .mc_wasm_ns
     cmp rax, OBJ_CLASSLIST
     je .mc_classlist
+    cmp rax, OBJ_LOCALSTORAGE
+    je .mc_localstorage
+    jmp .loop
+
+.mc_localstorage:
+    mov rdi, rbx
+    mov rsi, rsp
+    mov rdx, r12
+    call vm_exec_localstorage
     jmp .loop
 
 .mc_math:
@@ -8697,7 +9012,7 @@ js_parse_postfix:
     jmp .loop
 
 .mc_getctx:
-    ; canvasEl.getContext("2d")
+    ; canvasEl.getContext("2d" | "webgl" | "experimental-webgl")
     mov rdi, r13
     mov rsi, r14
     lea rdx, [rel s_getContext]
@@ -8705,6 +9020,32 @@ js_parse_postfix:
     call str_eq
     test eax, eax
     jz .mc_setattr
+    ; Check if arg0 requests WebGL
+    xor r14d, r14d              ; r14d = is_webgl (0=2d, 1=webgl)
+    cmp qword [rsp + PF_ARGC], 1
+    jb .gc_find
+    mov rdi, rbx
+    lea rsi, [rsp + PF_ARGS]
+    lea rdx, [rsp + PF_P1]
+    lea rcx, [rsp + PF_L1]
+    call val_to_str
+    mov rdi, [rsp + PF_P1]
+    mov rsi, [rsp + PF_L1]
+    lea rdx, [rel s_webgl]
+    mov ecx, 5
+    call str_eq_ci
+    test eax, eax
+    jnz .gc_is_gl
+    mov rdi, [rsp + PF_P1]
+    mov rsi, [rsp + PF_L1]
+    lea rdx, [rel s_exp_webgl]
+    mov ecx, 18
+    call str_eq_ci
+    test eax, eax
+    jz .gc_find
+.gc_is_gl:
+    mov r14d, 1
+.gc_find:
     mov edi, r15d
     call canvas_find_by_node
     test rax, rax
@@ -8763,8 +9104,26 @@ js_parse_postfix:
     test rax, rax
     js .loop
 .gc_have:
+    test r14d, r14d
+    jnz .gc_ret_webgl
     mov dword [r12 + VAL_TYPE], JVT_CTX2D
     mov [r12 + VAL_DATA], rax
+    jmp .loop
+.gc_ret_webgl:
+    mov r15, rax                ; canvas_idx
+    mov rdi, r15
+    xor esi, esi
+    lea rdx, [rsp + PF_P1]
+    lea rcx, [rsp + PF_L1]
+    call canvas_get_info
+    mov edi, r15d
+    mov esi, [rsp + PF_P1]
+    mov edx, [rsp + PF_L1]
+    call webgl_init_canvas
+    lea rcx, [rel g_webgl_clear_col]
+    mov dword [rcx + r15 * 4], 0xFF000000
+    mov dword [r12 + VAL_TYPE], JVT_WEBGL
+    mov [r12 + VAL_DATA], r15
     jmp .loop
 
 .mc_setattr:
@@ -8900,6 +9259,41 @@ js_parse_postfix:
     je .call_u8
     cmp rax, OBJ_JIT_BENCH
     je .call_jit_bench
+    cmp rax, OBJ_WEBSOCKET_CTOR
+    je .call_ws_ctor
+    cmp rax, OBJ_AUDIOCTX_CTOR
+    je .call_audioctx_ctor
+    cmp rax, OBJ_OFFLINEAUDIO_CT
+    je .call_offlineaudio_ctor
+    jmp .loop
+
+.call_ws_ctor:
+    mov rdi, rbx
+    mov rsi, rsp
+    mov rdx, r12
+    call vm_exec_ws_ctor
+    jmp .loop
+
+.call_audioctx_ctor:
+    mov dword [r12 + VAL_TYPE], JVT_AUDIOCTX
+    mov qword [r12 + VAL_DATA], 44100
+    jmp .loop
+
+.call_offlineaudio_ctor:
+    mov eax, 44100
+    cmp qword [rsp + PF_ARGC], 3
+    jb .oac_set
+    lea rdi, [rsp + PF_ARGS + VAL_SIZE * 2]
+    call val_to_int
+    cmp rax, 8000
+    jl .oac_def
+    cmp rax, 192000
+    jle .oac_set
+.oac_def:
+    mov eax, 44100
+.oac_set:
+    mov dword [r12 + VAL_TYPE], JVT_AUDIOCTX
+    mov [r12 + VAL_DATA], rax
     jmp .loop
 
 .call_fetch:
@@ -11346,13 +11740,17 @@ js_has_raf:
     xor ecx, ecx
 .tl:
     cmp ecx, VM_MAX_TIMERS
-    jae .no
+    jae .chk_ws_open
     mov rax, rcx
     shl rax, 4
     cmp dword [rdx + VM_TIMERS_OFF + rax + TMR_ACTIVE], 0
     jne .yes
     inc ecx
     jmp .tl
+.chk_ws_open:
+    mov rdi, rdx
+    call vm_ws_has_open
+    ret
 .yes:
     mov eax, 1
     ret
@@ -11434,6 +11832,13 @@ js_tick_timers:
     mov r13d, 1
 
 .done:
+    ; Poll any open WebSockets owned by this VM
+    test rbx, rbx
+    jz .ret_tick
+    mov rdi, rbx
+    call vm_ws_poll_all
+    or r13d, eax
+.ret_tick:
     mov eax, r13d
     add rsp, 64
     pop r15
@@ -11597,4 +12002,2220 @@ js_dispatch_key:
     pop r13
     pop r12
     pop rbx
+    ret
+
+; ============================================================================
+; Phase 4 Web APIs: document.cookie, localStorage, WebSocket, WebGL, Web Audio
+; ============================================================================
+
+; ----------------------------------------------------------------------------
+; vm_get_cookie_host(rdi=vm, rsi=out_host_ptr, rdx=out_host_len)
+; Extracts host from DOC_BASE_URL_PTR (Url*), falling back to "localhost".
+; ----------------------------------------------------------------------------
+vm_get_cookie_host:
+    mov rax, [rdi + VM_DOC]
+    test rax, rax
+    jz .def
+    mov rcx, [rax + DOC_BASE_URL_PTR]
+    test rcx, rcx
+    jz .def
+    mov eax, [rcx + URL_HOST_LEN]
+    test eax, eax
+    jz .def
+    lea r8, [rcx + URL_HOST]
+    mov [rsi], r8
+    mov [rdx], rax
+    ret
+.def:
+    lea r8, [rel s_localhost]
+    mov [rsi], r8
+    mov qword [rdx], 9
+    ret
+
+; ----------------------------------------------------------------------------
+; localStorage Helpers (64-entry in-memory KV store in .bss)
+; ----------------------------------------------------------------------------
+vm_ls_get_length:
+    lea rcx, [rel g_local_storage]
+    xor eax, eax
+    xor edx, edx
+.l:
+    cmp edx, LS_MAX_ENTRIES
+    jae .d
+    cmp dword [rcx + LS_ACTIVE], 0
+    je .n
+    inc eax
+.n:
+    add rcx, LS_ENTRY_SIZE
+    inc edx
+    jmp .l
+.d:
+    ret
+
+; vm_ls_find(rdi=key_ptr, rsi=key_len) -> rax = entry_ptr or 0
+vm_ls_find:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov r12, rdi
+    mov r13, rsi
+    lea rbx, [rel g_local_storage]
+    xor r14d, r14d
+.l:
+    cmp r14d, LS_MAX_ENTRIES
+    jae .miss
+    cmp dword [rbx + LS_ACTIVE], 0
+    je .n
+    cmp [rbx + LS_KEY_LEN], r13d
+    jne .n
+    lea rdi, [rbx + LS_KEY]
+    mov rsi, r13
+    mov rdx, r12
+    mov rcx, r13
+    call str_eq
+    test eax, eax
+    jnz .hit
+.n:
+    add rbx, LS_ENTRY_SIZE
+    inc r14d
+    jmp .l
+.hit:
+    mov rax, rbx
+    jmp .ret
+.miss:
+    xor eax, eax
+.ret:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; vm_exec_localstorage(rdi=vm, rsi=pf, rdx=out_val)
+vm_exec_localstorage:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 32                 ; [0]=kptr, [8]=klen, [16]=vptr, [24]=vlen
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, [r12 + PF_MPTR]
+    mov r15, [r12 + PF_MLEN]
+
+    ; localStorage.clear()
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel s_clear]
+    mov ecx, 5
+    call str_eq
+    test eax, eax
+    jz .chk_get
+    lea rdi, [rel g_local_storage]
+    mov esi, LS_MAX_ENTRIES * LS_ENTRY_SIZE
+    call mem_zero
+    jmp .done
+
+.chk_get:
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel s_getItem]
+    mov ecx, 7
+    call str_eq
+    test eax, eax
+    jz .chk_set
+    cmp qword [r12 + PF_ARGC], 1
+    jb .done
+    mov rdi, rbx
+    lea rsi, [r12 + PF_ARGS]
+    lea rdx, [rsp + 0]
+    lea rcx, [rsp + 8]
+    call val_to_str
+    mov rdi, [rsp + 0]
+    mov rsi, [rsp + 8]
+    call vm_ls_find
+    test rax, rax
+    jz .done
+    mov r14, rax
+    mov edx, [r14 + LS_VAL_LEN]
+    push rdx
+    mov rdi, rbx
+    lea rsi, [r14 + LS_VAL]
+    call vm_arena_strdup
+    pop rcx
+    test rax, rax
+    jz .done
+    mov dword [r13 + VAL_TYPE], JVT_STR
+    mov [r13 + VAL_DATA], rax
+    mov [r13 + VAL_LEN], rcx
+    jmp .done
+
+.chk_set:
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel s_setItem]
+    mov ecx, 7
+    call str_eq
+    test eax, eax
+    jz .chk_rem
+    cmp qword [r12 + PF_ARGC], 2
+    jb .done
+    mov rdi, rbx
+    lea rsi, [r12 + PF_ARGS]
+    lea rdx, [rsp + 0]
+    lea rcx, [rsp + 8]
+    call val_to_str
+    mov rdi, rbx
+    lea rsi, [r12 + PF_ARGS + VAL_SIZE]
+    lea rdx, [rsp + 16]
+    lea rcx, [rsp + 24]
+    call val_to_str
+    cmp qword [rsp + 8], 63
+    jbe .kl_ok
+    mov qword [rsp + 8], 63
+.kl_ok:
+    cmp qword [rsp + 24], 239
+    jbe .vl_ok
+    mov qword [rsp + 24], 239
+.vl_ok:
+    mov rdi, [rsp + 0]
+    mov rsi, [rsp + 8]
+    call vm_ls_find
+    test rax, rax
+    jnz .ls_write
+    ; Find first free slot
+    lea rax, [rel g_local_storage]
+    xor ecx, ecx
+.ls_free:
+    cmp ecx, LS_MAX_ENTRIES
+    jae .done
+    cmp dword [rax + LS_ACTIVE], 0
+    je .ls_write
+    add rax, LS_ENTRY_SIZE
+    inc ecx
+    jmp .ls_free
+.ls_write:
+    mov r14, rax
+    mov dword [r14 + LS_ACTIVE], 1
+    mov ecx, [rsp + 8]
+    mov [r14 + LS_KEY_LEN], ecx
+    lea rdi, [r14 + LS_KEY]
+    mov rsi, [rsp + 0]
+    mov rdx, [rsp + 8]
+    call mem_copy
+    mov rcx, [rsp + 8]
+    mov byte [r14 + LS_KEY + rcx], 0
+    mov ecx, [rsp + 24]
+    mov [r14 + LS_VAL_LEN], ecx
+    lea rdi, [r14 + LS_VAL]
+    mov rsi, [rsp + 16]
+    mov rdx, [rsp + 24]
+    call mem_copy
+    mov rcx, [rsp + 24]
+    mov byte [r14 + LS_VAL + rcx], 0
+    jmp .done
+
+.chk_rem:
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel s_removeItem]
+    mov ecx, 10
+    call str_eq
+    test eax, eax
+    jz .done
+    cmp qword [r12 + PF_ARGC], 1
+    jb .done
+    mov rdi, rbx
+    lea rsi, [r12 + PF_ARGS]
+    lea rdx, [rsp + 0]
+    lea rcx, [rsp + 8]
+    call val_to_str
+    mov rdi, [rsp + 0]
+    mov rsi, [rsp + 8]
+    call vm_ls_find
+    test rax, rax
+    jz .done
+    mov dword [rax + LS_ACTIVE], 0
+
+.done:
+    add rsp, 32
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; RFC 6455 WebSocket Client (ws:// over TCP & wss:// over TLS 1.3)
+; ============================================================================
+
+; vm_ws_slot_ptr(edi=slot_idx) -> rax = slot* or 0
+vm_ws_slot_ptr:
+    cmp edi, WS_MAX_SLOTS
+    jae .bad
+    mov eax, edi
+    shl rax, 9                  ; * 512
+    lea rcx, [rel g_ws_slots]
+    add rax, rcx
+    ret
+.bad:
+    xor eax, eax
+    ret
+
+; vm_ws_raw_write(rdi=slot, rsi=buf, rdx=len) -> rax
+vm_ws_raw_write:
+    cmp dword [rdi + WS_IS_TLS], 0
+    jne .tls
+    mov edi, [rdi + WS_FD]
+    jmp sys_write_all
+.tls:
+    lea rdi, [rdi + WS_TLS_OFF]
+    jmp tls_write
+
+; vm_ws_raw_read(rdi=slot, rsi=buf, rdx=cap) -> rax
+vm_ws_raw_read:
+    cmp dword [rdi + WS_IS_TLS], 0
+    jne .tls
+    mov edi, [rdi + WS_FD]
+    jmp sys_read
+.tls:
+    lea rdi, [rdi + WS_TLS_OFF]
+    jmp tls_read
+
+; vm_ws_read_exact(rdi=slot, rsi=buf, rdx=len) -> rax (len or <=0 on err/EOF)
+vm_ws_read_exact:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    xor r14, r14
+.l:
+    test r13, r13
+    jz .ok
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    call vm_ws_raw_read
+    cmp rax, -EINTR
+    je .l
+    test rax, rax
+    jle .err
+    add r12, rax
+    sub r13, rax
+    add r14, rax
+    jmp .l
+.ok:
+    mov rax, r14
+    jmp .ret
+.err:
+    xor eax, eax
+.ret:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; vm_ws_send_frame(rdi=slot, esi=opcode, rdx=payload, rcx=len) -> rax (0 ok, -1 err)
+vm_ws_send_frame:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 4128               ; frame buffer (up to 4096 payload + 16 header + 4 mask)
+    mov rbx, rdi
+    mov r12d, esi               ; opcode
+    mov r13, rdx                ; payload
+    mov r14, rcx                ; len
+    cmp dword [rbx + WS_STATE], 1
+    jne .err
+    cmp r14, 4096
+    jbe .len_ok
+    mov r14, 4096
+.len_ok:
+    ; Generate 4-byte random masking key at [rsp + 4112]
+    lea rdi, [rsp + 4112]
+    mov esi, 4
+    xor edx, edx
+    call sys_getrandom
+
+    ; Build RFC 6455 masked client header
+    mov eax, r12d
+    or eax, 0x80                ; FIN=1
+    mov [rsp], al
+    mov r15d, 2                 ; hdr_len
+    cmp r14, 126
+    jae .ext16
+    mov eax, r14d
+    or eax, 0x80                ; MASK=1
+    mov [rsp + 1], al
+    jmp .put_mask
+.ext16:
+    mov byte [rsp + 1], 0xFE    ; MASK=1 | 126
+    mov eax, r14d
+    mov [rsp + 2], ah
+    mov [rsp + 3], al
+    mov r15d, 4
+.put_mask:
+    mov eax, [rsp + 4112]
+    mov [rsp + r15], eax
+    add r15d, 4
+
+    ; Mask payload bytes with 4-byte key
+    lea rdi, [rsp + r15]
+    xor ecx, ecx
+.mask_l:
+    cmp rcx, r14
+    jae .send_it
+    mov al, [r13 + rcx]
+    mov edx, ecx
+    and edx, 3
+    xor al, [rsp + 4112 + rdx]
+    mov [rdi + rcx], al
+    inc rcx
+    jmp .mask_l
+
+.send_it:
+    mov rdi, rbx
+    mov rsi, rsp
+    lea rdx, [r15 + r14]
+    call vm_ws_raw_write
+    test rax, rax
+    js .err
+    xor eax, eax
+    jmp .ret
+.err:
+    mov rax, -1
+.ret:
+    add rsp, 4128
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; vm_ws_close_slot(rdi=slot)
+vm_ws_close_slot:
+    test rdi, rdi
+    jz .ret
+    push rbx
+    mov rbx, rdi
+    cmp dword [rbx + WS_STATE], 1
+    jne .do_close
+    mov rdi, rbx
+    mov esi, 0x08               ; Close frame
+    lea rdx, [rel s_sp]
+    xor ecx, ecx
+    call vm_ws_send_frame
+.do_close:
+    mov dword [rbx + WS_STATE], 3
+    cmp dword [rbx + WS_IS_TLS], 0
+    je .close_fd
+    lea rdi, [rbx + WS_TLS_OFF]
+    call tls_close
+    mov dword [rbx + WS_IS_TLS], 0
+.close_fd:
+    mov edi, [rbx + WS_FD]
+    test edi, edi
+    js .done
+    call sys_close
+    mov dword [rbx + WS_FD], -1
+.done:
+    pop rbx
+.ret:
+    ret
+
+; vm_ws_close_all(rdi=vm)
+vm_ws_close_all:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    lea r12, [rel g_ws_slots]
+    xor r13d, r13d
+.l:
+    cmp r13d, WS_MAX_SLOTS
+    jae .d
+    cmp [r12 + WS_VM_PTR], rbx
+    jne .n
+    mov rdi, r12
+    call vm_ws_close_slot
+    mov qword [r12 + WS_VM_PTR], 0
+.n:
+    add r12, WS_SLOT_SIZE
+    inc r13d
+    jmp .l
+.d:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; vm_ws_has_open(rdi=vm) -> eax (1 if any open WS slot owned by vm)
+vm_ws_has_open:
+    lea rcx, [rel g_ws_slots]
+    xor edx, edx
+.l:
+    cmp edx, WS_MAX_SLOTS
+    jae .no
+    cmp [rcx + WS_VM_PTR], rdi
+    jne .n
+    cmp dword [rcx + WS_STATE], 1
+    je .yes
+.n:
+    add rcx, WS_SLOT_SIZE
+    inc edx
+    jmp .l
+.yes:
+    mov eax, 1
+    ret
+.no:
+    xor eax, eax
+    ret
+
+; vm_ws_poll_slot(rdi=vm, esi=slot_idx, edx=timeout_ms) -> eax (1 if callback ran)
+vm_ws_poll_slot:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    ; Stack: [rsp..4095]=payload_buf, [4096..4119]=ev_val, [4120..4143]=tmp_val,
+    ;        [4144..4167]=ret_val, [4168..4175]=pollfd, [4176..4191]=hdr_tmp
+    sub rsp, 4208
+    mov rbx, rdi                ; vm
+    mov r13d, edx               ; timeout_ms
+    xor r15d, r15d              ; ran = 0
+
+    mov edi, esi
+    call vm_ws_slot_ptr
+    test rax, rax
+    jz .done
+    mov r12, rax                ; slot*
+    cmp dword [r12 + WS_STATE], 1
+    jne .done
+
+    ; Fire deferred onopen callback once if registered
+    cmp dword [r12 + WS_OPEN_FIRED], 0
+    jne .chk_readable
+    mov eax, [r12 + WS_ONOPEN_FN]
+    test eax, eax
+    js .chk_readable
+    mov dword [r12 + WS_OPEN_FIRED], 1
+    mov dword [rbx + VM_STEPS], 0
+    mov dword [rbx + VM_ERROR], 0
+    mov dword [rbx + VM_SKIPPING], 0
+    mov dword [rbx + VM_RETURNING], 0
+    mov dword [rbx + VM_BREAK_FLAG], 0
+    mov rdi, rbx
+    mov esi, eax
+    xor edx, edx
+    xor ecx, ecx
+    lea r8, [rsp + 4144]
+    call js_call_fn
+    mov r15d, 1
+
+.chk_readable:
+    cmp dword [r12 + WS_STATE], 1
+    jne .done
+    ; If TLS already has buffered plaintext, skip poll
+    cmp dword [r12 + WS_IS_TLS], 0
+    je .do_poll
+    cmp dword [r12 + WS_TLS_OFF + TLS_PT_LEN], 0
+    ja .read_hdr
+.do_poll:
+    mov eax, [r12 + WS_FD]
+    test eax, eax
+    js .done
+    mov [rsp + 4168], eax       ; pfd.fd
+    mov word [rsp + 4172], POLLIN
+    mov word [rsp + 4174], 0
+    lea rdi, [rsp + 4168]
+    mov esi, 1
+    mov edx, r13d
+    call sys_poll
+    cmp rax, 1
+    jl .done
+    test word [rsp + 4174], POLLIN
+    jz .chk_hup
+
+.read_hdr:
+    ; Read 2-byte RFC 6455 frame header
+    mov rdi, r12
+    lea rsi, [rsp + 4176]
+    mov edx, 2
+    call vm_ws_read_exact
+    cmp rax, 2
+    jne .closed_peer
+
+    movzx r13d, byte [rsp + 4176] ; b0 (opcode = low 4 bits)
+    and r13d, 0x0F
+    movzx eax, byte [rsp + 4177]  ; b1
+    mov r14d, eax
+    and r14d, 0x7F                ; payload len
+    and eax, 0x80                 ; masked flag
+    mov [rsp + 4188], eax
+
+    cmp r14d, 126
+    jb .chk_mask
+    je .len16
+    ; 64-bit length
+    mov rdi, r12
+    lea rsi, [rsp + 4178]
+    mov edx, 8
+    call vm_ws_read_exact
+    cmp rax, 8
+    jne .closed_peer
+    mov eax, [rsp + 4182]
+    bswap eax
+    mov r14d, eax
+    jmp .chk_mask
+.len16:
+    mov rdi, r12
+    lea rsi, [rsp + 4178]
+    mov edx, 2
+    call vm_ws_read_exact
+    cmp rax, 2
+    jne .closed_peer
+    movzx eax, byte [rsp + 4178]
+    shl eax, 8
+    movzx ecx, byte [rsp + 4179]
+    or eax, ecx
+    mov r14d, eax
+
+.chk_mask:
+    cmp dword [rsp + 4188], 0
+    je .read_payload
+    mov rdi, r12
+    lea rsi, [rsp + 4180]
+    mov edx, 4
+    call vm_ws_read_exact
+    cmp rax, 4
+    jne .closed_peer
+
+.read_payload:
+    cmp r14d, 4095
+    jbe .pl_ok
+    mov r14d, 4095
+.pl_ok:
+    test r14d, r14d
+    jz .handle_op
+    mov rdi, r12
+    mov rsi, rsp
+    mov edx, r14d
+    call vm_ws_read_exact
+    cmp eax, r14d
+    jne .closed_peer
+    mov byte [rsp + r14], 0
+
+    cmp dword [rsp + 4188], 0
+    je .handle_op
+    xor ecx, ecx
+.unmask:
+    cmp ecx, r14d
+    jae .handle_op
+    mov edx, ecx
+    and edx, 3
+    mov al, [rsp + 4180 + rdx]
+    xor [rsp + rcx], al
+    inc ecx
+    jmp .unmask
+
+.handle_op:
+    cmp r13d, 0x08              ; Close frame
+    je .closed_peer
+    cmp r13d, 0x09              ; Ping -> reply Pong
+    je .do_pong
+    cmp r13d, 0x01              ; Text
+    je .do_msg
+    cmp r13d, 0x02              ; Binary
+    je .do_msg
+    jmp .done
+
+.do_pong:
+    mov rdi, r12
+    mov esi, 0x0A
+    mov rdx, rsp
+    mov ecx, r14d
+    call vm_ws_send_frame
+    jmp .done
+
+.do_msg:
+    mov eax, [r12 + WS_ONMSG_FN]
+    test eax, eax
+    js .done
+    push rax
+    mov rdi, rbx
+    mov rsi, rsp
+    add rsi, 8                  ; payload_buf
+    mov rdx, r14
+    call vm_arena_strdup
+    mov [rsp + 8 + 4120 + VAL_DATA], rax
+    mov dword [rsp + 8 + 4120 + VAL_TYPE], JVT_STR
+    mov [rsp + 8 + 4120 + VAL_LEN], r14
+    mov rdi, rbx
+    call vm_hobj_new
+    pop rcx                     ; fn_idx
+    test eax, eax
+    js .done
+    push rcx
+    push rax
+    mov rdi, rbx
+    mov esi, eax
+    lea rdx, [rel s_data]
+    mov ecx, 4
+    lea r8, [rsp + 16 + 4120]
+    call vm_hobj_set
+    pop rax                     ; ev_obj_id
+    pop rcx                     ; fn_idx
+    mov dword [rsp + 4096 + VAL_TYPE], JVT_HOBJ
+    mov [rsp + 4096 + VAL_DATA], rax
+    mov qword [rsp + 4096 + VAL_LEN], 0
+    mov dword [rbx + VM_STEPS], 0
+    mov dword [rbx + VM_ERROR], 0
+    mov dword [rbx + VM_SKIPPING], 0
+    mov dword [rbx + VM_RETURNING], 0
+    mov dword [rbx + VM_BREAK_FLAG], 0
+    mov rdi, rbx
+    mov esi, ecx
+    lea rdx, [rsp + 4096]
+    mov ecx, 1
+    lea r8, [rsp + 4144]
+    call js_call_fn
+    mov r15d, 1
+    jmp .done
+
+.chk_hup:
+    test word [rsp + 4174], POLLHUP | POLLERR
+    jz .done
+.closed_peer:
+    mov rdi, r12
+    call vm_ws_close_slot
+    mov eax, [r12 + WS_ONCLOSE_FN]
+    test eax, eax
+    js .done
+    mov dword [rbx + VM_STEPS], 0
+    mov dword [rbx + VM_ERROR], 0
+    mov dword [rbx + VM_SKIPPING], 0
+    mov dword [rbx + VM_RETURNING], 0
+    mov dword [rbx + VM_BREAK_FLAG], 0
+    mov rdi, rbx
+    mov esi, eax
+    xor edx, edx
+    xor ecx, ecx
+    lea r8, [rsp + 4144]
+    call js_call_fn
+    mov r15d, 1
+
+.done:
+    mov eax, r15d
+    add rsp, 4208
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; vm_ws_poll_all(rdi=vm) -> eax (1 if any WS callback ran)
+vm_ws_poll_all:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    xor r12d, r12d
+    xor r13d, r13d
+.l:
+    cmp r12d, WS_MAX_SLOTS
+    jae .d
+    mov edi, r12d
+    call vm_ws_slot_ptr
+    cmp [rax + WS_VM_PTR], rbx
+    jne .n
+    cmp dword [rax + WS_STATE], 1
+    jne .n
+    mov rdi, rbx
+    mov esi, r12d
+    xor edx, edx                ; non-blocking 0ms poll
+    call vm_ws_poll_slot
+    or r13d, eax
+.n:
+    inc r12d
+    jmp .l
+.d:
+    mov eax, r13d
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; vm_ws_get_prop(rdi=vm, esi=slot_idx, rdx=name_ptr, rcx=name_len, r8=out_val)
+vm_ws_get_prop:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rbx, rdi
+    mov r12d, esi
+    mov r13, rdx
+    mov r14, rcx
+    mov r15, r8
+
+    mov dword [rbx + VM_LAST_LV + LV_KIND], LV_WS_PROP
+    mov [rbx + VM_LAST_LV + LV_NODE_IDX], r12d
+    mov [rbx + VM_LAST_LV + LV_NAME_PTR], r13
+    mov [rbx + VM_LAST_LV + LV_NAME_LEN], r14
+
+    cmp dword [rbx + VM_SKIPPING], 0
+    jne .done
+
+    mov edi, r12d
+    call vm_ws_slot_ptr
+    test rax, rax
+    jz .done
+    mov r12, rax
+
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_readyState]
+    mov ecx, 10
+    call str_eq
+    test eax, eax
+    jz .done
+    mov dword [r15 + VAL_TYPE], JVT_INT
+    mov eax, [r12 + WS_STATE]
+    mov [r15 + VAL_DATA], rax
+.done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; vm_ws_set_prop(rdi=vm, esi=slot_idx, rdx=name_ptr, rcx=name_len, r8=val_ptr)
+vm_ws_set_prop:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 32
+    mov rbx, rdi
+    mov r13, rdx
+    mov r14, rcx
+    mov r15, r8
+    mov edi, esi
+    call vm_ws_slot_ptr
+    test rax, rax
+    jz .done
+    mov r12, rax
+
+    mov eax, -1
+    cmp dword [r15 + VAL_TYPE], JVT_FN
+    jne .have_fn
+    mov eax, [r15 + VAL_DATA]
+.have_fn:
+    mov [rsp], eax
+
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_onmessage]
+    mov ecx, 9
+    call str_eq
+    test eax, eax
+    jz .chk_open
+    mov eax, [rsp]
+    mov [r12 + WS_ONMSG_FN], eax
+    jmp .done
+
+.chk_open:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_onopen]
+    mov ecx, 6
+    call str_eq
+    test eax, eax
+    jz .chk_close
+    mov eax, [rsp]
+    mov [r12 + WS_ONOPEN_FN], eax
+    ; If already OPEN and not yet fired, invoke onopen immediately!
+    cmp dword [r12 + WS_STATE], 1
+    jne .done
+    cmp dword [r12 + WS_OPEN_FIRED], 0
+    jne .done
+    test eax, eax
+    js .done
+    mov dword [r12 + WS_OPEN_FIRED], 1
+    mov rdi, rbx
+    mov esi, eax
+    xor edx, edx
+    xor ecx, ecx
+    lea r8, [rsp + 8]
+    call js_call_fn
+    jmp .done
+
+.chk_close:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_onclose]
+    mov ecx, 7
+    call str_eq
+    test eax, eax
+    jz .done
+    mov eax, [rsp]
+    mov [r12 + WS_ONCLOSE_FN], eax
+.done:
+    add rsp, 32
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; vm_exec_ws_ctor(rdi=vm, rsi=pf, rdx=out_val)
+; Connects RFC 6455 WebSocket client over ws:// (TCP) or wss:// (TLS 1.3).
+vm_exec_ws_ctor:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    ; Stack: [0..1023]=io_buf, [1024..1279]=host, [1280..1535]=path,
+    ;        [1536..1551]=rand16, [1552..1583]=b64_key, [1584..1599]=sockaddr,
+    ;        [1600]=uptr, [1608]=ulen, [1616]=host_len, [1624]=path_len,
+    ;        [1632]=port, [1636]=is_tls, [1640]=slot_idx, [1644]=ip_be32
+    sub rsp, 1664
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+
+    ; Claim a free or closed WS slot
+    lea r14, [rel g_ws_slots]
+    xor ecx, ecx
+.find_slot:
+    cmp ecx, WS_MAX_SLOTS
+    jae .reuse_closed
+    cmp qword [r14 + WS_VM_PTR], 0
+    je .got_slot
+    add r14, WS_SLOT_SIZE
+    inc ecx
+    jmp .find_slot
+.reuse_closed:
+    lea r14, [rel g_ws_slots]
+    xor ecx, ecx
+.rc_l:
+    cmp ecx, WS_MAX_SLOTS
+    jae .done
+    cmp dword [r14 + WS_STATE], 3
+    je .got_slot
+    add r14, WS_SLOT_SIZE
+    inc ecx
+    jmp .rc_l
+
+.got_slot:
+    mov [rsp + 1640], ecx
+    mov rdi, r14
+    mov esi, WS_SLOT_SIZE
+    call mem_zero
+    mov [r14 + WS_VM_PTR], rbx
+    mov dword [r14 + WS_FD], -1
+    mov dword [r14 + WS_STATE], 3
+    mov dword [r14 + WS_ONOPEN_FN], -1
+    mov dword [r14 + WS_ONMSG_FN], -1
+    mov dword [r14 + WS_ONCLOSE_FN], -1
+
+    ; Always return JVT_WS handle (readyState=3 if connect fails)
+    mov dword [r13 + VAL_TYPE], JVT_WS
+    mov eax, [rsp + 1640]
+    mov [r13 + VAL_DATA], rax
+
+    cmp qword [r12 + PF_ARGC], 1
+    jb .done
+    mov rdi, rbx
+    lea rsi, [r12 + PF_ARGS]
+    lea rdx, [rsp + 1600]
+    lea rcx, [rsp + 1608]
+    call val_to_str
+
+    ; Parse ws:// or wss:// URL
+    mov rsi, [rsp + 1600]
+    mov rcx, [rsp + 1608]
+    mov dword [rsp + 1636], 0
+    mov dword [rsp + 1632], 80
+    cmp rcx, 6
+    jb .done
+    cmp dword [rsi], "wss:"
+    jne .chk_ws
+    cmp word [rsi + 4], "//"
+    jne .done
+    mov dword [rsp + 1636], 1
+    mov dword [rsp + 1632], 443
+    add rsi, 6
+    sub rcx, 6
+    jmp .parse_host
+.chk_ws:
+    cmp dword [rsi], "ws:/"
+    jne .done
+    cmp byte [rsi + 4], '/'
+    jne .done
+    add rsi, 5
+    sub rcx, 5
+
+.parse_host:
+    ; Extract host up to ':', '/', or end
+    xor edx, edx
+.ph_l:
+    cmp rdx, rcx
+    jae .ph_end
+    mov al, [rsi + rdx]
+    cmp al, ':'
+    je .ph_end
+    cmp al, '/'
+    je .ph_end
+    cmp edx, 254
+    jae .ph_end
+    mov [rsp + 1024 + rdx], al
+    inc edx
+    jmp .ph_l
+.ph_end:
+    mov byte [rsp + 1024 + rdx], 0
+    mov [rsp + 1616], rdx
+    test rdx, rdx
+    jz .done
+    add rsi, rdx
+    sub rcx, rdx
+
+    ; Optional :port
+    test rcx, rcx
+    jz .def_path
+    cmp byte [rsi], ':'
+    jne .parse_path
+    inc rsi
+    dec rcx
+    xor eax, eax
+.pp_l:
+    test rcx, rcx
+    jz .pp_d
+    movzx edx, byte [rsi]
+    sub edx, '0'
+    cmp edx, 9
+    ja .pp_d
+    imul eax, 10
+    add eax, edx
+    inc rsi
+    dec rcx
+    jmp .pp_l
+.pp_d:
+    test eax, eax
+    jz .parse_path
+    mov [rsp + 1632], eax
+
+.parse_path:
+    test rcx, rcx
+    jz .def_path
+    cmp rcx, 254
+    jbe .pl_ok
+    mov rcx, 254
+.pl_ok:
+    mov [rsp + 1624], rcx
+    lea rdi, [rsp + 1280]
+    mov rdx, rcx
+    call mem_copy
+    mov rcx, [rsp + 1624]
+    mov byte [rsp + 1280 + rcx], 0
+    jmp .do_dns
+.def_path:
+    mov word [rsp + 1280], '/'
+    mov qword [rsp + 1624], 1
+
+.do_dns:
+    lea rdi, [rsp + 1024]
+    mov rsi, [rsp + 1616]
+    lea rdx, [rsp + 1644]
+    call dns_resolve
+    test rax, rax
+    js .done
+
+    ; TCP socket + connect
+    mov edi, AF_INET
+    mov esi, SOCK_STREAM
+    xor edx, edx
+    call sys_socket
+    test rax, rax
+    js .done
+    mov [r14 + WS_FD], eax
+    mov r15d, eax
+
+    ; Fill sockaddr_in
+    mov qword [rsp + 1584], 0
+    mov qword [rsp + 1592], 0
+    mov word [rsp + 1584], AF_INET
+    mov eax, [rsp + 1632]
+    xchg al, ah                 ; htons(port)
+    mov [rsp + 1586], ax
+    mov eax, [rsp + 1644]
+    mov [rsp + 1588], eax
+
+    mov edi, r15d
+    lea rsi, [rsp + 1584]
+    mov edx, 16
+    call sys_connect
+    test rax, rax
+    js .fail_conn
+
+    ; Optional TLS 1.3 handshake for wss://
+    cmp dword [rsp + 1636], 0
+    je .build_req
+    lea rdi, [r14 + WS_TLS_OFF]
+    mov esi, r15d
+    lea rdx, [rsp + 1024]
+    mov rcx, [rsp + 1616]
+    call tls_connect
+    test rax, rax
+    js .fail_conn
+    mov dword [r14 + WS_IS_TLS], 1
+
+.build_req:
+    ; Generate 16 random bytes -> Base64 Sec-WebSocket-Key
+    lea rdi, [rsp + 1536]
+    mov esi, 16
+    xor edx, edx
+    call sys_getrandom
+    lea rdi, [rsp + 1536]
+    mov esi, 16
+    lea rdx, [rsp + 1552]
+    mov ecx, 32
+    call base64_encode
+    mov r15, rax                ; key_len
+
+    ; Build HTTP/1.1 Upgrade request into [rsp..1023]
+    mov rdi, rsp
+    lea rsi, [rel s_ws_hdr1]
+    mov edx, 4
+    call mem_copy
+    lea rdi, [rsp + 4]
+    lea rsi, [rsp + 1280]
+    mov rdx, [rsp + 1624]
+    push rdi
+    call mem_copy
+    pop rdi
+    add rdi, [rsp + 1624]
+    lea rsi, [rel s_ws_hdr2]
+    mov edx, 17
+    push rdi
+    call mem_copy
+    pop rdi
+    add rdi, 17
+    lea rsi, [rsp + 1024]
+    mov rdx, [rsp + 1616]
+    push rdi
+    call mem_copy
+    pop rdi
+    add rdi, [rsp + 1616]
+    lea rsi, [rel s_ws_hdr3]
+    mov edx, 64
+    push rdi
+    call mem_copy
+    pop rdi
+    add rdi, 64
+    lea rsi, [rsp + 1552]
+    mov rdx, r15
+    push rdi
+    call mem_copy
+    pop rdi
+    add rdi, r15
+    lea rsi, [rel s_ws_hdr4]
+    mov edx, 31
+    push rdi
+    call mem_copy
+    pop rdi
+    add rdi, 31
+    sub rdi, rsp                ; total req len
+
+    mov rdx, rdi
+    mov rdi, r14
+    mov rsi, rsp
+    call vm_ws_raw_write
+    test rax, rax
+    js .fail_conn
+
+    ; Read HTTP/1.1 101 Switching Protocols response until \r\n\r\n
+    xor r15d, r15d
+.read_resp:
+    cmp r15d, 1020
+    jae .fail_conn
+    mov rdi, r14
+    lea rsi, [rsp + r15]
+    mov edx, 1
+    call vm_ws_raw_read
+    cmp rax, 1
+    jne .fail_conn
+    inc r15d
+    cmp r15d, 4
+    jb .read_resp
+    cmp dword [rsp + r15 - 4], 0x0A0D0A0D
+    jne .read_resp
+    mov byte [rsp + r15], 0
+
+    ; Verify " 101 " in response status line
+    mov rdi, rsp
+    mov rsi, r15
+    lea rdx, [rel s_ws_101]
+    mov ecx, 5
+    call str_find_substr
+    test rax, rax
+    js .fail_conn
+
+    mov dword [r14 + WS_STATE], 1 ; OPEN!
+    jmp .done
+
+.fail_conn:
+    mov rdi, r14
+    call vm_ws_close_slot
+.done:
+    add rsp, 1664
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; vm_exec_ws(rdi=vm, rsi=pf, rdx=out_val)
+vm_exec_ws:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 32
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14d, [r12 + PF_OBJ + VAL_DATA] ; slot_idx
+    mov edi, r14d
+    call vm_ws_slot_ptr
+    test rax, rax
+    jz .done
+    mov r15, rax
+
+    ; ws.send(str)
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_send]
+    mov ecx, 4
+    call str_eq
+    test eax, eax
+    jz .chk_close
+    cmp qword [r12 + PF_ARGC], 1
+    jb .done
+    mov rdi, rbx
+    lea rsi, [r12 + PF_ARGS]
+    lea rdx, [rsp]
+    lea rcx, [rsp + 8]
+    call val_to_str
+    mov rdi, r15
+    mov esi, 0x01               ; text frame
+    mov rdx, [rsp]
+    mov rcx, [rsp + 8]
+    call vm_ws_send_frame
+    ; Poll briefly (5ms) so fast echo servers dispatch onmessage right away
+    mov rdi, rbx
+    mov esi, r14d
+    mov edx, 5
+    call vm_ws_poll_slot
+    jmp .done
+
+.chk_close:
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_close]
+    mov ecx, 5
+    call str_eq
+    test eax, eax
+    jz .chk_poll
+    mov rdi, r15
+    call vm_ws_close_slot
+    jmp .done
+
+.chk_poll:
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_poll]
+    mov ecx, 4
+    call str_eq
+    test eax, eax
+    jz .done
+    mov edx, 10
+    cmp qword [r12 + PF_ARGC], 1
+    jb .do_poll
+    lea rdi, [r12 + PF_ARGS]
+    call val_to_int
+    mov edx, eax
+.do_poll:
+    mov rdi, rbx
+    mov esi, r14d
+    call vm_ws_poll_slot
+    mov dword [r13 + VAL_TYPE], JVT_BOOL
+    mov [r13 + VAL_DATA], rax
+
+.done:
+    add rsp, 32
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; WebGL 3D Context Bindings (calls src/render/webgl.asm)
+; ============================================================================
+vm_webgl_get_prop:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+
+    mov rdi, rbx
+    mov rsi, r12
+    lea rdx, [rel s_COLOR_BUF_BIT]
+    mov ecx, 16
+    call str_eq
+    test eax, eax
+    jz .p2
+    mov eax, 0x4000
+    jmp .set_i
+.p2:
+    mov rdi, rbx
+    mov rsi, r12
+    lea rdx, [rel s_DEPTH_BUF_BIT]
+    mov ecx, 16
+    call str_eq
+    test eax, eax
+    jz .p3
+    mov eax, 0x0100
+    jmp .set_i
+.p3:
+    mov rdi, rbx
+    mov rsi, r12
+    lea rdx, [rel s_DEPTH_TEST]
+    mov ecx, 10
+    call str_eq
+    test eax, eax
+    jz .p4
+    mov eax, 0x0B71
+    jmp .set_i
+.p4:
+    mov rdi, rbx
+    mov rsi, r12
+    lea rdx, [rel s_TRIANGLES]
+    mov ecx, 9
+    call str_eq
+    test eax, eax
+    jz .done
+    mov eax, 4
+.set_i:
+    mov dword [r13 + VAL_TYPE], JVT_INT
+    mov [r13 + VAL_DATA], rax
+.done:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; Helper: f64 in [rdi] (JsVal*) -> clamped 0..255 byte in eax
+vm_val_to_u8_norm:
+    call val_to_f64
+    mulsd xmm0, [rel f64_255]
+    cvttsd2si eax, xmm0
+    test eax, eax
+    jns .c255
+    xor eax, eax
+.c255:
+    cmp eax, 255
+    jbe .ok
+    mov eax, 255
+.ok:
+    ret
+
+; vm_exec_webgl(rdi=vm, rsi=pf, rdx=out_val)
+vm_exec_webgl:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 128                ; [0..63]=f32[16] MVP/light, [64..87]=rx/ry/rz f64
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14d, [r12 + PF_OBJ + VAL_DATA] ; canvas_idx
+    cmp r14d, MAX_CANVASES
+    jae .done
+
+    ; gl.clearColor(r, g, b, a)
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_clearColor]
+    mov ecx, 10
+    call str_eq
+    test eax, eax
+    jz .chk_clear
+    cmp qword [r12 + PF_ARGC], 3
+    jb .done
+    lea rdi, [r12 + PF_ARGS]
+    call vm_val_to_u8_norm
+    shl eax, 16                 ; R
+    mov r15d, eax
+    lea rdi, [r12 + PF_ARGS + VAL_SIZE]
+    call vm_val_to_u8_norm
+    shl eax, 8                  ; G
+    or r15d, eax
+    lea rdi, [r12 + PF_ARGS + VAL_SIZE * 2]
+    call vm_val_to_u8_norm      ; B
+    or r15d, eax
+    mov eax, 255
+    cmp qword [r12 + PF_ARGC], 4
+    jb .cc_a
+    lea rdi, [r12 + PF_ARGS + VAL_SIZE * 3]
+    call vm_val_to_u8_norm
+.cc_a:
+    shl eax, 24                 ; A
+    or r15d, eax
+    lea rcx, [rel g_webgl_clear_col]
+    mov [rcx + r14 * 4], r15d
+    jmp .done
+
+.chk_clear:
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_clear]
+    mov ecx, 5
+    call str_eq
+    test eax, eax
+    jz .chk_mvp
+    lea rcx, [rel g_webgl_clear_col]
+    mov esi, [rcx + r14 * 4]
+    mov edi, r14d
+    call webgl_clear
+    mov rax, [rbx + VM_DOC]
+    mov dword [rax + DOC_DIRTY], 1
+    jmp .done
+
+.chk_mvp:
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_setMVP]
+    mov ecx, 6
+    call str_eq
+    test eax, eax
+    jz .chk_light
+    cmp qword [r12 + PF_ARGC], 1
+    jb .done
+    cmp dword [r12 + PF_ARGS + VAL_TYPE], JVT_ARR
+    jne .done
+    mov eax, [r12 + PF_ARGS + VAL_DATA]
+    cmp eax, VM_MAX_ARRS
+    jae .done
+    shl rax, 5
+    lea r15, [rbx + VM_ARRS_OFF + rax]
+    mov ecx, [r15 + HARR_LEN]
+    cmp ecx, 16
+    jb .done
+    xor ecx, ecx
+.mvp_l:
+    cmp ecx, 16
+    jae .mvp_go
+    push rcx
+    imul rax, rcx, VAL_SIZE
+    mov rdi, [r15 + HARR_DATA]
+    add rdi, rax
+    call val_to_f64
+    cvtsd2ss xmm0, xmm0
+    pop rcx
+    movss [rsp + rcx * 4], xmm0
+    inc ecx
+    jmp .mvp_l
+.mvp_go:
+    mov edi, r14d
+    mov rsi, rsp
+    call webgl_set_mvp
+    jmp .done
+
+.chk_light:
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_setLight]
+    mov ecx, 8
+    call str_eq
+    test eax, eax
+    jz .chk_wire
+    cmp qword [r12 + PF_ARGC], 3
+    jb .done
+    xor ecx, ecx
+.lt_l:
+    cmp ecx, 3
+    jae .lt_go
+    push rcx
+    imul rax, rcx, VAL_SIZE
+    lea rdi, [r12 + PF_ARGS + rax]
+    call val_to_f64
+    cvtsd2ss xmm0, xmm0
+    pop rcx
+    movss [rsp + rcx * 4], xmm0
+    inc ecx
+    jmp .lt_l
+.lt_go:
+    mov edi, r14d
+    mov rsi, rsp
+    call webgl_set_light
+    jmp .done
+
+.chk_wire:
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_setWireframe]
+    mov ecx, 12
+    call str_eq
+    test eax, eax
+    jz .chk_torus
+    xor esi, esi
+    cmp qword [r12 + PF_ARGC], 1
+    jb .wf_go
+    lea rdi, [r12 + PF_ARGS]
+    call val_is_truthy
+    mov esi, eax
+.wf_go:
+    mov edi, r14d
+    call webgl_set_wireframe
+    jmp .done
+
+.chk_torus:
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_drawTorus]
+    mov ecx, 9
+    call str_eq
+    test eax, eax
+    jz .chk_ico
+    xor r15d, r15d              ; mesh_id = 0 (torus)
+    jmp .do_preset
+
+.chk_ico:
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_drawIcosahedron]
+    mov ecx, 15
+    call str_eq
+    test eax, eax
+    jz .chk_cube
+    mov r15d, 1                 ; mesh_id = 1 (icosahedron)
+    jmp .do_preset
+
+.chk_cube:
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_drawCube]
+    mov ecx, 8
+    call str_eq
+    test eax, eax
+    jz .chk_preset
+    mov r15d, 2                 ; mesh_id = 2 (dual/cube)
+    jmp .do_preset
+
+.chk_preset:
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_drawPreset]
+    mov ecx, 10
+    call str_eq
+    test eax, eax
+    jz .chk_tris
+    xor r15d, r15d
+    xorpd xmm0, xmm0
+    movsd [rsp + 64], xmm0
+    movsd [rsp + 72], xmm0
+    movsd [rsp + 80], xmm0
+    mov dword [rsp + 88], 0
+    cmp qword [r12 + PF_ARGC], 1
+    jb .pr_go
+    lea rdi, [r12 + PF_ARGS]
+    call val_to_int
+    mov r15d, eax               ; mesh_id
+    cmp qword [r12 + PF_ARGC], 2
+    jb .pr_go
+    lea rdi, [r12 + PF_ARGS + VAL_SIZE]
+    call val_to_f64
+    movsd [rsp + 64], xmm0
+    cmp qword [r12 + PF_ARGC], 3
+    jb .pr_go
+    lea rdi, [r12 + PF_ARGS + VAL_SIZE * 2]
+    call val_to_f64
+    movsd [rsp + 72], xmm0
+    cmp qword [r12 + PF_ARGC], 4
+    jb .pr_go
+    lea rdi, [r12 + PF_ARGS + VAL_SIZE * 3]
+    call val_to_f64
+    movsd [rsp + 80], xmm0
+    cmp qword [r12 + PF_ARGC], 5
+    jb .pr_go
+    lea rdi, [r12 + PF_ARGS + VAL_SIZE * 4]
+    call val_is_truthy
+    mov [rsp + 88], eax
+    jmp .pr_go
+
+.do_preset:
+    xorpd xmm0, xmm0
+    movsd [rsp + 64], xmm0
+    movsd [rsp + 72], xmm0
+    movsd [rsp + 80], xmm0
+    mov dword [rsp + 88], 0
+    cmp qword [r12 + PF_ARGC], 1
+    jb .pr_go
+    lea rdi, [r12 + PF_ARGS]
+    call val_to_f64
+    movsd [rsp + 64], xmm0
+    cmp qword [r12 + PF_ARGC], 2
+    jb .pr_go
+    lea rdi, [r12 + PF_ARGS + VAL_SIZE]
+    call val_to_f64
+    movsd [rsp + 72], xmm0
+    cmp qword [r12 + PF_ARGC], 3
+    jb .pr_go
+    lea rdi, [r12 + PF_ARGS + VAL_SIZE * 2]
+    call val_to_f64
+    movsd [rsp + 80], xmm0
+    cmp qword [r12 + PF_ARGC], 4
+    jb .pr_go
+    lea rdi, [r12 + PF_ARGS + VAL_SIZE * 3]
+    call val_is_truthy
+    mov [rsp + 88], eax
+.pr_go:
+    mov edi, r14d               ; canvas_idx
+    mov esi, r15d               ; mesh_id
+    movsd xmm0, [rsp + 64]
+    movsd xmm1, [rsp + 72]
+    movsd xmm2, [rsp + 80]
+    mov edx, [rsp + 88]         ; wireframe
+    call webgl_draw_preset
+    mov dword [r13 + VAL_TYPE], JVT_INT
+    mov [r13 + VAL_DATA], rax
+    mov rax, [rbx + VM_DOC]
+    mov dword [rax + DOC_DIRTY], 1
+    jmp .done
+
+.chk_tris:
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_drawTriangles]
+    mov ecx, 13
+    call str_eq
+    test eax, eax
+    jz .done                    ; viewport / enable safely no-op
+    cmp qword [r12 + PF_ARGC], 4
+    jb .done
+    cmp dword [r12 + PF_ARGS + VAL_TYPE], JVT_ARR
+    jne .done
+    cmp dword [r12 + PF_ARGS + VAL_SIZE + VAL_TYPE], JVT_ARR
+    jne .done
+    cmp dword [r12 + PF_ARGS + VAL_SIZE * 2 + VAL_TYPE], JVT_ARR
+    jne .done
+    lea rdi, [r12 + PF_ARGS + VAL_SIZE * 3]
+    call val_to_int
+    cmp rax, 1
+    jl .done
+    cmp rax, 1024
+    jle .tc_ok
+    mov eax, 1024
+.tc_ok:
+    mov r15d, eax               ; tri_count
+    ; Allocate temp buffer: verts(9*4) + norms(9*4) + cols(4) = 76 bytes/tri
+    imul rdi, r15, 76
+    add rdi, 64
+    mov [rsp + 96], rdi
+    call mem_alloc_pages
+    test rax, rax
+    jz .done
+    mov [rsp + 104], rax        ; buf_base (verts)
+    imul rcx, r15, 36
+    lea rdx, [rax + rcx]
+    mov [rsp + 112], rdx        ; norms
+    lea rdx, [rdx + rcx]
+    mov [rsp + 120], rdx        ; cols
+
+    ; Convert vertsArr -> f32[tri_count * 9]
+    mov eax, [r12 + PF_ARGS + VAL_DATA]
+    cmp eax, VM_MAX_ARRS
+    jae .free_tris
+    shl rax, 5
+    lea r8, [rbx + VM_ARRS_OFF + rax]
+    imul r9d, r15d, 9
+    mov r10, [rsp + 104]
+    xor ecx, ecx
+.cv_v:
+    cmp ecx, r9d
+    jae .cv_n_init
+    cmp ecx, [r8 + HARR_LEN]
+    jae .cv_n_init
+    push rcx
+    push r8
+    push r9
+    push r10
+    imul rax, rcx, VAL_SIZE
+    mov rdi, [r8 + HARR_DATA]
+    add rdi, rax
+    call val_to_f64
+    cvtsd2ss xmm0, xmm0
+    pop r10
+    pop r9
+    pop r8
+    pop rcx
+    movss [r10 + rcx * 4], xmm0
+    inc ecx
+    jmp .cv_v
+
+.cv_n_init:
+    mov eax, [r12 + PF_ARGS + VAL_SIZE + VAL_DATA]
+    cmp eax, VM_MAX_ARRS
+    jae .free_tris
+    shl rax, 5
+    lea r8, [rbx + VM_ARRS_OFF + rax]
+    mov r10, [rsp + 112]
+    xor ecx, ecx
+.cv_n:
+    cmp ecx, r9d
+    jae .cv_c_init
+    cmp ecx, [r8 + HARR_LEN]
+    jae .cv_c_init
+    push rcx
+    push r8
+    push r9
+    push r10
+    imul rax, rcx, VAL_SIZE
+    mov rdi, [r8 + HARR_DATA]
+    add rdi, rax
+    call val_to_f64
+    cvtsd2ss xmm0, xmm0
+    pop r10
+    pop r9
+    pop r8
+    pop rcx
+    movss [r10 + rcx * 4], xmm0
+    inc ecx
+    jmp .cv_n
+
+.cv_c_init:
+    mov eax, [r12 + PF_ARGS + VAL_SIZE * 2 + VAL_DATA]
+    cmp eax, VM_MAX_ARRS
+    jae .free_tris
+    shl rax, 5
+    lea r8, [rbx + VM_ARRS_OFF + rax]
+    mov r10, [rsp + 120]
+    xor ecx, ecx
+.cv_c:
+    cmp ecx, r15d
+    jae .draw_tris_go
+    cmp ecx, [r8 + HARR_LEN]
+    jae .draw_tris_go
+    push rcx
+    push r8
+    push r10
+    imul rax, rcx, VAL_SIZE
+    mov rdi, [r8 + HARR_DATA]
+    add rdi, rax
+    call val_to_int
+    pop r10
+    pop r8
+    pop rcx
+    mov [r10 + rcx * 4], eax
+    inc ecx
+    jmp .cv_c
+
+.draw_tris_go:
+    mov edi, r14d
+    mov rsi, [rsp + 104]
+    mov rdx, [rsp + 112]
+    mov rcx, [rsp + 120]
+    mov r8d, r15d
+    call webgl_draw_triangles
+    mov rax, [rbx + VM_DOC]
+    mov dword [rax + DOC_DIRTY], 1
+    mov dword [r13 + VAL_TYPE], JVT_INT
+    mov [r13 + VAL_DATA], r15
+
+.free_tris:
+    mov rdi, [rsp + 104]
+    mov rsi, [rsp + 96]
+    call mem_free_pages
+
+.done:
+    add rsp, 128
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; ============================================================================
+; Web Audio API Bindings (AudioContext / OfflineAudioContext -> audio.asm)
+; ============================================================================
+vm_audioctx_get_prop:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rbx, rdi                ; sampleRate
+    mov r12, rsi                ; name_ptr
+    mov r13, rdx                ; name_len
+    mov r14, rcx                ; out_val
+
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel s_destination]
+    mov ecx, 11
+    call str_eq
+    test eax, eax
+    jz .chk_sr
+    mov dword [r14 + VAL_TYPE], JVT_OBJ
+    mov qword [r14 + VAL_DATA], OBJ_AUDIO_DEST
+    jmp .done
+.chk_sr:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel s_sampleRate]
+    mov ecx, 10
+    call str_eq
+    test eax, eax
+    jz .chk_ct
+    mov dword [r14 + VAL_TYPE], JVT_INT
+    mov [r14 + VAL_DATA], rbx
+    jmp .done
+.chk_ct:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel s_currentTime]
+    mov ecx, 11
+    call str_eq
+    test eax, eax
+    jz .done
+    mov dword [r14 + VAL_TYPE], JVT_FLOAT
+    mov qword [r14 + VAL_DATA], 0
+.done:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; vm_exec_audioctx(rdi=vm, rsi=pf, rdx=out_val)
+vm_exec_audioctx:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 2096               ; [0..2047]=f32[512] waveform, [2048..2071]=tmp_val
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+
+    ; ctx.createOscillator()
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_createOsc]
+    mov ecx, 16
+    call str_eq
+    test eax, eax
+    jz .chk_gain
+
+    ; Create frequency AudioParam { value: 440.0 }
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .done
+    mov r14d, eax               ; freq_obj_id
+    mov dword [rsp + 2048 + VAL_TYPE], JVT_FLOAT
+    mov rax, [rel f64_440]
+    mov [rsp + 2048 + VAL_DATA], rax
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [rel s_value]
+    mov ecx, 5
+    lea r8, [rsp + 2048]
+    call vm_hobj_set
+
+    ; Create osc HOBJ { type: "sine", frequency: freq_obj }
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .done
+    mov r15d, eax               ; osc_obj_id
+    imul rcx, r15, HOBJ_SIZE
+    or dword [rbx + VM_OBJS_OFF + rcx + HOBJ_FLAGS], OBJF_AUDIONODE
+    mov qword [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA], 1     ; kind = osc
+    mov qword [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA2], -1   ; connected gain = none
+
+    mov dword [rsp + 2048 + VAL_TYPE], JVT_STR
+    lea rax, [rel s_sine]
+    mov [rsp + 2048 + VAL_DATA], rax
+    mov qword [rsp + 2048 + VAL_LEN], 4
+    mov rdi, rbx
+    mov esi, r15d
+    lea rdx, [rel s_type]
+    mov ecx, 4
+    lea r8, [rsp + 2048]
+    call vm_hobj_set
+
+    mov dword [rsp + 2048 + VAL_TYPE], JVT_HOBJ
+    mov [rsp + 2048 + VAL_DATA], r14
+    mov rdi, rbx
+    mov esi, r15d
+    lea rdx, [rel s_frequency]
+    mov ecx, 9
+    lea r8, [rsp + 2048]
+    call vm_hobj_set
+
+    mov dword [r13 + VAL_TYPE], JVT_HOBJ
+    mov [r13 + VAL_DATA], r15
+    jmp .done
+
+.chk_gain:
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_createGain]
+    mov ecx, 10
+    call str_eq
+    test eax, eax
+    jz .chk_wf
+
+    ; Create gain AudioParam { value: 1.0 }
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .done
+    mov r14d, eax
+    mov dword [rsp + 2048 + VAL_TYPE], JVT_FLOAT
+    mov rax, [rel f64_one]
+    mov [rsp + 2048 + VAL_DATA], rax
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [rel s_value]
+    mov ecx, 5
+    lea r8, [rsp + 2048]
+    call vm_hobj_set
+
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .done
+    mov r15d, eax
+    imul rcx, r15, HOBJ_SIZE
+    or dword [rbx + VM_OBJS_OFF + rcx + HOBJ_FLAGS], OBJF_AUDIONODE
+    mov qword [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA], 2     ; kind = gain
+    mov qword [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA2], -1
+
+    mov dword [rsp + 2048 + VAL_TYPE], JVT_HOBJ
+    mov [rsp + 2048 + VAL_DATA], r14
+    mov rdi, rbx
+    mov esi, r15d
+    lea rdx, [rel s_gain]
+    mov ecx, 4
+    lea r8, [rsp + 2048]
+    call vm_hobj_set
+
+    mov dword [r13 + VAL_TYPE], JVT_HOBJ
+    mov [r13 + VAL_DATA], r15
+    jmp .done
+
+.chk_wf:
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_getWaveform]
+    mov ecx, 11
+    call str_eq
+    test eax, eax
+    jz .chk_reset
+
+    mov r14d, 128               ; default n
+    cmp qword [r12 + PF_ARGC], 1
+    jb .wf_t
+    lea rdi, [r12 + PF_ARGS]
+    call val_to_int
+    cmp rax, 1
+    jl .wf_t
+    cmp rax, 512
+    jle .wf_n_ok
+    mov eax, 512
+.wf_n_ok:
+    mov r14d, eax
+.wf_t:
+    xorpd xmm0, xmm0
+    cmp qword [r12 + PF_ARGC], 2
+    jb .wf_call
+    lea rdi, [r12 + PF_ARGS + VAL_SIZE]
+    call val_to_f64
+.wf_call:
+    mov rdi, rsp
+    mov esi, r14d
+    call audio_get_waveform
+
+    mov rdi, rbx
+    mov esi, r14d
+    call vm_harr_new
+    test eax, eax
+    js .done
+    mov r15d, eax
+    mov dword [r13 + VAL_TYPE], JVT_ARR
+    mov [r13 + VAL_DATA], rax
+
+    xor ecx, ecx
+.wf_push:
+    cmp ecx, r14d
+    jae .done
+    push rcx
+    cvtss2sd xmm0, [rsp + 8 + rcx * 4]
+    mov dword [rsp + 8 + 2048 + VAL_TYPE], JVT_FLOAT
+    movsd [rsp + 8 + 2048 + VAL_DATA], xmm0
+    mov rdi, rbx
+    mov esi, r15d
+    lea rdx, [rsp + 8 + 2048]
+    call vm_harr_push
+    pop rcx
+    inc ecx
+    jmp .wf_push
+
+.chk_reset:
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_reset]
+    mov ecx, 5
+    call str_eq
+    test eax, eax
+    jz .done
+    call audio_reset
+
+.done:
+    add rsp, 2096
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; vm_exec_audionode(rdi=vm, rsi=pf, rdx=out_val, rcx=hobj_ptr)
+vm_exec_audionode:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    ; [0..23]=tmp1, [24..47]=tmp2, [48]=freq, [56]=gain, [64]=start, [72]=dur, [80]=p1, [88]=l1
+    sub rsp, 96
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+
+    ; node.connect(dest)
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_connect]
+    mov ecx, 7
+    call str_eq
+    test eax, eax
+    jz .chk_start
+    cmp qword [r12 + PF_ARGC], 1
+    jb .done
+    ; If osc connecting to gain HOBJ, save gain HOBJ id in HOBJ_EXTRA2
+    cmp qword [r14 + HOBJ_EXTRA], 1
+    jne .conn_ret
+    cmp dword [r12 + PF_ARGS + VAL_TYPE], JVT_HOBJ
+    jne .conn_ret
+    mov eax, [r12 + PF_ARGS + VAL_DATA]
+    cmp eax, VM_MAX_OBJS
+    jae .conn_ret
+    imul rcx, rax, HOBJ_SIZE
+    test dword [rbx + VM_OBJS_OFF + rcx + HOBJ_FLAGS], OBJF_AUDIONODE
+    jz .conn_ret
+    cmp qword [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA], 2
+    jne .conn_ret
+    mov [r14 + HOBJ_EXTRA2], rax
+.conn_ret:
+    mov rdi, r13
+    lea rsi, [r12 + PF_ARGS]
+    call val_copy
+    jmp .done
+
+.chk_start:
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_start]
+    mov ecx, 5
+    call str_eq
+    test eax, eax
+    jz .done                    ; stop() cleanly no-ops
+    cmp qword [r14 + HOBJ_EXTRA], 1
+    jne .done
+
+    ; Defaults: wave=0(sine), freq=440.0, gain=0.5, start=0.0, dur=10.0
+    xor r15d, r15d
+    mov rax, [rel f64_440]
+    mov [rsp + 48], rax
+    mov rax, [rel f64_half]
+    mov [rsp + 56], rax
+    mov qword [rsp + 64], 0
+    mov rax, [rel f64_ten]
+    mov [rsp + 72], rax
+
+    ; Read osc.type
+    lea rdi, [rsp + 0]
+    call val_set_null
+    mov rdi, rbx
+    mov esi, [r12 + PF_OBJ + VAL_DATA]
+    lea rdx, [rel s_type]
+    mov ecx, 4
+    lea r8, [rsp + 0]
+    call vm_hobj_get
+    cmp dword [rsp + 0 + VAL_TYPE], JVT_STR
+    jne .get_freq
+    mov rdi, [rsp + 0 + VAL_DATA]
+    mov rsi, [rsp + 0 + VAL_LEN]
+    lea rdx, [rel s_square]
+    mov ecx, 6
+    call str_eq_ci
+    test eax, eax
+    jz .chk_saw
+    mov r15d, 1
+    jmp .get_freq
+.chk_saw:
+    mov rdi, [rsp + 0 + VAL_DATA]
+    mov rsi, [rsp + 0 + VAL_LEN]
+    lea rdx, [rel s_sawtooth]
+    mov ecx, 8
+    call str_eq_ci
+    test eax, eax
+    jz .chk_tri
+    mov r15d, 2
+    jmp .get_freq
+.chk_tri:
+    mov rdi, [rsp + 0 + VAL_DATA]
+    mov rsi, [rsp + 0 + VAL_LEN]
+    lea rdx, [rel s_triangle]
+    mov ecx, 8
+    call str_eq_ci
+    test eax, eax
+    jz .get_freq
+    mov r15d, 3
+
+.get_freq:
+    lea rdi, [rsp + 0]
+    call val_set_null
+    mov rdi, rbx
+    mov esi, [r12 + PF_OBJ + VAL_DATA]
+    lea rdx, [rel s_frequency]
+    mov ecx, 9
+    lea r8, [rsp + 0]
+    call vm_hobj_get
+    cmp dword [rsp + 0 + VAL_TYPE], JVT_HOBJ
+    jne .get_gain
+    lea rdi, [rsp + 24]
+    call val_set_null
+    mov rdi, rbx
+    mov esi, [rsp + 0 + VAL_DATA]
+    lea rdx, [rel s_value]
+    mov ecx, 5
+    lea r8, [rsp + 24]
+    call vm_hobj_get
+    lea rdi, [rsp + 24]
+    call val_to_f64
+    movsd [rsp + 48], xmm0
+
+.get_gain:
+    mov rax, [r14 + HOBJ_EXTRA2]
+    test rax, rax
+    js .get_args
+    lea rdi, [rsp + 0]
+    call val_set_null
+    mov rdi, rbx
+    mov esi, eax
+    lea rdx, [rel s_gain]
+    mov ecx, 4
+    lea r8, [rsp + 0]
+    call vm_hobj_get
+    cmp dword [rsp + 0 + VAL_TYPE], JVT_HOBJ
+    jne .get_args
+    lea rdi, [rsp + 24]
+    call val_set_null
+    mov rdi, rbx
+    mov esi, [rsp + 0 + VAL_DATA]
+    lea rdx, [rel s_value]
+    mov ecx, 5
+    lea r8, [rsp + 24]
+    call vm_hobj_get
+    lea rdi, [rsp + 24]
+    call val_to_f64
+    movsd [rsp + 56], xmm0
+
+.get_args:
+    cmp qword [r12 + PF_ARGC], 1
+    jb .call_audio
+    lea rdi, [r12 + PF_ARGS]
+    call val_to_f64
+    movsd [rsp + 64], xmm0
+    cmp qword [r12 + PF_ARGC], 2
+    jb .call_audio
+    lea rdi, [r12 + PF_ARGS + VAL_SIZE]
+    call val_to_f64
+    movsd [rsp + 72], xmm0
+
+.call_audio:
+    mov edi, r15d
+    movsd xmm0, [rsp + 48]
+    movsd xmm1, [rsp + 56]
+    movsd xmm2, [rsp + 64]
+    movsd xmm3, [rsp + 72]
+    call audio_add_osc
+
+.done:
+    add rsp, 96
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
     ret

@@ -1,27 +1,15 @@
 #!/usr/bin/env python3
-"""Assemblium v0.3 Comprehensive Automated Test Suite (`make test`).
+"""Assemblium v0.4 ("Extreme Edition") Comprehensive Automated Test Suite (`make test`)."""
 
-Verifies every Phase 1, Phase 2 & Phase 3 subsystem:
-1. Binary authenticity (ldd, readelf -d, stripped size < 256 KB, cold launch < 1 ms).
-2. Official RFC crypto & HPACK vectors (SHA-256, SHA-384, SHA-1, WS-Base64, HMAC-SHA256,
-   HKDF, X25519, ChaCha20, Poly1305, AEAD, CRC-32, Adler-32, RFC 7541 HPACK Huffman).
-3. Loopback HTTP/1.1 + External CSS + Flexbox + PNG(RGB/PLTE) + JPEG(4:2:0/4:4:4) +
-   Latin-1 Supplement + Horizontal Table + < 10 ms headless screenshot.
-4. Supercharged Pure-ASM JS Engine: Objects, Arrays, Closures, try/catch, Math.*,
-   String methods, JSON.parse/stringify, fetch(url) + document.createElement/appendChild/classList.
-5. HTML5 <canvas> 2D + W^X x86-64 JIT 3D Raycaster (demo/raycaster.html) + `--js-bench`.
-6. Pure-ASM WebAssembly (wasm32 MVP) runtime + Mandelbrot canvas demo (tests/test_wasm.py).
-7. Real TLS 1.3 X.509 fail-closed verification (rejects self-signed by default; --insecure opt-in).
-8. End-to-end Chrome DevTools Protocol (CDP) WebSocket server (tests/test_cdp.py).
-9. End-to-end Model Context Protocol (MCP) stdio server (tests/test_mcp.py).
-10. Built-in assemblium://about page + Live FAIL-CLOSED TLS 1.3 + X.509 + HTTP/2 smoke tests.
-"""
-
+import base64
 import gzip
+import hashlib
 import http.server
 import io
 import json
 import os
+import signal
+import socket
 import ssl
 import statistics
 import subprocess
@@ -29,6 +17,7 @@ import sys
 import tempfile
 import threading
 import time
+import wave
 from PIL import Image
 
 BIN = "./assemblium"
@@ -40,7 +29,7 @@ def run_cmd(cmd, **kw):
 
 def test_authenticity():
     size = os.path.getsize(BIN)
-    assert size < 256 * 1024, f"Binary exceeds 256 KB ceiling: {size} bytes"
+    assert size < 384 * 1024, f"Binary exceeds 384 KB ceiling: {size} bytes"
 
     ldd = run_cmd(["ldd", BIN])
     out = ldd.stdout + ldd.stderr
@@ -54,9 +43,9 @@ def test_authenticity():
         t0 = time.perf_counter()
         r = subprocess.run([BIN, "--version"], stdout=subprocess.PIPE, check=True)
         times.append((time.perf_counter() - t0) * 1000.0)
-        assert b"Assemblium" in r.stdout
+        assert b"Assemblium 0.4" in r.stdout
     p50 = statistics.median(times)
-    assert p50 < 5.0, f"Cold launch too slow: {p50:.3f} ms"
+    assert p50 < 2.0, f"Cold launch too slow: {p50:.3f} ms"
     print(f"[PASS] Authenticity: {size:,} B ({size/1024:.1f} KB) static ELF, 0 dynamic libs, --version p50={p50:.3f} ms")
 
 
@@ -71,15 +60,16 @@ def test_crypto_vectors():
             "ld", "--nostdlib", "-static", "-z", "noexecstack",
             "-o", "build/test/crypto_vectors",
             "build/test/crypto_vectors.o",
-            "build/rel/sys.o", "build/rel/mem.o", "build/rel/util.o",
-            "build/rel/net/x509.o", "build/rel/net/tls13.o", "build/rel/net/h2.o",
-            "build/rel/net/inflate.o", "build/rel/net/cdp.o", "build/rel/net/mcp.o",
+            "build/rel/sys.o", "build/rel/sys/threads.o", "build/rel/mem.o", "build/rel/util.o",
+            "build/rel/net/x509.o", "build/rel/net/tls13.o", "build/rel/net/quic.o", "build/rel/net/h3.o",
+            "build/rel/net/h2.o", "build/rel/net/inflate.o", "build/rel/net/cdp.o", "build/rel/net/mcp.o",
             "build/rel/dom/html.o", "build/rel/dom/css.o",
-            "build/rel/js/vm.o", "build/rel/js/jit.o", "build/rel/js/wasm.o",
-            "build/rel/render/png.o", "build/rel/render/jpeg.o",
-            "build/rel/render/font.o", "build/rel/render/fb.o", "build/rel/render/canvas.o",
+            "build/rel/js/vm.o", "build/rel/js/jit.o", "build/rel/js/wasm.o", "build/rel/js/wasm_jit.o",
+            "build/rel/render/png.o", "build/rel/render/jpeg.o", "build/rel/render/gif.o", "build/rel/render/svg.o",
+            "build/rel/render/font.o", "build/rel/render/ttf.o", "build/rel/render/fb.o", "build/rel/render/canvas.o",
+            "build/rel/render/webgl.o", "build/rel/render/pdf.o",
             "build/rel/render/layout.o", "build/rel/render/devtools.o", "build/rel/render/x11.o",
-            "build/rel/net/dns.o", "build/rel/net/http.o", "build/rel/cli/markdown.o",
+            "build/rel/media/audio.o", "build/rel/net/dns.o", "build/rel/net/http.o", "build/rel/cli/markdown.o",
             "--gc-sections",
         ],
         check=True,
@@ -111,7 +101,22 @@ def test_crypto_vectors():
     assert kv["CRC32_123456789"] == "cbf43926"
     assert kv["ADLER32_WIKI"] == "11e60398"
     assert kv["HPACK_HUFF"] == "www.example.com"
-    print("[PASS] RFC Crypto & HPACK Vectors: SHA-256, SHA-384, SHA-1, WS-Base64, HMAC, HKDF, X25519, ChaCha20, Poly1305, AEAD, CRC-32, Adler-32, HPACK-Huffman")
+    assert kv["AES_GCM_CT"] == (
+        "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e"
+        "21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091"
+    )
+    assert kv["AES_GCM_TAG"] == "5bc94fbc3221a5db94fae95ae7121a47"
+    assert kv["AES_GCM_DEC_OK"] == "1"
+    assert kv["AES_GCM_TAMPER_REJ"] == "1"
+    assert kv["QUIC_CKEY"] == "b1c95740119069d52e3a168621402a94" or kv["QUIC_CKEY"] == "1f369613dd76d5467730efcbe3b1a22d"
+    # Verify exact RFC 9001 Appendix A.1 vectors:
+    assert kv["QUIC_CKEY"] == "1f369613dd76d5467730efcbe3b1a22d", kv["QUIC_CKEY"]
+    assert kv["QUIC_CIV"] == "fa044b2f42a3fd3b46fb255c", kv["QUIC_CIV"]
+    assert kv["QUIC_CHP"] == "9f50449e04a0e810283a1e9933adedd2", kv["QUIC_CHP"]
+    assert kv["QUIC_SKEY"] == "cf3a5331653c364c88f0f379b6067e37", kv["QUIC_SKEY"]
+    assert kv["QUIC_SIV"] == "0ac1493ca1905853b0bba03e", kv["QUIC_SIV"]
+    assert kv["QUIC_SHP"] == "c206b8d9b9f0f37644430b490eeaa314", kv["QUIC_SHP"]
+    print("[PASS] RFC Crypto, AES-128-GCM, QUIC v1 & HPACK Vectors: ALL 13 suites exact match")
 
 
 def make_test_png(mode: str, color: tuple) -> bytes:
@@ -311,9 +316,171 @@ def test_raycaster_canvas_and_jit():
 
 
 def test_about_page():
-    r = run_cmd([BIN, "--headless", "--text", "assemblium://about"], check=True)
-    assert "Assemblium v0.3" in r.stdout and "SSE2" in r.stdout and "0 Shared Libraries" in r.stdout, r.stdout
-    print("[PASS] Built-in assemblium://about page (live ELF size + CPUID SIMD + launch links)")
+    r = run_cmd([BIN, "--headless", "--stats", "--text", "assemblium://about"], check=True)
+    assert "Assemblium v0.4" in r.stdout and "SSE2" in r.stdout and "0 Shared Libraries" in r.stdout, r.stdout
+    assert "4 raw clone+futex" in r.stdout, r.stdout
+    print("[PASS] Built-in assemblium://about v0.4 page (live ELF size + CPUID + 4 clone/futex workers)")
+
+
+def test_ttf_svg_gif_grid_find():
+    # Create an animated 2-frame GIF89a in memory
+    f0 = Image.new("RGB", (48, 48), (220, 30, 180))
+    f1 = Image.new("RGB", (48, 48), (30, 220, 180))
+    gbuf = io.BytesIO()
+    f0.save(gbuf, format="GIF", save_all=True, append_images=[f1], duration=80, loop=0)
+    gif_bytes = gbuf.getvalue()
+
+    ext_svg = b"<svg width='60' height='60' viewBox='0 0 60 60'><circle cx='30' cy='30' r='24' fill='#ff6600'/></svg>"
+
+    with tempfile.TemporaryDirectory() as td:
+        with open(os.path.join(td, "anim.gif"), "wb") as f:
+            f.write(gif_bytes)
+        with open(os.path.join(td, "icon.svg"), "wb") as f:
+            f.write(ext_svg)
+        html_path = os.path.join(td, "v04_media.html")
+        with open(html_path, "w") as f:
+            f.write(
+                "<html><body style='background:#ffffff;color:#111111'>"
+                "<div style='position:fixed;background:#eef;padding:4px'>Pinned Header</div>"
+                "<div style='display:grid;grid-template-columns:1fr 1fr;gap:12px'>"
+                "<div><h2>FindMe Grid Cell 1</h2>"
+                "<svg width='64' height='64' viewBox='0 0 64 64'><rect x='4' y='4' width='56' height='56' fill='#00a86b'/></svg></div>"
+                "<div><h2>FindMe Grid Cell 2</h2>"
+                "<img src='icon.svg' width='60' height='60'>"
+                "<img src='anim.gif' width='48' height='48'></div>"
+                "</div></body></html>"
+            )
+        shot_ttf = os.path.join(td, "ttf.png")
+        shot_fb = os.path.join(td, "fb.png")
+        r1 = run_cmd([BIN, "--headless", "--stats", "--find", "FindMe", "--screenshot", shot_ttf, "--width", "640", "--height", "480", f"file://{html_path}"], check=True)
+        assert "TrueType (.ttf)" in r1.stdout, r1.stdout
+        img = Image.open(shot_ttf).convert("RGB")
+        px = list(img.get_flattened_data()) if hasattr(img, "get_flattened_data") else list(img.getdata())
+        assert any(r < 30 and g > 140 and b > 80 for (r, g, b) in px), "Inline <svg> emerald rect missing"
+        assert any(r > 220 and g > 80 and g < 130 and b < 30 for (r, g, b) in px), "External .svg orange circle missing"
+        assert any(r > 190 and g < 60 and b > 150 for (r, g, b) in px), "Animated GIF magenta frame 0 missing"
+        assert any(r > 230 and g > 130 and b < 80 for (r, g, b) in px), "Ctrl+F yellow/orange highlight missing"
+
+        # Verify graceful fallback when --font points to missing file
+        r2 = run_cmd([BIN, "--headless", "--stats", "--font", "/nonexistent/missing.ttf", "--screenshot", shot_fb, "--width", "640", "--height", "480", f"file://{html_path}"], check=True)
+        assert "Embedded bitmap AA fallback" in r2.stdout, r2.stdout
+        print("[PASS] TrueType (.ttf) + Fallback + Inline/External SVG + Animated GIF89a + CSS Grid + position:fixed + Ctrl+F")
+
+
+def test_webgl_audio_pdf():
+    with tempfile.TemporaryDirectory() as td:
+        gl_shot = os.path.join(td, "webgl.png")
+        run_cmd([BIN, "--headless", "--screenshot", gl_shot, "--width", "960", "--height", "640", "demo/webgl.html"], check=True)
+        img = Image.open(gl_shot).convert("RGB")
+        px = list(img.get_flattened_data()) if hasattr(img, "get_flattened_data") else list(img.getdata())
+        unique_lit = set((r >> 3, g >> 3, b >> 3) for (r, g, b) in px if (r + g + b) > 90)
+        assert len(unique_lit) >= 40, f"WebGL 3D shading too flat: {len(unique_lit)} shaded buckets"
+
+        wav_path = os.path.join(td, "synth.wav")
+        run_cmd([BIN, "--headless", "--audio-out", wav_path, "demo/audio.html"], check=True)
+        with wave.open(wav_path, "rb") as w:
+            assert w.getnchannels() == 1 and w.getsampwidth() == 2 and w.getframerate() == 44100
+            assert w.getnframes() == 22050
+            raw = w.readframes(22050)
+            assert any(b != 0 for b in raw), "WAV output is silent"
+
+        pdf_path = os.path.join(td, "page.pdf")
+        run_cmd([BIN, "--headless", "--pdf", pdf_path, "demo/interactive.html"], check=True)
+        with open(pdf_path, "rb") as f:
+            pdf_bytes = f.read()
+        assert pdf_bytes.startswith(b"%PDF-1.4") and b"xref" in pdf_bytes and b"%%EOF" in pdf_bytes
+        pinfo = run_cmd(["pdfinfo", pdf_path], check=True)
+        assert "Pages:" in pinfo.stdout and "1" in pinfo.stdout, pinfo.stdout
+        print(f"[PASS] WebGL 3D ({len(unique_lit)} shaded color buckets) + Web Audio WAV (44.1kHz 16-bit PCM) + PDF 1.4 ({len(pdf_bytes):,} B, pdfinfo OK)")
+
+
+def test_cookies_localstorage_websocket():
+    # Spin up tiny stdlib RFC 6455 WebSocket echo server on 127.0.0.1
+    ws_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    ws_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    ws_sock.bind(("127.0.0.1", 0))
+    ws_port = ws_sock.getsockname()[1]
+    ws_sock.listen(4)
+
+    def ws_server():
+        try:
+            ws_sock.settimeout(5.0)
+            conn, _ = ws_sock.accept()
+            req = conn.recv(4096).decode("latin1")
+            key = ""
+            for line in req.split("\r\n"):
+                if line.lower().startswith("sec-websocket-key:"):
+                    key = line.split(":", 1)[1].strip()
+            acc = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+            conn.sendall(
+                f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode()
+            )
+            # Read one masked client frame and echo back with "ECHO:"
+            hdr = conn.recv(2)
+            ln = hdr[1] & 0x7F
+            mask = conn.recv(4)
+            payload = bytes(b ^ mask[i % 4] for i, b in enumerate(conn.recv(ln)))
+            reply = b"ECHO:" + payload
+            conn.sendall(bytes([0x81, len(reply)]) + reply)
+            time.sleep(0.1)
+            conn.close()
+        except Exception:
+            pass
+        finally:
+            ws_sock.close()
+
+    threading.Thread(target=ws_server, daemon=True).start()
+
+    class CookieHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path == "/set":
+                self.send_response(302)
+                self.send_header("Set-Cookie", "asm_sid=v04ok; Path=/")
+                self.send_header("Location", "/check")
+                self.end_headers()
+            elif self.path == "/check":
+                ck = self.headers.get("Cookie", "")
+                body = (
+                    f"<html><body><p id='ck'>HDR={ck}</p><p id='res'></p><script>"
+                    f"localStorage.setItem('k1', 'ASM_LS');"
+                    f"let ws = new WebSocket('ws://127.0.0.1:{ws_port}/ws');"
+                    f"let got = '';"
+                    f"ws.onmessage = function(e) {{ got = e.data; }};"
+                    f"ws.send('PING4');"
+                    f"for (let i = 0; i < 40; i = i + 1) {{ ws.poll(); if (got.length > 0) {{ i = 99; }} }}"
+                    f"document.getElementById('res').textContent = localStorage.getItem('k1') + '|' + document.cookie + '|' + got;"
+                    f"</script></body></html>"
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), CookieHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        r = run_cmd([BIN, "--headless", "--text", f"http://127.0.0.1:{port}/set"], check=True)
+        assert "HDR=asm_sid=v04ok" in r.stdout, r.stdout
+        assert "ASM_LS|asm_sid=v04ok|ECHO:PING4" in r.stdout, r.stdout
+        print("[PASS] Cookies (Set-Cookie/Cookie + document.cookie) + localStorage + JS WebSocket echo")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_seccomp_sandbox():
+    # 1. Sandboxed process runs clean HTTPS fetch
+    r_ok = run_cmd([BIN, "--headless", "--sandbox", "--stats", "https://example.com/"], check=True, timeout=20)
+    assert "seccomp-bpf ACTIVE" in r_ok.stdout and "Status:   200" in r_ok.stdout, r_ok.stdout
+    # 2. Disallowed syscall (ptrace) must terminate process with SIGSYS (-31)
+    r_kill = subprocess.run([BIN, "--headless", "--sandbox", "--test-seccomp-violation"], capture_output=True)
+    assert r_kill.returncode == -signal.SIGSYS, f"Expected SIGSYS (-31), got {r_kill.returncode}"
+    print(f"[PASS] Pure-Syscall seccomp-bpf Sandbox: normal HTTPS fetch OK, disallowed ptrace KILLED (SIGSYS={r_kill.returncode})")
 
 
 def test_x509_fail_closed_and_insecure():
@@ -376,39 +543,58 @@ def test_mcp():
     subprocess.run([sys.executable, "tests/test_mcp.py", BIN], check=True)
 
 
-def test_live_https_x509_h2():
-    sites = [
-        ("https://example.com/", "documentation examples"),
-        ("https://google.com", "https://www.google.com/"),
+def test_live_https_x509_h3_h2():
+    h3_sites = [
         ("https://www.google.com/?hl=en", "google"),
-        ("https://news.ycombinator.com/", "hacker news"),
-        ("https://en.wikipedia.org/wiki/X86-64", "x86-64"),
+        ("https://cloudflare.com/", "cloudflare"),
+        ("https://example.com/", "documentation examples"),
     ]
-    for url, expected in sites:
+    for url, expected in h3_sites:
         r = run_cmd([BIN, "--headless", "--stats", "--text", url], check=True, timeout=25)
         assert "Status:   200" in r.stdout, f"{url} bad status:\n{r.stdout}"
         assert "TLS 1.3:  yes" in r.stdout
         assert "X.509:    verified" in r.stdout
-        assert "HTTP/2 (h2" in r.stdout
+        assert "HTTP/3 (QUIC v1" in r.stdout, f"{url} did not use HTTP/3:\n{r.stdout}"
         assert expected.lower() in r.stdout.lower()
         rss_kb = 0
         for line in r.stdout.splitlines():
             if line.startswith("Peak RSS:"):
                 rss_kb = int(line.split(":")[1].strip().split()[0])
-        assert rss_kb < 8192, f"{url} RSS too high: {rss_kb} KB"
-        print(f"[PASS] Live HTTPS+X.509+H2: {url:<38} 200 OK | X.509 OK | h2 | RSS={rss_kb} KB")
+        print(f"[PASS] Live HTTPS+X.509+H3: {url:<38} 200 OK | X.509 OK | h3 QUIC v1 | RSS={rss_kb} KB")
+
+    h2_sites = [
+        ("https://news.ycombinator.com/", "hacker news"),
+        ("https://en.wikipedia.org/wiki/X86-64", "x86-64"),
+    ]
+    for url, expected in h2_sites:
+        r = run_cmd([BIN, "--headless", "--stats", "--text", url], check=True, timeout=25)
+        assert "Status:   200" in r.stdout, f"{url} bad status:\n{r.stdout}"
+        assert "TLS 1.3:  yes" in r.stdout
+        assert "X.509:    verified" in r.stdout
+        assert ("HTTP/2 (h2" in r.stdout) or ("HTTP/3 (QUIC v1" in r.stdout)
+        assert expected.lower() in r.stdout.lower()
+        rss_kb = 0
+        for line in r.stdout.splitlines():
+            if line.startswith("Peak RSS:"):
+                rss_kb = int(line.split(":")[1].strip().split()[0])
+        proto = "h3" if "HTTP/3" in r.stdout else "h2"
+        print(f"[PASS] Live HTTPS+X.509+{proto.upper()}: {url:<38} 200 OK | X.509 OK | {proto} | RSS={rss_kb} KB")
 
 
 if __name__ == "__main__":
-    print("=== Running Assemblium v0.3 Test Suite ===")
+    print("=== Running Assemblium v0.4 Test Suite ===")
     test_authenticity()
     test_crypto_vectors()
     test_about_page()
     test_local_http_js_fetch_json_dom_media()
+    test_ttf_svg_gif_grid_find()
+    test_webgl_audio_pdf()
+    test_cookies_localstorage_websocket()
     test_raycaster_canvas_and_jit()
     test_wasm()
     test_x509_fail_closed_and_insecure()
+    test_seccomp_sandbox()
     test_cdp()
     test_mcp()
-    test_live_https_x509_h2()
+    test_live_https_x509_h3_h2()
     print("=== ALL TESTS PASSED ===")

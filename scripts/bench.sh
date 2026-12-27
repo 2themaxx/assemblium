@@ -8,7 +8,7 @@ if [[ ! -x "$BIN" ]]; then
 fi
 
 echo "============================================================"
-echo " Assemblium v0.3 — Reproducible Benchmark & Authenticity Report"
+echo " Assemblium v0.4 — Reproducible Benchmark & Authenticity Report"
 echo "============================================================"
 
 ELF_BYTES=$(wc -c < "$BIN")
@@ -61,8 +61,8 @@ echo "--- 12,000-Row HTML Table Extraction Benchmark ---"
 bash scripts/bench_12k.sh
 
 echo ""
-echo "--- Live Fail-Closed TLS 1.3 + X.509 + HTTP/2 (h2) Fetch & Peak RSS ---"
-for url in "https://example.com/" "https://www.google.com/?hl=en" "https://news.ycombinator.com/" "https://en.wikipedia.org/wiki/X86-64"; do
+echo "--- Live Fail-Closed TLS 1.3 + X.509 + HTTP/3 (QUIC v1) & HTTP/2 Fetch & Peak RSS ---"
+for url in "https://example.com/" "https://www.google.com/?hl=en" "https://cloudflare.com/" "https://news.ycombinator.com/" "https://en.wikipedia.org/wiki/X86-64"; do
   echo ">> $url"
   "$BIN" --headless --stats "$url" || true
   echo ""

@@ -35,6 +35,17 @@ extern g_js_jit_enabled
 %define JCACHE_SIZE         80
 %define JCACHE_CAP          64
 
+; External WASM JIT registry entry (72 bytes, 16 slots in .bss)
+%define WJIT_ACTIVE          0       ; dword: 0=free, 1=active
+%define WJIT_CODE_SIZE       4       ; dword: emitted byte count
+%define WJIT_CODE            8       ; qword: RX code ptr
+%define WJIT_CALL_COUNT_PTR  16      ; qword: optional live call counter ptr
+%define WJIT_LAST_US_PTR     24      ; qword: optional live last_us ptr
+%define WJIT_NAME_LEN        32      ; dword
+%define WJIT_NAME            36      ; 32 bytes (NUL-terminated)
+%define WJIT_SIZE            72
+%define WJIT_CAP             16
+
 ; FnInfo struct filled by js_vm_get_fn_info (40 bytes)
 %define FINFO_NAME_PTR  0
 %define FINFO_NAME_LEN  8
@@ -181,11 +192,14 @@ bench_call_len equ $ - bench_call_js
 section .bss
 align 16
 jit_cache:      resb JCACHE_CAP * JCACHE_SIZE
+align 16
+wasm_jit_cache: resb WJIT_CAP * WJIT_SIZE
 
 section .text
 
 global js_jit_compile_fn, js_jit_call_fn, js_jit_bench, js_jit_free
 global js_jit_get_count, js_jit_get_entry
+global js_jit_register_wasm, js_jit_reset_wasm, js_jit_get_page_stats
 
 ; ============================================================================
 ; Cache Helpers
@@ -248,7 +262,7 @@ jit_cache_alloc:
     ret
 
 ; ============================================================================
-; js_jit_get_count() -> rax = number of live compiled JIT entries
+; js_jit_get_count() -> rax = number of live compiled JIT entries (JS + WASM)
 ; ============================================================================
 js_jit_get_count:
     lea rcx, [rel jit_cache]
@@ -256,7 +270,7 @@ js_jit_get_count:
     xor edx, edx
 .loop:
     cmp edx, JCACHE_CAP
-    jae .done
+    jae .wasm_init
     cmp qword [rcx + JCACHE_VM], 0
     je .next
     cmp dword [rcx + JCACHE_STATE], 1
@@ -266,11 +280,25 @@ js_jit_get_count:
     add rcx, JCACHE_SIZE
     inc edx
     jmp .loop
+.wasm_init:
+    lea rcx, [rel wasm_jit_cache]
+    xor edx, edx
+.wasm_loop:
+    cmp edx, WJIT_CAP
+    jae .done
+    cmp dword [rcx + WJIT_ACTIVE], 0
+    je .wasm_next
+    inc eax
+.wasm_next:
+    add rcx, WJIT_SIZE
+    inc edx
+    jmp .wasm_loop
 .done:
     ret
 
 ; ============================================================================
 ; js_jit_get_entry(rdi=idx, rsi=out_jitinfo_ptr) -> rax = 0 ok, -1 out of range
+; Transparently serves both JS JIT (JITKIND_JS=0) and WASM JIT (JITKIND_WASM=1).
 ; ============================================================================
 js_jit_get_entry:
     test rsi, rsi
@@ -280,19 +308,19 @@ js_jit_get_entry:
     xor edx, edx                ; slot index
 .loop:
     cmp edx, JCACHE_CAP
-    jae .oob
+    jae .wasm_scan
     cmp qword [rcx + JCACHE_VM], 0
     je .next
     cmp dword [rcx + JCACHE_STATE], 1
     jne .next
     cmp rax, rdi
-    je .found
+    je .found_js
     inc eax
 .next:
     add rcx, JCACHE_SIZE
     inc edx
     jmp .loop
-.found:
+.found_js:
     lea rax, [rcx + JCACHE_NAME]
     mov [rsi + JITINFO_NAME_PTR], rax
     mov eax, [rcx + JCACHE_NAME_LEN]
@@ -306,10 +334,276 @@ js_jit_get_entry:
     mov rax, [rcx + JCACHE_LAST_US]
     mov [rsi + JITINFO_LAST_US], rax
     mov dword [rsi + JITINFO_PROT_FLAGS], PROT_RX
+    mov dword [rsi + JITINFO_KIND], JITKIND_JS
+    mov qword [rsi + JITINFO_INTERP_US], 0
+    xor eax, eax
+    ret
+.wasm_scan:
+    lea rcx, [rel wasm_jit_cache]
+    xor edx, edx
+.wasm_loop:
+    cmp edx, WJIT_CAP
+    jae .oob
+    cmp dword [rcx + WJIT_ACTIVE], 0
+    je .wasm_next
+    cmp rax, rdi
+    je .found_wasm
+    inc eax
+.wasm_next:
+    add rcx, WJIT_SIZE
+    inc edx
+    jmp .wasm_loop
+.found_wasm:
+    lea rax, [rcx + WJIT_NAME]
+    mov [rsi + JITINFO_NAME_PTR], rax
+    mov eax, [rcx + WJIT_NAME_LEN]
+    mov [rsi + JITINFO_NAME_LEN], eax
+    mov eax, [rcx + WJIT_CODE_SIZE]
+    mov [rsi + JITINFO_CODE_SIZE], eax
+    mov rax, [rcx + WJIT_CODE]
+    mov [rsi + JITINFO_CODE_PTR], rax
+    xor eax, eax
+    mov r8, [rcx + WJIT_CALL_COUNT_PTR]
+    test r8, r8
+    jz .w_cc_ok
+    mov rax, [r8]
+.w_cc_ok:
+    mov [rsi + JITINFO_CALL_COUNT], rax
+    xor eax, eax
+    mov r8, [rcx + WJIT_LAST_US_PTR]
+    test r8, r8
+    jz .w_us_ok
+    mov rax, [r8]
+.w_us_ok:
+    mov [rsi + JITINFO_LAST_US], rax
+    mov dword [rsi + JITINFO_PROT_FLAGS], PROT_RX
+    mov dword [rsi + JITINFO_KIND], JITKIND_WASM
+    mov qword [rsi + JITINFO_INTERP_US], 0
     xor eax, eax
     ret
 .oob:
     mov rax, -1
+    ret
+
+; ============================================================================
+; js_jit_register_wasm(rdi=name_ptr, esi=name_len, rdx=code_ptr, ecx=code_size,
+;                      r8=call_count_ptr, r9=last_us_ptr) -> eax=entry_idx (-1 if full)
+; Registers a compiled WebAssembly W^X JIT function into the shared inspector table.
+; ============================================================================
+js_jit_register_wasm:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12, rdi                ; name_ptr
+    mov r13d, esi               ; name_len
+    mov r14, rdx                ; code_ptr
+    mov r15d, ecx               ; code_size
+    push r8                     ; [rsp + 8] = call_count_ptr
+    push r9                     ; [rsp]     = last_us_ptr
+
+    lea rbx, [rel wasm_jit_cache]
+    xor ecx, ecx
+.find_free:
+    cmp ecx, WJIT_CAP
+    jae .full
+    cmp dword [rbx + WJIT_ACTIVE], 0
+    je .claim
+    add rbx, WJIT_SIZE
+    inc ecx
+    jmp .find_free
+
+.claim:
+    push rcx
+    sub rsp, 8
+    mov rdi, rbx
+    mov esi, WJIT_SIZE
+    call mem_zero
+    add rsp, 8
+    pop rcx
+
+    mov dword [rbx + WJIT_ACTIVE], 1
+    mov [rbx + WJIT_CODE], r14
+    mov [rbx + WJIT_CODE_SIZE], r15d
+    mov rax, [rsp + 8]
+    mov [rbx + WJIT_CALL_COUNT_PTR], rax
+    mov rax, [rsp]
+    mov [rbx + WJIT_LAST_US_PTR], rax
+
+    test r12, r12
+    jz .no_name
+    test r13d, r13d
+    jle .no_name
+    cmp r13d, 31
+    jbe .nlen_ok
+    mov r13d, 31
+.nlen_ok:
+    mov [rbx + WJIT_NAME_LEN], r13d
+    push rcx
+    sub rsp, 8
+    lea rdi, [rbx + WJIT_NAME]
+    mov rsi, r12
+    mov edx, r13d
+    call mem_copy
+    add rsp, 8
+    pop rcx
+    mov byte [rbx + WJIT_NAME + r13], 0
+    jmp .calc_idx
+
+.no_name:
+    mov dword [rbx + WJIT_NAME_LEN], 0
+    mov byte [rbx + WJIT_NAME], 0
+
+.calc_idx:
+    mov r8d, ecx                ; claimed WASM slot index
+    lea rdx, [rel jit_cache]
+    xor eax, eax
+    xor r9d, r9d
+.cnt_js:
+    cmp r9d, JCACHE_CAP
+    jae .cnt_w_init
+    cmp qword [rdx + JCACHE_VM], 0
+    je .cnt_js_n
+    cmp dword [rdx + JCACHE_STATE], 1
+    jne .cnt_js_n
+    inc eax
+.cnt_js_n:
+    add rdx, JCACHE_SIZE
+    inc r9d
+    jmp .cnt_js
+.cnt_w_init:
+    lea rdx, [rel wasm_jit_cache]
+    xor r9d, r9d
+.cnt_w:
+    cmp r9d, r8d
+    jae .done
+    cmp dword [rdx + WJIT_ACTIVE], 0
+    je .cnt_w_n
+    inc eax
+.cnt_w_n:
+    add rdx, WJIT_SIZE
+    inc r9d
+    jmp .cnt_w
+
+.full:
+    mov eax, -1
+.done:
+    add rsp, 16
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; js_jit_reset_wasm()
+; Clears all registered WASM JIT entries (called on new page navigation).
+; ============================================================================
+js_jit_reset_wasm:
+    sub rsp, 8
+    lea rdi, [rel wasm_jit_cache]
+    mov esi, WJIT_CAP * WJIT_SIZE
+    call mem_zero
+    add rsp, 8
+    ret
+
+; ============================================================================
+; js_jit_get_page_stats(rdi=rx_pages_out, rsi=total_bytes_out) -> rax = rx_pages
+; Returns active PROT_READ|PROT_EXEC W^X JIT pages and total emitted code bytes
+; across both JS JIT and WASM JIT.
+; ============================================================================
+js_jit_get_page_stats:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12, rdi                ; rx_pages_out
+    mov r13, rsi                ; total_bytes_out
+    xor r14, r14                ; rx_pages
+    xor r15, r15                ; total_bytes
+
+    ; 1. Active JS JIT entries (each owns 1 4KB PROT_RX page)
+    lea rcx, [rel jit_cache]
+    xor edx, edx
+.js_loop:
+    cmp edx, JCACHE_CAP
+    jae .wasm_init
+    cmp qword [rcx + JCACHE_VM], 0
+    je .js_next
+    cmp dword [rcx + JCACHE_STATE], 1
+    jne .js_next
+    inc r14
+    mov eax, [rcx + JCACHE_CODE_SIZE]
+    add r15, rax
+.js_next:
+    add rcx, JCACHE_SIZE
+    inc edx
+    jmp .js_loop
+
+    ; 2. Active WASM JIT entries (deduplicate shared 4KB RX pages)
+.wasm_init:
+    lea rbx, [rel wasm_jit_cache]
+    xor ecx, ecx
+.w_loop:
+    cmp ecx, WJIT_CAP
+    jae .write_out
+    imul rax, rcx, WJIT_SIZE
+    lea r8, [rbx + rax]
+    cmp dword [r8 + WJIT_ACTIVE], 0
+    je .w_next
+    mov eax, [r8 + WJIT_CODE_SIZE]
+    add r15, rax
+    mov r9, [r8 + WJIT_CODE]
+    test r9, r9
+    jz .w_next
+    and r9, ~4095
+    xor edx, edx
+.w_dup:
+    cmp edx, ecx
+    jae .w_add_pages
+    imul rax, rdx, WJIT_SIZE
+    lea r10, [rbx + rax]
+    cmp dword [r10 + WJIT_ACTIVE], 0
+    je .w_dup_next
+    mov r11, [r10 + WJIT_CODE]
+    and r11, ~4095
+    cmp r11, r9
+    je .w_next
+.w_dup_next:
+    inc edx
+    jmp .w_dup
+.w_add_pages:
+    mov eax, [r8 + WJIT_CODE_SIZE]
+    test eax, eax
+    jz .w_one_pg
+    add eax, 4095
+    shr eax, 12
+    add r14, rax
+    jmp .w_next
+.w_one_pg:
+    inc r14
+.w_next:
+    inc ecx
+    jmp .w_loop
+
+.write_out:
+    test r12, r12
+    jz .skip_pg
+    mov [r12], r14
+.skip_pg:
+    test r13, r13
+    jz .skip_by
+    mov [r13], r15
+.skip_by:
+    mov rax, r14
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
     ret
 
 ; ============================================================================

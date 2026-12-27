@@ -15,6 +15,7 @@ extern dns_resolve
 extern inflate_gzip, inflate_zlib, inflate_raw
 extern tls_connect, tls_write, tls_read, tls_close
 extern h2_init_conn, h2_close_conn, h2_fetch_multi
+extern h3_fetch, g_tls_insecure
 
 section .rodata
 str_get:        db "GET "
@@ -44,6 +45,11 @@ hdr_clen:       db "Content-Length"
 hdr_te:         db "Transfer-Encoding"
 hdr_ce:         db "Content-Encoding"
 hdr_conn:       db "Connection"
+hdr_set_cookie: db "Set-Cookie"
+str_cookie_hdr: db "Cookie: "
+str_loopback:   db "127.0.0.1"
+str_localhost:  db "localhost"
+tok_domain_eq:  db "domain="
 tok_chunked:    db "chunked"
 tok_gzip:       db "gzip"
 tok_deflate:    db "deflate"
@@ -65,7 +71,25 @@ ctype_html:     db "text/html"
 %define HFL_CONN_CLOSE      0x10
 %define HFL_EXTRA_BYTES     0x20
 
+; In-memory Cookie Jar (32 entries x 512 bytes = 16 KB in .bss)
+%define CK_MAX_ENTRIES      32
+%define CK_USED             0       ; dword
+%define CK_HOST_LEN         4       ; dword
+%define CK_NAME_LEN         8       ; dword
+%define CK_KV_LEN           12      ; dword
+%define CK_HOST             16      ; 128 bytes (lowercase)
+%define CK_KV               144     ; 368 bytes ("name=value")
+%define CK_ENTRY_SIZE       512
+
+section .data
+align 4
+g_prefer_h3:    dd 1            ; default 1: auto-prefer HTTP/3 (QUIC v1) on public HTTPS:443
+
 section .bss
+align 8
+g_cookie_rr:    resd 1
+g_cookie_pad:   resd 1
+g_cookie_jar:   resb (CK_MAX_ENTRIES * CK_ENTRY_SIZE)
 align 8
 g_ka_active:    resd 1          ; 0 or 1
 g_ka_scheme:    resd 1          ; SCHEME_HTTP or SCHEME_HTTPS
@@ -82,6 +106,413 @@ g_ka_h2:        resb H2CONN_SIZE ; live HTTP/2 connection bound to g_ka_tls
 section .text
 
 global http_fetch, http_response_free, http_fetch_batch_same_origin
+global http_set_prefer_h3, http_cookie_set, http_cookie_get
+
+; ----------------------------------------------------------------------------
+; http_set_prefer_h3(edi=flag)
+; 0 = disable H3, 1 = auto-prefer H3 for public HTTPS:443 (skip loopback), >=2 = force H3
+; ----------------------------------------------------------------------------
+http_set_prefer_h3:
+    mov [rel g_prefer_h3], edi
+    ret
+
+; ----------------------------------------------------------------------------
+; Internal: cookie_host_matches(rdi=req_host, esi=req_len, rdx=ck_host, ecx=ck_len) -> eax
+; Returns 1 if req_host == ck_host (CI) or req_host ends with "." + ck_host (CI).
+; ----------------------------------------------------------------------------
+cookie_host_matches:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rbx, rdi                ; req_host
+    mov r12d, esi               ; req_len
+    mov r13, rdx                ; ck_host
+    mov r14d, ecx               ; ck_len
+
+    test r14d, r14d
+    jz .no
+    cmp r12d, r14d
+    jb .no
+    je .exact
+    ; Suffix check: char before suffix must be '.'
+    mov eax, r12d
+    sub eax, r14d
+    cmp byte [rbx + rax - 1], '.'
+    jne .no
+    lea rdi, [rbx + rax]
+    mov rsi, r13
+    mov edx, r14d
+    call str_casecmp
+    test rax, rax
+    jnz .no
+    mov eax, 1
+    jmp .ret
+.exact:
+    mov rdi, rbx
+    mov rsi, r13
+    mov edx, r14d
+    call str_casecmp
+    test rax, rax
+    jnz .no
+    mov eax, 1
+    jmp .ret
+.no:
+    xor eax, eax
+.ret:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; http_cookie_set(rdi=host, esi=host_len, rdx=cookie, ecx=cookie_len)
+; Parses "name=value[; Domain=...; ...]" from Set-Cookie header into in-memory jar.
+; ----------------------------------------------------------------------------
+http_cookie_set:
+    test rdi, rdi
+    jz .ret_fast
+    test esi, esi
+    jz .ret_fast
+    test rdx, rdx
+    jz .ret_fast
+    test ecx, ecx
+    jz .ret_fast
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 168                ; [0..127] norm_host, [128] host, [136] hlen, [144] ck, [152] ck_len, [160] name_len
+
+    mov [rsp + 128], rdi
+    mov [rsp + 136], esi
+    mov [rsp + 144], rdx
+    mov [rsp + 152], ecx
+
+    ; 1. Extract "name=value" up to first ';' (trimmed of leading/trailing spaces)
+    mov r12, rdx                ; kv_start
+    lea r13, [rdx + rcx]        ; full_end
+    mov r14, r12
+.find_semi:
+    cmp r14, r13
+    jae .got_kv_end
+    cmp byte [r14], ';'
+    je .got_kv_end
+    inc r14
+    jmp .find_semi
+.got_kv_end:
+    mov r15, r14                ; semi_pos (for optional Domain= scan)
+.trim_l:
+    cmp r12, r14
+    jae .done
+    movzx eax, byte [r12]
+    cmp al, ' '
+    je .tl_inc
+    cmp al, 9
+    je .tl_inc
+    jmp .trim_r
+.tl_inc:
+    inc r12
+    jmp .trim_l
+.trim_r:
+    cmp r14, r12
+    jbe .done
+    movzx eax, byte [r14 - 1]
+    cmp al, ' '
+    je .tr_dec
+    cmp al, 9
+    je .tr_dec
+    jmp .find_eq
+.tr_dec:
+    dec r14
+    jmp .trim_r
+
+.find_eq:
+    ; Find '=' inside [r12..r14) to determine name_len
+    mov rcx, r12
+.eq_lp:
+    cmp rcx, r14
+    jae .done                   ; no '=' -> invalid cookie
+    cmp byte [rcx], '='
+    je .got_eq
+    inc rcx
+    jmp .eq_lp
+.got_eq:
+    sub rcx, r12                ; name_len
+    test rcx, rcx
+    jz .done
+    mov [rsp + 160], ecx
+    sub r14, r12                ; r14 = kv_len
+    cmp r14, 367
+    jbe .kv_ok
+    mov r14d, 367
+.kv_ok:
+
+    ; 2. Determine effective host (default request host; check optional "; Domain=...")
+    mov r8, [rsp + 128]         ; eff_host
+    mov r9d, [rsp + 136]        ; eff_hlen
+    ; Optional Domain= attribute check
+    cmp r15, r13
+    jae .norm_host
+    mov rdi, r15
+    mov rsi, r13
+    sub rsi, r15
+    lea rdx, [rel tok_domain_eq]
+    mov ecx, 7
+    push r8
+    push r9
+    call str_find_substr_ci
+    pop r9
+    pop r8
+    test rax, rax
+    js .norm_host
+    lea r10, [r15 + rax + 7]    ; domain value start
+    cmp r10, r13
+    jae .norm_host
+    cmp byte [r10], '.'
+    jne .dom_end_lp
+    inc r10                     ; strip leading '.'
+.dom_end_lp:
+    mov r11, r10
+.dom_scan:
+    cmp r11, r13
+    jae .dom_got
+    movzx eax, byte [r11]
+    cmp al, ';'
+    je .dom_got
+    cmp al, ' '
+    je .dom_got
+    inc r11
+    jmp .dom_scan
+.dom_got:
+    sub r11, r10                ; dom_len
+    test r11, r11
+    jz .norm_host
+    ; Verify request host actually matches this domain attribute (prevent cross-site set)
+    push r8
+    push r9
+    push r10
+    push r11
+    mov rdi, r8
+    mov esi, r9d
+    mov rdx, r10
+    mov ecx, r11d
+    call cookie_host_matches
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    test eax, eax
+    jz .norm_host
+    mov r8, r10
+    mov r9d, r11d
+
+.norm_host:
+    ; Lowercase effective host into [rsp+0..127]
+    cmp r9d, 127
+    jbe .hl_ok
+    mov r9d, 127
+.hl_ok:
+    xor ecx, ecx
+.lc_lp:
+    cmp ecx, r9d
+    jae .lc_done
+    movzx eax, byte [r8 + rcx]
+    cmp al, 'A'
+    jb .lc_st
+    cmp al, 'Z'
+    ja .lc_st
+    add al, 32
+.lc_st:
+    mov [rsp + rcx], al
+    inc ecx
+    jmp .lc_lp
+.lc_done:
+    mov byte [rsp + r9], 0
+
+    ; 3. Search jar for existing (host, name) or first free slot
+    lea rbx, [rel g_cookie_jar]
+    mov r10d, -1                ; free_slot
+    xor r11d, r11d              ; i = 0
+.search_lp:
+    cmp r11d, CK_MAX_ENTRIES
+    jae .search_done
+    imul rax, r11, CK_ENTRY_SIZE
+    lea r15, [rbx + rax]
+    cmp dword [r15 + CK_USED], 0
+    jne .chk_slot
+    cmp r10d, -1
+    jne .s_next
+    mov r10d, r11d
+    jmp .s_next
+.chk_slot:
+    cmp [r15 + CK_HOST_LEN], r9d
+    jne .s_next
+    mov eax, [rsp + 160]
+    cmp [r15 + CK_NAME_LEN], eax
+    jne .s_next
+    ; Compare host & cookie name
+    push r9
+    push r10
+    push r11
+    lea rdi, [r15 + CK_HOST]
+    mov rsi, rsp
+    add rsi, 24                 ; [rsp_orig + 0]
+    mov edx, r9d
+    call str_casecmp
+    pop r11
+    pop r10
+    pop r9
+    test rax, rax
+    jnz .s_next
+    push r9
+    push r10
+    push r11
+    lea rdi, [r15 + CK_KV]
+    mov rsi, r12
+    mov edx, [rsp + 24 + 160]
+    call str_casecmp
+    pop r11
+    pop r10
+    pop r9
+    test rax, rax
+    jnz .s_next
+    ; Exact match -> update in-place!
+    mov r10d, r11d
+    jmp .write_slot
+.s_next:
+    inc r11d
+    jmp .search_lp
+
+.search_done:
+    cmp r10d, -1
+    jne .write_slot
+    ; Evict round-robin slot
+    mov r10d, [rel g_cookie_rr]
+    inc dword [rel g_cookie_rr]
+    and r10d, (CK_MAX_ENTRIES - 1)
+
+.write_slot:
+    imul rax, r10, CK_ENTRY_SIZE
+    lea r15, [rbx + rax]
+    mov dword [r15 + CK_USED], 1
+    mov [r15 + CK_HOST_LEN], r9d
+    mov eax, [rsp + 160]
+    mov [r15 + CK_NAME_LEN], eax
+    mov [r15 + CK_KV_LEN], r14d
+    lea rdi, [r15 + CK_HOST]
+    mov rsi, rsp
+    mov edx, r9d
+    push r9
+    call mem_copy
+    pop r9
+    mov byte [r15 + CK_HOST + r9], 0
+    lea rdi, [r15 + CK_KV]
+    mov rsi, r12
+    mov edx, r14d
+    call mem_copy
+    mov byte [r15 + CK_KV + r14], 0
+
+.done:
+    add rsp, 168
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+.ret_fast:
+    ret
+
+; ----------------------------------------------------------------------------
+; http_cookie_get(rdi=host, esi=host_len, rdx=out_buf, ecx=out_cap) -> rax = len
+; Formats matching cookies as "k1=v1; k2=v2" into out_buf.
+; ----------------------------------------------------------------------------
+http_cookie_get:
+    xor eax, eax
+    test rdi, rdi
+    jz .ret_fast
+    test esi, esi
+    jz .ret_fast
+    test rdx, rdx
+    jz .ret_fast
+    test ecx, ecx
+    jz .ret_fast
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 24                 ; [0]=host, [8]=hlen, [16]=out_cap
+
+    mov [rsp + 0], rdi
+    mov [rsp + 8], esi
+    mov r12, rdx                ; out_buf
+    mov [rsp + 16], ecx         ; out_cap
+    xor r13d, r13d              ; pos = 0
+    lea rbx, [rel g_cookie_jar]
+    xor r14d, r14d              ; i = 0
+
+.lp:
+    cmp r14d, CK_MAX_ENTRIES
+    jae .done
+    imul rax, r14, CK_ENTRY_SIZE
+    lea r15, [rbx + rax]
+    cmp dword [r15 + CK_USED], 0
+    je .next
+    mov rdi, [rsp + 0]
+    mov esi, [rsp + 8]
+    lea rdx, [r15 + CK_HOST]
+    mov ecx, [r15 + CK_HOST_LEN]
+    call cookie_host_matches
+    test eax, eax
+    jz .next
+
+    ; Check space for optional "; " + kv
+    mov eax, [r15 + CK_KV_LEN]
+    mov ecx, r13d
+    test ecx, ecx
+    jz .no_sep
+    add ecx, 2
+.no_sep:
+    add ecx, eax
+    cmp ecx, [rsp + 16]
+    jae .done
+    test r13d, r13d
+    jz .cp_kv
+    mov byte [r12 + r13], ';'
+    mov byte [r12 + r13 + 1], ' '
+    add r13d, 2
+.cp_kv:
+    lea rdi, [r12 + r13]
+    lea rsi, [r15 + CK_KV]
+    mov edx, [r15 + CK_KV_LEN]
+    push rdx
+    call mem_copy
+    pop rdx
+    add r13d, edx
+.next:
+    inc r14d
+    jmp .lp
+
+.done:
+    cmp r13d, [rsp + 16]
+    jae .ret
+    mov byte [r12 + r13], 0
+.ret:
+    mov eax, r13d
+    add rsp, 24
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+.ret_fast:
+    ret
 
 ; ----------------------------------------------------------------------------
 ; http_response_free(rdi=resp_ptr)
@@ -532,6 +963,7 @@ http_fetch:
     mov dword [r12 + RESP_STATUS], 200
     mov dword [r12 + RESP_USED_TLS], 0
     mov dword [r12 + RESP_USED_H2], 0
+    mov dword [r12 + RESP_USED_H3], 0
     mov dword [r12 + RESP_CERT_VERIFIED], 0
     mov dword [r12 + RESP_DNS_US], 0
     mov dword [r12 + RESP_TLS_US], 0
@@ -598,6 +1030,88 @@ http_fetch:
 ; ----------------------------------------------------------------------------
 .handle_net:
     mov dword [rbp - H_FLAGS], 0
+
+    ; Auto-prefer HTTP/3 (QUIC v1) when SCHEME_HTTPS && port==443 && g_prefer_h3 != 0
+    ; (skip loopback 127.0.0.1 / localhost unless g_prefer_h3 >= 2)
+    cmp dword [rbx + URL_SCHEME], SCHEME_HTTPS
+    jne .connect_try
+    cmp dword [rbx + URL_PORT], 443
+    jne .connect_try
+    mov eax, [rel g_prefer_h3]
+    test eax, eax
+    jz .connect_try
+    cmp eax, 2
+    jae .try_h3
+    ; Check loopback hosts
+    lea rdi, [rbx + URL_HOST]
+    mov esi, [rbx + URL_HOST_LEN]
+    lea rdx, [rel str_loopback]
+    mov ecx, 9
+    call str_eq_ci
+    test rax, rax
+    jnz .connect_try
+    lea rdi, [rbx + URL_HOST]
+    mov esi, [rbx + URL_HOST_LEN]
+    lea rdx, [rel str_localhost]
+    mov ecx, 9
+    call str_eq_ci
+    test rax, rax
+    jnz .connect_try
+
+.try_h3:
+    lea rdi, [rbp - H_CUR_URL]
+    mov esi, [rbp - H_METHOD]
+    mov rdx, [rbp - H_POST_BODY]
+    mov rcx, [rbp - H_POST_LEN]
+    mov r8,  [rbp - H_RESP]
+    mov r9d, [rel g_tls_insecure]
+    call h3_fetch
+    test rax, rax
+    jns .h3_ok
+    ; Seamless fallback to TCP TLS 1.3 (h2 / h1.1)
+    mov rdi, [rbp - H_RESP]
+    call http_response_free
+    mov rdi, [rbp - H_RESP]
+    mov esi, RESP_SIZE
+    call mem_zero
+    jmp .connect_try
+
+.h3_ok:
+    mov r15, [rbp - H_RESP]
+    mov eax, [r15 + RESP_STATUS]
+    cmp eax, 301
+    je .h3_is_redir
+    cmp eax, 302
+    je .h3_is_redir
+    cmp eax, 303
+    je .h3_is_redir
+    cmp eax, 307
+    je .h3_is_redir
+    cmp eax, 308
+    jne .h3_finish
+.h3_is_redir:
+    cmp dword [r15 + RESP_FINAL_URL_LEN], 0
+    je .h3_finish
+    cmp dword [rbp - H_REDIR_CNT], HTTP_MAX_REDIR
+    jae .h3_finish
+    jmp .h2_is_redir            ; reuse redirect resolver & loop!
+
+.h3_finish:
+    ; Preserve RESP_DNS_US from h3_fetch, finalize URL & total elapsed us
+    mov rcx, [rbp - H_CUR_URL_LEN]
+    lea rdi, [r15 + RESP_FINAL_URL]
+    lea rsi, [rbp - H_CUR_URL]
+    mov rdx, rcx
+    push rcx
+    call mem_copy
+    pop rcx
+    mov byte [r15 + RESP_FINAL_URL + rcx], 0
+    mov [r15 + RESP_FINAL_URL_LEN], ecx
+    call sys_now_us
+    sub rax, [rbp - H_START_US]
+    mov [r15 + RESP_ELAPSED_US], rax
+    xor eax, eax
+    jmp .ret
 
 .connect_try:
     lea rbx, [rbp - H_URL_STRUCT]
@@ -964,6 +1478,39 @@ http_fetch:
     call buf_append
     mov r13, rax
 
+    ; Append Cookie: header if matching cookies exist in jar
+    mov rax, r14
+    sub rax, r13
+    cmp rax, 32
+    jbe .chk_post_h1
+    sub rax, 16
+    cmp rax, 512
+    jbe .ck_cap_ok
+    mov eax, 512
+.ck_cap_ok:
+    lea rdi, [rbx + URL_HOST]
+    mov esi, [rbx + URL_HOST_LEN]
+    lea rdx, [r12 + r13 + 8]
+    mov ecx, eax
+    call http_cookie_get
+    test rax, rax
+    jz .chk_post_h1
+    push rax
+    lea rdi, [r12 + r13]
+    lea rsi, [rel str_cookie_hdr]
+    mov edx, 8
+    call mem_copy
+    pop rax
+    lea r13, [r13 + rax + 8]
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel str_crlf]
+    mov ecx, 2
+    mov r8, r14
+    call buf_append
+    mov r13, rax
+
+.chk_post_h1:
     ; POST headers if HTTP_POST
     cmp qword [rbp - H_METHOD], HTTP_POST
     jne .end_hdrs
@@ -1403,19 +1950,21 @@ http_fetch:
     jmp .hdr_loop
 
 .chk_conn:
-    ; Match "Connection" (10)
+    ; Match "Connection" (10) or "Set-Cookie" (10)
     cmp r11, 10
     jne .hdr_loop
     mov rdi, r8
     lea rsi, [rel hdr_conn]
     mov edx, 10
+    push r8
     push r9
     push r10
     call str_casecmp
     pop r10
     pop r9
+    pop r8
     test rax, rax
-    jnz .hdr_loop
+    jnz .chk_set_cookie
     mov rdi, r10
     mov rsi, r9
     lea rdx, [rel tok_close]
@@ -1438,6 +1987,23 @@ http_fetch:
     test rax, rax
     js .hdr_loop
     and byte [rbp - H_FLAGS], ~HFL_CONN_CLOSE
+    jmp .hdr_loop
+.chk_set_cookie:
+    mov rdi, r8
+    lea rsi, [rel hdr_set_cookie]
+    mov edx, 10
+    push r9
+    push r10
+    call str_casecmp
+    pop r10
+    pop r9
+    test rax, rax
+    jnz .hdr_loop
+    lea rdi, [rbp - H_URL_STRUCT + URL_HOST]
+    mov esi, [rbp - H_URL_STRUCT + URL_HOST_LEN]
+    mov rdx, r10
+    mov ecx, r9d
+    call http_cookie_set
     jmp .hdr_loop
 
 .hdrs_done_parse:
@@ -1828,6 +2394,7 @@ http_fetch:
     mov eax, [rbp - H_USED_TLS]
     mov [r15 + RESP_USED_TLS], eax
     mov dword [r15 + RESP_USED_H2], 0
+    mov dword [r15 + RESP_USED_H3], 0
     mov eax, [rbp - H_CERT_OK]
     mov [r15 + RESP_CERT_VERIFIED], eax
     mov eax, [rbp - H_DNS_US]

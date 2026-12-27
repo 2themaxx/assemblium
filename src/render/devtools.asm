@@ -10,7 +10,11 @@ extern mem_copy, mem_zero, str_len, u64_to_dec, u64_to_hex
 extern dom_tag_name, dom_get_attr
 extern css_apply_document
 extern js_eval
-extern js_jit_get_count, js_jit_get_entry
+extern js_jit_get_count, js_jit_get_entry, js_jit_get_page_stats
+extern g_sys_syscall_count, g_sys_sandbox_active
+extern g_mem_mmap_count, g_mem_mmap_bytes
+extern threads_get_count
+extern ttf_is_active, ttf_get_cache_stats
 extern layout_build
 
 ; ============================================================================
@@ -30,14 +34,21 @@ extern layout_build
 %define DT_ERR_RED          0xFFFF7B72
 %define DT_WARN_YELLOW      0xFFD29922
 %define DT_FILE_PURPLE      0xFFD2A8FF
+%define DT_CYAN             0xFF39C5CF
+%define DT_MAGENTA          0xFFF778BA
 %define DT_WF_DNS           0xFF39D353
 %define DT_WF_TLS           0xFFA371F7
 %define DT_WF_HTTP          0xFF58A6FF
 %define DT_SEL_BG           0xFF1C2D42
 %define DT_BADGE_BG         0xFF12261E
+%define DT_CYAN_BG          0xFF102A33
+%define DT_MAGENTA_BG       0xFF2B1626
+%define DT_WARN_BG          0xFF2E2210
+%define DT_PURPLE_BG        0xFF24173B
 
 %define DT_HDR_H            30
 %define DT_CONSOLE_CAP      16384
+%define DT_JIT_SPLIT_X      468
 
 section .bss
 align 4
@@ -48,6 +59,7 @@ s_tab_elements:     db "Elements"
 s_tab_network:      db "Network"
 s_tab_console:      db "Console"
 s_tab_jit:          db "JIT"
+s_tab_sys:          db "Sys"
 s_dom_pre:          db "DOM: "
 s_nodes_mid:        db " nodes | Reqs: "
 s_attr_id:          db "id"
@@ -67,6 +79,7 @@ s_col_url:          db "URL"
 s_col_wf:           db "Waterfall"
 s_net_empty:        db "No network requests recorded yet."
 s_dash3:            db "---"
+s_proto_h3:         db "h3"
 s_proto_h2:         db "h2"
 s_proto_h1:         db "h1.1"
 s_proto_file:       db "file"
@@ -88,21 +101,66 @@ s_nl:               db 10
 ; JIT Inspector & Disassembler strings and tables
 s_jit_hdr_l:        db "Compiled W^X Functions"
 s_jit_badge:        db "PROT_READ | PROT_EXEC (W^X)"
+s_jit_kind_js:      db "[JS JIT]"
+s_jit_kind_wasm:    db "[WASM JIT]"
 s_jit_empty1:       db "No JIT functions compiled yet."
-s_jit_empty2:       db "Run a numeric JS function or click Run JIT Benchmark."
-s_jit_dis_pre:      db "Live x86-64 Disassembly @ 0x"
+s_jit_empty2:       db "Run a numeric JS/WASM function or click JIT Benchmark."
+s_jit_dis_pre:      db "Disassembly @ 0x"
 s_jit_dis_mid:      db " ("
-s_jit_dis_suf:      db " bytes, RX)"
+s_jit_dis_suf:      db " B, RX)"
 s_jit_dis_idle:     db "Live x86-64 Disassembly"
 s_jit_dis_wait:     db "Waiting for W^X machine code..."
 s_jit_calls_pre:    db "calls:"
 s_jit_us_suf:       db "us"
 
-; Compact x86-64 disassembler tables
+; Sys Tab OS Telemetry strings
+s_sys_hdr_l:        db "Linux x86-64 Kernel & Runtime Telemetry"
+s_sys_badge_hdr:    db "ZERO LIBC | RAW SYSCALLS"
+s_sys_l0:           db "Linux Syscalls"
+s_sys_l1:           db "Memory (mmap)"
+s_sys_l2:           db "OS Thread Pool"
+s_sys_l3:           db "W^X JIT Pages"
+s_sys_l4:           db "TrueType (.ttf)"
+s_sys_l5:           db "Security (BPF)"
+s_sys_l6:           db "CPU SIMD/Crypto"
+s_sys_b_raw:        db "RAW ABI"
+s_sys_b_mmap:       db "ARENAS"
+s_sys_b_thr:        db "CLONE"
+s_sys_b_wx:         db "PROT_RX"
+s_sys_b_act:        db "ACTIVE"
+s_sys_b_fb:         db "FALLBACK"
+s_sys_b_inact:      db "INACTIVE"
+s_sys_b_cpu:        db "CPUID"
+s_sys_sc_suf:       db " syscalls (direct syscall ABI, 0 libc)"
+s_sys_m_mid1:       db " arenas, "
+s_sys_m_mid2:       db " KB mapped | VmRSS: "
+s_sys_kb_suf:       db " KB"
+s_sys_th_suf:       db " workers (raw clone + futex, 0 libpthread)"
+s_sys_wx_mid:       db " pages (PROT_READ|PROT_EXEC, 0 RWX) | "
+s_sys_wx_suf:       db " B emitted"
+s_sys_ttf_on:       db "Bezier scanline AA | cache hits: "
+s_sys_ttf_ms:       db ", misses: "
+s_sys_ttf_off:      db "Embedded bitmap AA (no .ttf loaded)"
+s_sys_bpf_on:       db "30-syscall BPF allowlist (0 libseccomp)"
+s_sys_bpf_off:      db "pass --sandbox for 30-syscall BPF allowlist"
+s_cpu_sse2:         db "SSE2"
+s_cpu_avx2:         db "AVX2"
+s_cpu_aes:          db "AES-NI"
+s_cpu_pclmul:       db "PCLMULQDQ"
+
+; Compact x86-64 + SSE2 disassembler tables
 da_hex_ch:          db "0123456789abcdef"
 da_reg64:           db "raxrcxrdxrbxrsprbprsirdi"
+da_reg64_hi:        db "r8 r9 r10r11r12r13r14r15"
+da_reg64_hi_len:    db 2, 2, 3, 3, 3, 3, 3, 3
 da_reg32:           db "eaxecxedxebxespebpesiedi"
+da_reg32_hi:        db "r8d r9d r10dr11dr12dr13dr14dr15d"
+da_reg32_hi_len:    db 3, 3, 4, 4, 4, 4, 4, 4
 da_reg8:            db "alcldlblahchdhbh"
+da_reg8_rex:        db "al cl dl bl splbplsildil"
+da_reg8_rex_len:    db 2, 2, 2, 2, 3, 3, 3, 3
+da_reg8_hi:         db "r8b r9b r10br11br12br13br14br15b"
+da_reg8_hi_len:     db 3, 3, 4, 4, 4, 4, 4, 4
 da_alu_tab:         db "add or  adc sbb and sub xor cmp "
 da_alu_len:         db 3, 2, 3, 3, 3, 3, 3, 3
 da_sh_tab:          db "rol ror rcl rcr shl shr sal sar "
@@ -116,6 +174,8 @@ da_s_pop:           db "pop "
 da_s_mov:           db "mov "
 da_s_movabs:        db "movabs "
 da_s_movzx:         db "movzx "
+da_s_movsx:         db "movsx "
+da_s_lea:           db "lea "
 da_s_test:          db "test "
 da_s_xor:           db "xor "
 da_s_imul:          db "imul "
@@ -126,11 +186,53 @@ da_s_dec:           db "dec "
 da_s_leave:         db "leave"
 da_s_ret:           db "ret"
 da_s_cqo:           db "cqo"
+da_s_cdq:           db "cdq"
 da_s_nop:           db "nop"
 da_s_set:           db "set"
+da_s_cmov:          db "cmov"
 da_s_db:            db "db 0x"
 da_s_comma_cl:      db ", cl"
 da_s_comma_sp:      db ", "
+da_s_rip:           db "rip"
+da_s_xmm:           db "xmm"
+da_s_movsd:         db "movsd "
+da_s_addsd:         db "addsd "
+da_s_subsd:         db "subsd "
+da_s_mulsd:         db "mulsd "
+da_s_divsd:         db "divsd "
+da_s_sqrtsd:        db "sqrtsd "
+da_s_minsd:         db "minsd "
+da_s_maxsd:         db "maxsd "
+da_s_cvtsd2ss:      db "cvtsd2ss "
+da_s_cvtsi2sd:      db "cvtsi2sd "
+da_s_cvttsd2si:     db "cvttsd2si "
+da_s_cvtsd2si:      db "cvtsd2si "
+da_s_movss:         db "movss "
+da_s_addss:         db "addss "
+da_s_subss:         db "subss "
+da_s_mulss:         db "mulss "
+da_s_divss:         db "divss "
+da_s_sqrtss:        db "sqrtss "
+da_s_minss:         db "minss "
+da_s_maxss:         db "maxss "
+da_s_cvtss2sd:      db "cvtss2sd "
+da_s_cvtsi2ss:      db "cvtsi2ss "
+da_s_cvttss2si:     db "cvttss2si "
+da_s_cvtss2si:      db "cvtss2si "
+da_s_ucomisd:       db "ucomisd "
+da_s_comisd:        db "comisd "
+da_s_ucomiss:       db "ucomiss "
+da_s_comiss:        db "comiss "
+da_s_xorpd:         db "xorpd "
+da_s_andpd:         db "andpd "
+da_s_pxor:          db "pxor "
+da_s_xorps:         db "xorps "
+da_s_andps:         db "andps "
+da_s_movapd:        db "movapd "
+da_s_movaps:        db "movaps "
+da_s_movdqa:        db "movdqa "
+da_s_movd:          db "movd "
+da_s_movq:          db "movq "
 
 section .text
 
@@ -1049,8 +1151,10 @@ dt_paint_network:
     call fb_draw_text
     add rsp, 16
 
-    ; 2. Protocol (x = 72)
-    mov eax, [r15 + NLOG_USED_H2]
+    ; 2. Protocol (x = 72): h3=purple/cyan badge, h2=green, h1.1=gray, file=blue
+    mov eax, [r15 + NLOG_PROTO]
+    cmp eax, 3
+    je .p_h3
     cmp eax, 1
     je .p_h2
     cmp eax, 2
@@ -1058,22 +1162,40 @@ dt_paint_network:
     lea rcx, [rel s_proto_h1]
     mov r8d, 4
     mov r9d, DT_MUTED
+    mov r10d, LFLAG_MONO
+    jmp .draw_proto
+.p_h3:
+    ; Bright purple/cyan h3 badge pill
+    mov rdi, r12
+    mov esi, 68
+    mov edx, [rbp - 88]
+    sub edx, 1
+    mov ecx, 28
+    mov r8d, 17
+    mov r9d, DT_PURPLE_BG
+    call fb_fill_rect
+    lea rcx, [rel s_proto_h3]
+    mov r8d, 2
+    mov r9d, DT_CYAN
+    mov r10d, LFLAG_MONO | LFLAG_BOLD
     jmp .draw_proto
 .p_h2:
     lea rcx, [rel s_proto_h2]
     mov r8d, 2
-    mov r9d, DT_ACCENT
+    mov r9d, DT_ATTR_GREEN
+    mov r10d, LFLAG_MONO | LFLAG_BOLD
     jmp .draw_proto
 .p_file:
     lea rcx, [rel s_proto_file]
     mov r8d, 4
-    mov r9d, DT_FILE_PURPLE
+    mov r9d, DT_ACCENT
+    mov r10d, LFLAG_MONO
 .draw_proto:
     mov rdi, r12
     mov esi, 72
     mov edx, [rbp - 88]
     sub rsp, 16
-    mov qword [rsp], LFLAG_MONO
+    mov [rsp], r10
     call fb_draw_text
     add rsp, 16
 
@@ -1637,28 +1759,99 @@ da_put_shex:
     mov edx, 1
     jmp da_put_hex
 
-; da_put_reg64(rdi=out, esi=reg 0..7) -> rax=new_out
+; da_put_reg64(rdi=out, esi=reg 0..15) -> rax=new_out
 da_put_reg64:
-    and esi, 7
+    and esi, 15
+    cmp esi, 8
+    jae .hi
     lea ecx, [esi + esi * 2]
     lea rsi, [rel da_reg64]
     add rsi, rcx
     mov ecx, 3
     jmp da_puts
+.hi:
+    sub esi, 8
+    lea rdx, [rel da_reg64_hi_len]
+    movzx ecx, byte [rdx + rsi]
+    lea eax, [esi + esi * 2]
+    lea rsi, [rel da_reg64_hi]
+    add rsi, rax
+    jmp da_puts
 
-; da_put_reg32(rdi=out, esi=reg 0..7) -> rax=new_out
+; da_put_reg32(rdi=out, esi=reg 0..15) -> rax=new_out
 da_put_reg32:
-    and esi, 7
+    and esi, 15
+    cmp esi, 8
+    jae .hi
     lea ecx, [esi + esi * 2]
     lea rsi, [rel da_reg32]
     add rsi, rcx
     mov ecx, 3
     jmp da_puts
+.hi:
+    sub esi, 8
+    lea rdx, [rel da_reg32_hi_len]
+    movzx ecx, byte [rdx + rsi]
+    lea rdx, [rel da_reg32_hi]
+    lea rsi, [rdx + rsi * 4]
+    jmp da_puts
+
+; da_put_reg8(rdi=out, esi=reg 0..15, edx=has_rex) -> rax=new_out
+da_put_reg8:
+    and esi, 15
+    cmp esi, 8
+    jae .hi
+    test edx, edx
+    jnz .rex_lo
+    lea rdx, [rel da_reg8]
+    lea rsi, [rdx + rsi * 2]
+    mov ecx, 2
+    jmp da_puts
+.rex_lo:
+    lea rdx, [rel da_reg8_rex_len]
+    movzx ecx, byte [rdx + rsi]
+    lea eax, [esi + esi * 2]
+    lea rsi, [rel da_reg8_rex]
+    add rsi, rax
+    jmp da_puts
+.hi:
+    sub esi, 8
+    lea rdx, [rel da_reg8_hi_len]
+    movzx ecx, byte [rdx + rsi]
+    lea rdx, [rel da_reg8_hi]
+    lea rsi, [rdx + rsi * 4]
+    jmp da_puts
+
+; da_put_gpr(rdi=out, esi=reg 0..15, edx=rex) -> rax=new_out (64-bit if REX.W else 32-bit)
+da_put_gpr:
+    test edx, 8
+    jnz da_put_reg64
+    jmp da_put_reg32
+
+; da_put_xmm(rdi=out, esi=reg 0..15) -> rax=new_out
+da_put_xmm:
+    and esi, 15
+    mov byte [rdi], 'x'
+    mov byte [rdi + 1], 'm'
+    mov byte [rdi + 2], 'm'
+    cmp esi, 10
+    jae .two
+    add sil, '0'
+    mov [rdi + 3], sil
+    lea rax, [rdi + 4]
+    ret
+.two:
+    mov byte [rdi + 3], '1'
+    sub esi, 10
+    add sil, '0'
+    mov [rdi + 4], sil
+    lea rax, [rdi + 5]
+    ret
 
 ; ============================================================================
 ; disasm_x64_one(rdi=code_base, rsi=offset, rdx=max_len, rcx=out_buf) -> rax=insn_len
-; Decodes one x86-64 instruction at code_base+offset into NUL-terminated Intel
-; syntax in out_buf (caller supplies >= 80 bytes). Never reads past max_len;
+; Decodes one x86-64 + SSE2 instruction at code_base+offset into NUL-terminated
+; Intel syntax in out_buf (caller supplies >= 80 bytes). Never reads past max_len;
 ; falls back to "db 0xXX" (len=1) for any unrecognized or truncated byte.
 ; ============================================================================
 disasm_x64_one:
@@ -1674,8 +1867,16 @@ disasm_x64_one:
     push r13
     push r14
     push r15
-    sub rsp, 24                 ; 6 pushes + 24 + 8 ret = 80 (16-byte aligned!)
+    sub rsp, 40                 ; 6 pushes + 40 + 8 ret = 96 (16-byte aligned!)
 
+    ; Stack locals:
+    ; [rsp + 0]  = dword op (primary opcode after prefixes)
+    ; [rsp + 4]  = dword modrm_or_op2
+    ; [rsp + 8]  = qword tmp1
+    ; [rsp + 16] = qword tmp2
+    ; [rsp + 24] = dword pfx (0, 0x66, 0xF2, 0xF3)
+    ; [rsp + 28] = dword rex (0 or 0x40..0x4F)
+    ; [rsp + 32] = dword op2 (saved for SSE/0F)
     mov r12, rdi                ; code_base
     mov r13, rsi                ; start_off
     mov r14, rdx                ; max_len
@@ -1683,19 +1884,54 @@ disasm_x64_one:
     mov rbx, rsi                ; cur_off
     mov rbp, rcx                ; out_cur
 
+    mov dword [rsp + 24], 0     ; pfx = 0
+    mov dword [rsp + 28], 0     ; rex = 0
+
     movzx eax, byte [r12 + rbx]
     inc rbx
-    mov [rsp], eax              ; b0
 
-    ; --- 0x48 REX.W prefix ---
-    cmp al, 0x48
-    je .rex_w
+    ; --- Optional SSE/operand legacy prefix: 0x66, 0xF2, 0xF3 ---
+    cmp al, 0xF2
+    je .got_pfx
+    cmp al, 0xF3
+    je .got_pfx
+    cmp al, 0x66
+    jne .chk_rex
+.got_pfx:
+    mov [rsp + 24], eax
+    cmp rbx, r14
+    jae .unknown
+    movzx eax, byte [r12 + rbx]
+    inc rbx
 
-    ; --- 0x0F two-byte escape ---
+    ; --- Optional REX prefix: 0x40..0x4F ---
+.chk_rex:
+    cmp al, 0x40
+    jb .got_op
+    cmp al, 0x4F
+    ja .got_op
+    mov [rsp + 28], eax
+    cmp rbx, r14
+    jae .unknown
+    movzx eax, byte [r12 + rbx]
+    inc rbx
+
+.got_op:
+    mov [rsp], eax              ; primary opcode
+
+    ; If a legacy SSE prefix (66/F2/F3) was present, require 0x0F escape
+    cmp dword [rsp + 24], 0
+    je .no_pfx_dispatch
+    cmp al, 0x0F
+    jne .unknown
+    jmp .sse_0f
+
+.no_pfx_dispatch:
+    ; --- 0x0F two-byte escape (with or without REX) ---
     cmp al, 0x0F
     je .esc_0f
 
-    ; --- 0x50..0x57: push r64 ---
+    ; --- 0x50..0x57: push r64 (respects REX.B) ---
     cmp al, 0x50
     jb .chk_single
     cmp al, 0x57
@@ -1706,11 +1942,16 @@ disasm_x64_one:
     call da_puts
     mov rdi, rax
     mov esi, [rsp]
+    and esi, 7
+    mov edx, [rsp + 28]
+    and edx, 1
+    shl edx, 3
+    or esi, edx
     call da_put_reg64
     mov rbp, rax
     jmp .finish
 
-    ; --- 0x58..0x5F: pop r64 ---
+    ; --- 0x58..0x5F: pop r64 (respects REX.B) ---
 .chk_pop:
     cmp al, 0x5F
     ja .chk_single
@@ -1720,6 +1961,11 @@ disasm_x64_one:
     call da_puts
     mov rdi, rax
     mov esi, [rsp]
+    and esi, 7
+    mov edx, [rsp + 28]
+    and edx, 1
+    shl edx, 3
+    or esi, edx
     call da_put_reg64
     mov rbp, rax
     jmp .finish
@@ -1727,9 +1973,24 @@ disasm_x64_one:
 .chk_single:
     ; --- 0x90: nop ---
     cmp al, 0x90
-    jne .chk_ret
+    jne .chk_cqo
     mov rdi, rbp
     lea rsi, [rel da_s_nop]
+    mov ecx, 3
+    call da_puts
+    mov rbp, rax
+    jmp .finish
+
+.chk_cqo:
+    ; --- 0x99: cqo (REX.W) / cdq (no REX.W) ---
+    cmp al, 0x99
+    jne .chk_ret
+    mov rdi, rbp
+    lea rsi, [rel da_s_cdq]
+    test dword [rsp + 28], 8
+    jz .cqo_put
+    lea rsi, [rel da_s_cqo]
+.cqo_put:
     mov ecx, 3
     call da_puts
     mov rbp, rax
@@ -1760,7 +2021,7 @@ disasm_x64_one:
 .chk_push8:
     ; --- 0x6A imm8: push imm8 ---
     cmp al, 0x6A
-    jne .chk_mov32i
+    jne .chk_mov_imm
     cmp rbx, r14
     jae .unknown
     movsx rsi, byte [r12 + rbx]
@@ -1777,12 +2038,14 @@ disasm_x64_one:
     mov rbp, rax
     jmp .finish
 
-.chk_mov32i:
-    ; --- 0xB8..0xBF imm32: mov r32, imm32 ---
+.chk_mov_imm:
+    ; --- 0xB8..0xBF: movabs r64, imm64 (if REX.W) or mov r32, imm32 ---
     cmp al, 0xB8
-    jb .chk_xor32
+    jb .chk_mov_mr
     cmp al, 0xBF
-    ja .chk_xor32
+    ja .chk_mov_mr
+    test dword [rsp + 28], 8
+    jnz .movabs64
     lea rcx, [rbx + 4]
     cmp rcx, r14
     ja .unknown
@@ -1795,6 +2058,11 @@ disasm_x64_one:
     call da_puts
     mov rdi, rax
     mov esi, [rsp]
+    and esi, 7
+    mov edx, [rsp + 28]
+    and edx, 1
+    shl edx, 3
+    or esi, edx
     call da_put_reg32
     mov rdi, rax
     lea rsi, [rel da_s_comma_sp]
@@ -1806,49 +2074,43 @@ disasm_x64_one:
     call da_put_hex
     mov rbp, rax
     jmp .finish
-
-.chk_xor32:
-    ; --- 0x31 /r (reg-reg): xor r32, r32 ---
-    cmp al, 0x31
-    jne .chk_mov32r
-    cmp rbx, r14
-    jae .unknown
-    movzx eax, byte [r12 + rbx]
-    mov ecx, eax
-    and ecx, 0xC0
-    cmp ecx, 0xC0
-    jne .unknown
-    inc rbx
-    mov [rsp + 4], eax          ; modrm
+.movabs64:
+    lea rcx, [rbx + 8]
+    cmp rcx, r14
+    ja .unknown
+    mov rax, [r12 + rbx]
+    add rbx, 8
+    mov [rsp + 8], rax
     mov rdi, rbp
-    lea rsi, [rel da_s_xor]
-    mov ecx, 4
+    lea rsi, [rel da_s_movabs]
+    mov ecx, 7
     call da_puts
     mov rdi, rax
-    mov esi, [rsp + 4]
-    call da_put_reg32
+    mov esi, [rsp]
+    and esi, 7
+    mov edx, [rsp + 28]
+    and edx, 1
+    shl edx, 3
+    or esi, edx
+    call da_put_reg64
     mov rdi, rax
     lea rsi, [rel da_s_comma_sp]
     mov ecx, 2
     call da_puts
     mov rdi, rax
-    mov esi, [rsp + 4]
-    shr esi, 3
-    call da_put_reg32
+    mov rsi, [rsp + 8]
+    mov edx, 1
+    call da_put_hex
     mov rbp, rax
     jmp .finish
 
-.chk_mov32r:
-    ; --- 0x89 /r (reg-reg): mov r32, r32 ---
+.chk_mov_mr:
+    ; --- 0x89 /r: mov r/m, r ---
     cmp al, 0x89
-    jne .chk_jcc8
+    jne .chk_mov_rm
     cmp rbx, r14
     jae .unknown
     movzx eax, byte [r12 + rbx]
-    mov ecx, eax
-    and ecx, 0xC0
-    cmp ecx, 0xC0
-    jne .unknown
     inc rbx
     mov [rsp + 4], eax
     mov rdi, rbp
@@ -1857,7 +2119,10 @@ disasm_x64_one:
     call da_puts
     mov rdi, rax
     mov esi, [rsp + 4]
-    call da_put_reg32
+    mov edx, [rsp + 28]
+    call .emit_rm_gpr
+    test rax, rax
+    jz .unknown
     mov rdi, rax
     lea rsi, [rel da_s_comma_sp]
     mov ecx, 2
@@ -1865,7 +2130,472 @@ disasm_x64_one:
     mov rdi, rax
     mov esi, [rsp + 4]
     shr esi, 3
-    call da_put_reg32
+    and esi, 7
+    mov edx, [rsp + 28]
+    mov ecx, edx
+    and ecx, 4
+    shl ecx, 1
+    or esi, ecx
+    call da_put_gpr
+    mov rbp, rax
+    jmp .finish
+
+.chk_mov_rm:
+    ; --- 0x8B /r: mov r, r/m ---
+    cmp al, 0x8B
+    jne .chk_lea
+    cmp rbx, r14
+    jae .unknown
+    movzx eax, byte [r12 + rbx]
+    inc rbx
+    mov [rsp + 4], eax
+    mov rdi, rbp
+    lea rsi, [rel da_s_mov]
+    mov ecx, 4
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    shr esi, 3
+    and esi, 7
+    mov edx, [rsp + 28]
+    mov ecx, edx
+    and ecx, 4
+    shl ecx, 1
+    or esi, ecx
+    call da_put_gpr
+    mov rdi, rax
+    lea rsi, [rel da_s_comma_sp]
+    mov ecx, 2
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    mov edx, [rsp + 28]
+    call .emit_rm_gpr
+    test rax, rax
+    jz .unknown
+    mov rbp, rax
+    jmp .finish
+
+.chk_lea:
+    ; --- 0x8D /r: lea r, m ---
+    cmp al, 0x8D
+    jne .chk_test
+    cmp rbx, r14
+    jae .unknown
+    movzx eax, byte [r12 + rbx]
+    mov ecx, eax
+    and ecx, 0xC0
+    cmp ecx, 0xC0
+    je .unknown
+    inc rbx
+    mov [rsp + 4], eax
+    mov rdi, rbp
+    lea rsi, [rel da_s_lea]
+    mov ecx, 4
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    shr esi, 3
+    and esi, 7
+    mov edx, [rsp + 28]
+    mov ecx, edx
+    and ecx, 4
+    shl ecx, 1
+    or esi, ecx
+    call da_put_gpr
+    mov rdi, rax
+    lea rsi, [rel da_s_comma_sp]
+    mov ecx, 2
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    mov edx, [rsp + 28]
+    call .emit_rm_gpr
+    test rax, rax
+    jz .unknown
+    mov rbp, rax
+    jmp .finish
+
+.chk_test:
+    ; --- 0x85 /r: test r/m, r ---
+    cmp al, 0x85
+    jne .chk_alu_mr
+    cmp rbx, r14
+    jae .unknown
+    movzx eax, byte [r12 + rbx]
+    inc rbx
+    mov [rsp + 4], eax
+    mov rdi, rbp
+    lea rsi, [rel da_s_test]
+    mov ecx, 5
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    mov edx, [rsp + 28]
+    call .emit_rm_gpr
+    test rax, rax
+    jz .unknown
+    mov rdi, rax
+    lea rsi, [rel da_s_comma_sp]
+    mov ecx, 2
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    shr esi, 3
+    and esi, 7
+    mov edx, [rsp + 28]
+    mov ecx, edx
+    and ecx, 4
+    shl ecx, 1
+    or esi, ecx
+    call da_put_gpr
+    mov rbp, rax
+    jmp .finish
+
+.chk_alu_mr:
+    ; --- {01,09,11,19,21,29,31,39} /r: alu r/m, r ---
+    mov ecx, eax
+    and ecx, 0xC7
+    cmp ecx, 0x01
+    jne .chk_alu_rm
+    cmp rbx, r14
+    jae .unknown
+    movzx edx, byte [r12 + rbx]
+    inc rbx
+    mov [rsp + 4], edx
+    shr eax, 3
+    and eax, 7
+    lea rcx, [rel da_alu_len]
+    movzx ecx, byte [rcx + rax]
+    lea rsi, [rel da_alu_tab]
+    lea rsi, [rsi + rax * 4]
+    mov rdi, rbp
+    call da_puts
+    mov byte [rax], ' '
+    lea rdi, [rax + 1]
+    mov esi, [rsp + 4]
+    mov edx, [rsp + 28]
+    call .emit_rm_gpr
+    test rax, rax
+    jz .unknown
+    mov rdi, rax
+    lea rsi, [rel da_s_comma_sp]
+    mov ecx, 2
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    shr esi, 3
+    and esi, 7
+    mov edx, [rsp + 28]
+    mov ecx, edx
+    and ecx, 4
+    shl ecx, 1
+    or esi, ecx
+    call da_put_gpr
+    mov rbp, rax
+    jmp .finish
+
+.chk_alu_rm:
+    ; --- {03,0B,13,1B,23,2B,33,3B} /r: alu r, r/m ---
+    mov ecx, eax
+    and ecx, 0xC7
+    cmp ecx, 0x03
+    jne .chk_alu_i8
+    cmp rbx, r14
+    jae .unknown
+    movzx edx, byte [r12 + rbx]
+    inc rbx
+    mov [rsp + 4], edx
+    shr eax, 3
+    and eax, 7
+    lea rcx, [rel da_alu_len]
+    movzx ecx, byte [rcx + rax]
+    lea rsi, [rel da_alu_tab]
+    lea rsi, [rsi + rax * 4]
+    mov rdi, rbp
+    call da_puts
+    mov byte [rax], ' '
+    lea rdi, [rax + 1]
+    mov esi, [rsp + 4]
+    shr esi, 3
+    and esi, 7
+    mov edx, [rsp + 28]
+    mov ecx, edx
+    and ecx, 4
+    shl ecx, 1
+    or esi, ecx
+    call da_put_gpr
+    mov rdi, rax
+    lea rsi, [rel da_s_comma_sp]
+    mov ecx, 2
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    mov edx, [rsp + 28]
+    call .emit_rm_gpr
+    test rax, rax
+    jz .unknown
+    mov rbp, rax
+    jmp .finish
+
+.chk_alu_i8:
+    ; --- 0x83 /reg imm8: alu r/m, imm8 ---
+    cmp al, 0x83
+    jne .chk_alu_i32
+    cmp rbx, r14
+    jae .unknown
+    movzx edx, byte [r12 + rbx]
+    inc rbx
+    mov [rsp + 4], edx
+    mov eax, edx
+    shr eax, 3
+    and eax, 7
+    lea rcx, [rel da_alu_len]
+    movzx ecx, byte [rcx + rax]
+    lea rsi, [rel da_alu_tab]
+    lea rsi, [rsi + rax * 4]
+    mov rdi, rbp
+    call da_puts
+    mov byte [rax], ' '
+    lea rdi, [rax + 1]
+    mov esi, [rsp + 4]
+    mov edx, [rsp + 28]
+    call .emit_rm_gpr
+    test rax, rax
+    jz .unknown
+    cmp rbx, r14
+    jae .unknown
+    movsx rcx, byte [r12 + rbx]
+    inc rbx
+    mov [rsp + 16], rcx
+    mov rdi, rax
+    lea rsi, [rel da_s_comma_sp]
+    mov ecx, 2
+    call da_puts
+    mov rdi, rax
+    mov rsi, [rsp + 16]
+    xor edx, edx
+    call da_put_shex
+    mov rbp, rax
+    jmp .finish
+
+.chk_alu_i32:
+    ; --- 0x81 /reg imm32: alu r/m, imm32 ---
+    cmp al, 0x81
+    jne .chk_mov_i32
+    cmp rbx, r14
+    jae .unknown
+    movzx edx, byte [r12 + rbx]
+    inc rbx
+    mov [rsp + 4], edx
+    mov eax, edx
+    shr eax, 3
+    and eax, 7
+    lea rcx, [rel da_alu_len]
+    movzx ecx, byte [rcx + rax]
+    lea rsi, [rel da_alu_tab]
+    lea rsi, [rsi + rax * 4]
+    mov rdi, rbp
+    call da_puts
+    mov byte [rax], ' '
+    lea rdi, [rax + 1]
+    mov esi, [rsp + 4]
+    mov edx, [rsp + 28]
+    call .emit_rm_gpr
+    test rax, rax
+    jz .unknown
+    lea rcx, [rbx + 4]
+    cmp rcx, r14
+    ja .unknown
+    movsxd rcx, dword [r12 + rbx]
+    add rbx, 4
+    mov [rsp + 16], rcx
+    mov rdi, rax
+    lea rsi, [rel da_s_comma_sp]
+    mov ecx, 2
+    call da_puts
+    mov rdi, rax
+    mov rsi, [rsp + 16]
+    xor edx, edx
+    call da_put_shex
+    mov rbp, rax
+    jmp .finish
+
+.chk_mov_i32:
+    ; --- 0xC7 /0 imm32: mov r/m, imm32 ---
+    cmp al, 0xC7
+    jne .chk_f7
+    cmp rbx, r14
+    jae .unknown
+    movzx edx, byte [r12 + rbx]
+    inc rbx
+    mov eax, edx
+    shr eax, 3
+    and eax, 7
+    test eax, eax
+    jnz .unknown
+    mov [rsp + 4], edx
+    mov rdi, rbp
+    lea rsi, [rel da_s_mov]
+    mov ecx, 4
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    mov edx, [rsp + 28]
+    call .emit_rm_gpr
+    test rax, rax
+    jz .unknown
+    lea rcx, [rbx + 4]
+    cmp rcx, r14
+    ja .unknown
+    movsxd rcx, dword [r12 + rbx]
+    add rbx, 4
+    mov [rsp + 16], rcx
+    mov rdi, rax
+    lea rsi, [rel da_s_comma_sp]
+    mov ecx, 2
+    call da_puts
+    mov rdi, rax
+    mov rsi, [rsp + 16]
+    xor edx, edx
+    call da_put_shex
+    mov rbp, rax
+    jmp .finish
+
+.chk_f7:
+    ; --- 0xFF /2 (call r/m64), /4 (jmp r/m64), /6 (push r/m64) ---
+    cmp al, 0xFF
+    jne .chk_f7_real
+    cmp rbx, r14
+    jae .unknown
+    movzx edx, byte [r12 + rbx]
+    inc rbx
+    mov [rsp + 4], edx
+    mov eax, edx
+    shr eax, 3
+    and eax, 7
+    cmp eax, 6
+    je .ff_push_op
+    cmp eax, 2
+    je .ff_call_op
+    jmp .unknown
+.ff_push_op:
+    mov rdi, rbp
+    lea rsi, [rel da_s_push]
+    mov ecx, 5
+    call da_puts
+    jmp .ff_emit_op
+.ff_call_op:
+    mov rdi, rbp
+    lea rsi, [rel da_s_call]
+    mov ecx, 5
+    call da_puts
+.ff_emit_op:
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    mov edx, [rsp + 28]
+    call .emit_rm_gpr
+    test rax, rax
+    jz .unknown
+    mov rbp, rax
+    jmp .finish
+
+.chk_f7_real:
+    ; --- 0xF7 /2..7: not/neg/mul/imul/div/idiv r/m ---
+    cmp al, 0xF7
+    jne .chk_shift_cl
+    cmp rbx, r14
+    jae .unknown
+    movzx edx, byte [r12 + rbx]
+    inc rbx
+    mov [rsp + 4], edx
+    mov eax, edx
+    shr eax, 3
+    and eax, 7
+    cmp eax, 2
+    jb .unknown
+    lea rcx, [rel da_f7_len]
+    movzx ecx, byte [rcx + rax]
+    lea rsi, [rel da_f7_tab]
+    lea rsi, [rsi + rax * 4]
+    mov rdi, rbp
+    call da_puts
+    mov byte [rax], ' '
+    lea rdi, [rax + 1]
+    mov esi, [rsp + 4]
+    mov edx, [rsp + 28]
+    call .emit_rm_gpr
+    test rax, rax
+    jz .unknown
+    mov rbp, rax
+    jmp .finish
+
+.chk_shift_cl:
+    ; --- 0xD3 /reg: shl/shr/sar r/m, cl ---
+    cmp al, 0xD3
+    jne .chk_shift_i8
+    cmp rbx, r14
+    jae .unknown
+    movzx edx, byte [r12 + rbx]
+    inc rbx
+    mov [rsp + 4], edx
+    mov eax, edx
+    shr eax, 3
+    and eax, 7
+    lea rsi, [rel da_sh_tab]
+    lea rsi, [rsi + rax * 4]
+    mov rdi, rbp
+    mov ecx, 4
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    mov edx, [rsp + 28]
+    call .emit_rm_gpr
+    test rax, rax
+    jz .unknown
+    mov rdi, rax
+    lea rsi, [rel da_s_comma_cl]
+    mov ecx, 4
+    call da_puts
+    mov rbp, rax
+    jmp .finish
+
+.chk_shift_i8:
+    ; --- 0xC1 /reg imm8: shl/shr/sar r/m, imm8 ---
+    cmp al, 0xC1
+    jne .chk_jcc8
+    cmp rbx, r14
+    jae .unknown
+    movzx edx, byte [r12 + rbx]
+    inc rbx
+    mov [rsp + 4], edx
+    mov eax, edx
+    shr eax, 3
+    and eax, 7
+    lea rsi, [rel da_sh_tab]
+    lea rsi, [rsi + rax * 4]
+    mov rdi, rbp
+    mov ecx, 4
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    mov edx, [rsp + 28]
+    call .emit_rm_gpr
+    test rax, rax
+    jz .unknown
+    cmp rbx, r14
+    jae .unknown
+    movzx rcx, byte [r12 + rbx]
+    inc rbx
+    mov [rsp + 16], rcx
+    mov rdi, rax
+    lea rsi, [rel da_s_comma_sp]
+    mov ecx, 2
+    call da_puts
+    mov rdi, rax
+    mov rsi, [rsp + 16]
+    mov edx, 1
+    call da_put_hex
     mov rbp, rax
     jmp .finish
 
@@ -1961,7 +2691,7 @@ disasm_x64_one:
     jmp .finish
 
 .chk_ff:
-    ; --- 0xFF /2 (call r/m64), /4 (jmp r/m64) ---
+    ; --- 0xFF /0 (inc), /1 (dec), /2 (call r/m64), /4 (jmp r/m64) ---
     cmp al, 0xFF
     jne .unknown
     cmp rbx, r14
@@ -1972,44 +2702,76 @@ disasm_x64_one:
     mov ecx, eax
     shr ecx, 3
     and ecx, 7
+    cmp ecx, 0
+    je .ff_inc
+    cmp ecx, 1
+    je .ff_dec
     cmp ecx, 2
     je .ff_call
     cmp ecx, 4
     je .ff_jmp
     jmp .unknown
+.ff_inc:
+    mov rdi, rbp
+    lea rsi, [rel da_s_inc]
+    mov ecx, 4
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    mov edx, [rsp + 28]
+    call .emit_rm_gpr
+    test rax, rax
+    jz .unknown
+    mov rbp, rax
+    jmp .finish
+.ff_dec:
+    mov rdi, rbp
+    lea rsi, [rel da_s_dec]
+    mov ecx, 4
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    mov edx, [rsp + 28]
+    call .emit_rm_gpr
+    test rax, rax
+    jz .unknown
+    mov rbp, rax
+    jmp .finish
 .ff_call:
     mov rdi, rbp
     lea rsi, [rel da_s_call]
     mov ecx, 5
     call da_puts
-    jmp .ff_rm
+    jmp .ff_rm64
 .ff_jmp:
     mov rdi, rbp
     lea rsi, [rel da_s_jmp]
     mov ecx, 4
     call da_puts
-.ff_rm:
+.ff_rm64:
     mov rdi, rax
     mov esi, [rsp + 4]
-    call .emit_rm64
+    mov edx, [rsp + 28]
+    or edx, 8                   ; call/jmp r/m64 is always 64-bit
+    call .emit_rm_gpr
     test rax, rax
     jz .unknown
     mov rbp, rax
     jmp .finish
 
     ; ========================================================================
-    ; 0x0F Two-Byte Escape (No REX)
+    ; 0x0F Two-Byte Escape (No 66/F2/F3 prefix; optional REX in [rsp+28])
     ; ========================================================================
 .esc_0f:
     cmp rbx, r14
     jae .unknown
     movzx eax, byte [r12 + rbx]
     inc rbx
-    mov [rsp + 4], eax          ; b1
+    mov [rsp + 32], eax         ; op2
 
     ; 0x0F 0x80..0x8F rel32: jcc rel32
     cmp al, 0x80
-    jb .unknown
+    jb .esc_0f_cmov
     cmp al, 0x8F
     ja .esc_0f_setcc
     lea rcx, [rbx + 4]
@@ -2020,7 +2782,7 @@ disasm_x64_one:
     mov [rsp + 8], rsi
     mov byte [rbp], 'j'
     inc rbp
-    mov eax, [rsp + 4]
+    mov eax, [rsp + 32]
     and eax, 0x0F
     lea rcx, [rel da_cc_len]
     movzx ecx, byte [rcx + rax]
@@ -2036,12 +2798,129 @@ disasm_x64_one:
     mov rbp, rax
     jmp .finish
 
+.esc_0f_cmov:
+    ; 0x0F 0x40..0x4F /r: cmovcc r, r/m
+    cmp al, 0x40
+    jb .esc_0f_sse_np
+    cmp al, 0x4F
+    ja .esc_0f_sse_np
+    cmp rbx, r14
+    jae .unknown
+    movzx ecx, byte [r12 + rbx]
+    inc rbx
+    mov [rsp + 4], ecx
+    mov rdi, rbp
+    lea rsi, [rel da_s_cmov]
+    mov ecx, 4
+    call da_puts
+    mov rdi, rax
+    mov eax, [rsp + 32]
+    and eax, 0x0F
+    lea rcx, [rel da_cc_len]
+    movzx ecx, byte [rcx + rax]
+    lea rsi, [rel da_cc_tab]
+    lea rsi, [rsi + rax * 2]
+    call da_puts
+    mov byte [rax], ' '
+    lea rdi, [rax + 1]
+    mov esi, [rsp + 4]
+    shr esi, 3
+    and esi, 7
+    mov edx, [rsp + 28]
+    mov ecx, edx
+    and ecx, 4
+    shl ecx, 1
+    or esi, ecx
+    call da_put_gpr
+    mov rdi, rax
+    lea rsi, [rel da_s_comma_sp]
+    mov ecx, 2
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    mov edx, [rsp + 28]
+    call .emit_rm_gpr
+    test rax, rax
+    jz .unknown
+    mov rbp, rax
+    jmp .finish
+
+.esc_0f_sse_np:
+    ; Unprefixed 0F SSE ops: ucomiss(2E), comiss(2F), xorps(57), andps(54), movaps(28/29)
+    cmp al, 0x2E
+    je .np_ucomiss
+    cmp al, 0x2F
+    je .np_comiss
+    cmp al, 0x57
+    je .np_xorps
+    cmp al, 0x54
+    je .np_andps
+    cmp al, 0x28
+    je .np_movaps_ld
+    cmp al, 0x29
+    je .np_movaps_st
+    jmp .unknown
+.np_ucomiss:
+    cmp rbx, r14
+    jae .unknown
+    movzx ecx, byte [r12 + rbx]
+    inc rbx
+    mov [rsp + 4], ecx
+    lea rsi, [rel da_s_ucomiss]
+    mov ecx, 8
+    jmp .sse_fmt_xmm_rm
+.np_comiss:
+    cmp rbx, r14
+    jae .unknown
+    movzx ecx, byte [r12 + rbx]
+    inc rbx
+    mov [rsp + 4], ecx
+    lea rsi, [rel da_s_comiss]
+    mov ecx, 7
+    jmp .sse_fmt_xmm_rm
+.np_xorps:
+    cmp rbx, r14
+    jae .unknown
+    movzx ecx, byte [r12 + rbx]
+    inc rbx
+    mov [rsp + 4], ecx
+    lea rsi, [rel da_s_xorps]
+    mov ecx, 6
+    jmp .sse_fmt_xmm_rm
+.np_andps:
+    cmp rbx, r14
+    jae .unknown
+    movzx ecx, byte [r12 + rbx]
+    inc rbx
+    mov [rsp + 4], ecx
+    lea rsi, [rel da_s_andps]
+    mov ecx, 6
+    jmp .sse_fmt_xmm_rm
+.np_movaps_ld:
+    cmp rbx, r14
+    jae .unknown
+    movzx ecx, byte [r12 + rbx]
+    inc rbx
+    mov [rsp + 4], ecx
+    lea rsi, [rel da_s_movaps]
+    mov ecx, 7
+    jmp .sse_fmt_xmm_rm
+.np_movaps_st:
+    cmp rbx, r14
+    jae .unknown
+    movzx ecx, byte [r12 + rbx]
+    inc rbx
+    mov [rsp + 4], ecx
+    lea rsi, [rel da_s_movaps]
+    mov ecx, 7
+    jmp .sse_fmt_rm_xmm
+
 .esc_0f_setcc:
-    ; 0x0F 0x90..0x9F C0..C7: setcc r8
+    ; 0x0F 0x90..0x9F /r (reg): setcc r8
     cmp al, 0x90
     jb .unknown
     cmp al, 0x9F
-    ja .esc_0f_movzx
+    ja .esc_0f_imul
     cmp rbx, r14
     jae .unknown
     movzx ecx, byte [r12 + rbx]
@@ -2050,13 +2929,13 @@ disasm_x64_one:
     cmp edx, 0xC0
     jne .unknown
     inc rbx
-    mov [rsp + 8], ecx          ; modrm
+    mov [rsp + 4], ecx
     mov rdi, rbp
     lea rsi, [rel da_s_set]
     mov ecx, 3
     call da_puts
     mov rdi, rax
-    mov eax, [rsp + 4]
+    mov eax, [rsp + 32]
     and eax, 0x0F
     lea rcx, [rel da_cc_len]
     movzx ecx, byte [rcx + rax]
@@ -2065,19 +2944,64 @@ disasm_x64_one:
     call da_puts
     mov byte [rax], ' '
     lea rdi, [rax + 1]
-    mov eax, [rsp + 8]
-    and eax, 7
-    lea rsi, [rel da_reg8]
-    lea rsi, [rsi + rax * 2]
+    mov esi, [rsp + 4]
+    and esi, 7
+    mov edx, [rsp + 28]
+    mov ecx, edx
+    and ecx, 1
+    shl ecx, 3
+    or esi, ecx
+    call da_put_reg8
+    mov rbp, rax
+    jmp .finish
+
+.esc_0f_imul:
+    ; 0x0F 0xAF /r: imul r, r/m
+    cmp al, 0xAF
+    jne .esc_0f_movzx
+    cmp rbx, r14
+    jae .unknown
+    movzx ecx, byte [r12 + rbx]
+    inc rbx
+    mov [rsp + 4], ecx
+    mov rdi, rbp
+    lea rsi, [rel da_s_imul]
+    mov ecx, 5
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    shr esi, 3
+    and esi, 7
+    mov edx, [rsp + 28]
+    mov ecx, edx
+    and ecx, 4
+    shl ecx, 1
+    or esi, ecx
+    call da_put_gpr
+    mov rdi, rax
+    lea rsi, [rel da_s_comma_sp]
     mov ecx, 2
     call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    mov edx, [rsp + 28]
+    call .emit_rm_gpr
+    test rax, rax
+    jz .unknown
     mov rbp, rax
     jmp .finish
 
 .esc_0f_movzx:
-    ; 0x0F 0xB6 C0..FF: movzx r32, r8
+    ; 0x0F 0xB6 /r (reg): movzx r, r8
     cmp al, 0xB6
+    je .do_mvzx
+    cmp al, 0xBE
     jne .unknown
+    lea rsi, [rel da_s_movsx]
+    jmp .do_mvx_go
+.do_mvzx:
+    lea rsi, [rel da_s_movzx]
+.do_mvx_go:
     cmp rbx, r14
     jae .unknown
     movzx ecx, byte [r12 + rbx]
@@ -2086,578 +3010,620 @@ disasm_x64_one:
     cmp edx, 0xC0
     jne .unknown
     inc rbx
-    mov [rsp + 8], ecx          ; modrm
+    mov [rsp + 4], ecx
     mov rdi, rbp
-    lea rsi, [rel da_s_movzx]
     mov ecx, 6
     call da_puts
     mov rdi, rax
-    mov esi, [rsp + 8]
+    mov esi, [rsp + 4]
     shr esi, 3
-    call da_put_reg32
+    and esi, 7
+    mov edx, [rsp + 28]
+    mov ecx, edx
+    and ecx, 4
+    shl ecx, 1
+    or esi, ecx
+    call da_put_gpr
     mov rdi, rax
     lea rsi, [rel da_s_comma_sp]
     mov ecx, 2
-    call da_puts
-    mov rdi, rax
-    mov eax, [rsp + 8]
-    and eax, 7
-    lea rsi, [rel da_reg8]
-    lea rsi, [rsi + rax * 2]
-    mov ecx, 2
-    call da_puts
-    mov rbp, rax
-    jmp .finish
-
-    ; ========================================================================
-    ; 0x48 (REX.W) Prefixed Instructions
-    ; ========================================================================
-.rex_w:
-    cmp rbx, r14
-    jae .unknown
-    movzx eax, byte [r12 + rbx]
-    inc rbx
-    mov [rsp + 4], eax          ; b1
-
-    ; 48 99: cqo
-    cmp al, 0x99
-    jne .rw_movabs
-    mov rdi, rbp
-    lea rsi, [rel da_s_cqo]
-    mov ecx, 3
-    call da_puts
-    mov rbp, rax
-    jmp .finish
-
-.rw_movabs:
-    ; 48 B8..BF imm64: movabs r64, imm64
-    cmp al, 0xB8
-    jb .rw_mov_mr
-    cmp al, 0xBF
-    ja .rw_mov_mr
-    lea rcx, [rbx + 8]
-    cmp rcx, r14
-    ja .unknown
-    mov rax, [r12 + rbx]
-    add rbx, 8
-    mov [rsp + 8], rax
-    mov rdi, rbp
-    lea rsi, [rel da_s_movabs]
-    mov ecx, 7
     call da_puts
     mov rdi, rax
     mov esi, [rsp + 4]
-    call da_put_reg64
-    mov rdi, rax
-    lea rsi, [rel da_s_comma_sp]
-    mov ecx, 2
-    call da_puts
-    mov rdi, rax
-    mov rsi, [rsp + 8]
-    mov edx, 1
-    call da_put_hex
+    and esi, 7
+    mov edx, [rsp + 28]
+    mov ecx, edx
+    and ecx, 1
+    shl ecx, 3
+    or esi, ecx
+    call da_put_reg8
     mov rbp, rax
     jmp .finish
 
-.rw_mov_mr:
-    ; 48 89 /r: mov r/m64, r64
-    cmp al, 0x89
-    jne .rw_mov_rm
-    cmp rbx, r14
-    jae .unknown
-    movzx eax, byte [r12 + rbx]
-    inc rbx
-    mov [rsp + 8], eax          ; modrm
-    mov rdi, rbp
-    lea rsi, [rel da_s_mov]
-    mov ecx, 4
-    call da_puts
-    mov rdi, rax
-    mov esi, [rsp + 8]
-    call .emit_rm64
-    test rax, rax
-    jz .unknown
-    mov rdi, rax
-    lea rsi, [rel da_s_comma_sp]
-    mov ecx, 2
-    call da_puts
-    mov rdi, rax
-    mov esi, [rsp + 8]
-    shr esi, 3
-    call da_put_reg64
-    mov rbp, rax
-    jmp .finish
-
-.rw_mov_rm:
-    ; 48 8B /r: mov r64, r/m64
-    cmp al, 0x8B
-    jne .rw_test
-    cmp rbx, r14
-    jae .unknown
-    movzx eax, byte [r12 + rbx]
-    inc rbx
-    mov [rsp + 8], eax
-    mov rdi, rbp
-    lea rsi, [rel da_s_mov]
-    mov ecx, 4
-    call da_puts
-    mov rdi, rax
-    mov esi, [rsp + 8]
-    shr esi, 3
-    call da_put_reg64
-    mov rdi, rax
-    lea rsi, [rel da_s_comma_sp]
-    mov ecx, 2
-    call da_puts
-    mov rdi, rax
-    mov esi, [rsp + 8]
-    call .emit_rm64
-    test rax, rax
-    jz .unknown
-    mov rbp, rax
-    jmp .finish
-
-.rw_test:
-    ; 48 85 /r: test r/m64, r64
-    cmp al, 0x85
-    jne .rw_alu_mr
-    cmp rbx, r14
-    jae .unknown
-    movzx eax, byte [r12 + rbx]
-    inc rbx
-    mov [rsp + 8], eax
-    mov rdi, rbp
-    lea rsi, [rel da_s_test]
-    mov ecx, 5
-    call da_puts
-    mov rdi, rax
-    mov esi, [rsp + 8]
-    call .emit_rm64
-    test rax, rax
-    jz .unknown
-    mov rdi, rax
-    lea rsi, [rel da_s_comma_sp]
-    mov ecx, 2
-    call da_puts
-    mov rdi, rax
-    mov esi, [rsp + 8]
-    shr esi, 3
-    call da_put_reg64
-    mov rbp, rax
-    jmp .finish
-
-.rw_alu_mr:
-    ; 48 {01,09,11,19,21,29,31,39} /r: alu r/m64, r64
-    mov ecx, eax
-    and ecx, 0xC7
-    cmp ecx, 0x01
-    jne .rw_alu_rm
-    cmp rbx, r14
-    jae .unknown
-    movzx edx, byte [r12 + rbx]
-    inc rbx
-    mov [rsp + 8], edx          ; modrm
-    shr eax, 3
-    and eax, 7
-    lea rcx, [rel da_alu_len]
-    movzx ecx, byte [rcx + rax]
-    lea rsi, [rel da_alu_tab]
-    lea rsi, [rsi + rax * 4]
-    mov rdi, rbp
-    call da_puts
-    mov byte [rax], ' '
-    lea rdi, [rax + 1]
-    mov esi, [rsp + 8]
-    call .emit_rm64
-    test rax, rax
-    jz .unknown
-    mov rdi, rax
-    lea rsi, [rel da_s_comma_sp]
-    mov ecx, 2
-    call da_puts
-    mov rdi, rax
-    mov esi, [rsp + 8]
-    shr esi, 3
-    call da_put_reg64
-    mov rbp, rax
-    jmp .finish
-
-.rw_alu_rm:
-    ; 48 {03,0B,13,1B,23,2B,33,3B} /r: alu r64, r/m64
-    mov ecx, eax
-    and ecx, 0xC7
-    cmp ecx, 0x03
-    jne .rw_alu_i8
-    cmp rbx, r14
-    jae .unknown
-    movzx edx, byte [r12 + rbx]
-    inc rbx
-    mov [rsp + 8], edx
-    shr eax, 3
-    and eax, 7
-    lea rcx, [rel da_alu_len]
-    movzx ecx, byte [rcx + rax]
-    lea rsi, [rel da_alu_tab]
-    lea rsi, [rsi + rax * 4]
-    mov rdi, rbp
-    call da_puts
-    mov byte [rax], ' '
-    lea rdi, [rax + 1]
-    mov esi, [rsp + 8]
-    shr esi, 3
-    call da_put_reg64
-    mov rdi, rax
-    lea rsi, [rel da_s_comma_sp]
-    mov ecx, 2
-    call da_puts
-    mov rdi, rax
-    mov esi, [rsp + 8]
-    call .emit_rm64
-    test rax, rax
-    jz .unknown
-    mov rbp, rax
-    jmp .finish
-
-.rw_alu_i8:
-    ; 48 83 /reg imm8: alu r/m64, imm8
-    cmp al, 0x83
-    jne .rw_alu_i32
-    cmp rbx, r14
-    jae .unknown
-    movzx edx, byte [r12 + rbx]
-    inc rbx
-    mov [rsp + 8], edx          ; modrm
-    mov eax, edx
-    shr eax, 3
-    and eax, 7
-    lea rcx, [rel da_alu_len]
-    movzx ecx, byte [rcx + rax]
-    lea rsi, [rel da_alu_tab]
-    lea rsi, [rsi + rax * 4]
-    mov rdi, rbp
-    call da_puts
-    mov byte [rax], ' '
-    lea rdi, [rax + 1]
-    mov esi, [rsp + 8]
-    call .emit_rm64
-    test rax, rax
-    jz .unknown
-    cmp rbx, r14
-    jae .unknown
-    movsx rcx, byte [r12 + rbx]
-    inc rbx
-    mov [rsp + 16], rcx
-    mov rdi, rax
-    lea rsi, [rel da_s_comma_sp]
-    mov ecx, 2
-    call da_puts
-    mov rdi, rax
-    mov rsi, [rsp + 16]
-    xor edx, edx
-    call da_put_shex
-    mov rbp, rax
-    jmp .finish
-
-.rw_alu_i32:
-    ; 48 81 /reg imm32: alu r/m64, imm32
-    cmp al, 0x81
-    jne .rw_mov_i32
-    cmp rbx, r14
-    jae .unknown
-    movzx edx, byte [r12 + rbx]
-    inc rbx
-    mov [rsp + 8], edx
-    mov eax, edx
-    shr eax, 3
-    and eax, 7
-    lea rcx, [rel da_alu_len]
-    movzx ecx, byte [rcx + rax]
-    lea rsi, [rel da_alu_tab]
-    lea rsi, [rsi + rax * 4]
-    mov rdi, rbp
-    call da_puts
-    mov byte [rax], ' '
-    lea rdi, [rax + 1]
-    mov esi, [rsp + 8]
-    call .emit_rm64
-    test rax, rax
-    jz .unknown
-    lea rcx, [rbx + 4]
+    ; ========================================================================
+    ; SSE / SSE2 Prefixed Instructions: {F2, F3, 66} [REX] 0F <op2> <modrm>
+    ; ========================================================================
+.sse_0f:
+    lea rcx, [rbx + 2]
     cmp rcx, r14
     ja .unknown
-    movsxd rcx, dword [r12 + rbx]
-    add rbx, 4
-    mov [rsp + 16], rcx
-    mov rdi, rax
-    lea rsi, [rel da_s_comma_sp]
-    mov ecx, 2
-    call da_puts
-    mov rdi, rax
-    mov rsi, [rsp + 16]
-    xor edx, edx
-    call da_put_shex
-    mov rbp, rax
-    jmp .finish
+    movzx eax, byte [r12 + rbx]
+    movzx edx, byte [r12 + rbx + 1]
+    add rbx, 2
+    mov [rsp + 32], eax         ; op2
+    mov [rsp + 4], edx          ; modrm
 
-.rw_mov_i32:
-    ; 48 C7 /0 imm32: mov r/m64, imm32
-    cmp al, 0xC7
-    jne .rw_f7
-    cmp rbx, r14
-    jae .unknown
-    movzx edx, byte [r12 + rbx]
-    inc rbx
-    mov eax, edx
-    shr eax, 3
-    and eax, 7
-    test eax, eax
-    jnz .unknown
-    mov [rsp + 8], edx
-    mov rdi, rbp
-    lea rsi, [rel da_s_mov]
-    mov ecx, 4
-    call da_puts
-    mov rdi, rax
-    mov esi, [rsp + 8]
-    call .emit_rm64
-    test rax, rax
-    jz .unknown
-    lea rcx, [rbx + 4]
-    cmp rcx, r14
-    ja .unknown
-    movsxd rcx, dword [r12 + rbx]
-    add rbx, 4
-    mov [rsp + 16], rcx
-    mov rdi, rax
-    lea rsi, [rel da_s_comma_sp]
-    mov ecx, 2
-    call da_puts
-    mov rdi, rax
-    mov rsi, [rsp + 16]
-    xor edx, edx
-    call da_put_shex
-    mov rbp, rax
-    jmp .finish
-
-.rw_f7:
-    ; 48 F7 /2..7: not/neg/mul/imul/div/idiv r/m64
-    cmp al, 0xF7
-    jne .rw_shift_cl
-    cmp rbx, r14
-    jae .unknown
-    movzx edx, byte [r12 + rbx]
-    inc rbx
-    mov [rsp + 8], edx
-    mov eax, edx
-    shr eax, 3
-    and eax, 7
-    cmp eax, 2
-    jb .unknown
-    lea rcx, [rel da_f7_len]
-    movzx ecx, byte [rcx + rax]
-    lea rsi, [rel da_f7_tab]
-    lea rsi, [rsi + rax * 4]
-    mov rdi, rbp
-    call da_puts
-    mov byte [rax], ' '
-    lea rdi, [rax + 1]
-    mov esi, [rsp + 8]
-    call .emit_rm64
-    test rax, rax
-    jz .unknown
-    mov rbp, rax
-    jmp .finish
-
-.rw_shift_cl:
-    ; 48 D3 /reg: shl/shr/sar r/m64, cl
-    cmp al, 0xD3
-    jne .rw_shift_i8
-    cmp rbx, r14
-    jae .unknown
-    movzx edx, byte [r12 + rbx]
-    inc rbx
-    mov [rsp + 8], edx
-    mov eax, edx
-    shr eax, 3
-    and eax, 7
-    lea rsi, [rel da_sh_tab]
-    lea rsi, [rsi + rax * 4]
-    mov rdi, rbp
-    mov ecx, 4
-    call da_puts
-    mov rdi, rax
-    mov esi, [rsp + 8]
-    call .emit_rm64
-    test rax, rax
-    jz .unknown
-    mov rdi, rax
-    lea rsi, [rel da_s_comma_cl]
-    mov ecx, 4
-    call da_puts
-    mov rbp, rax
-    jmp .finish
-
-.rw_shift_i8:
-    ; 48 C1 /reg imm8: shl/shr/sar r/m64, imm8
-    cmp al, 0xC1
-    jne .rw_ff
-    cmp rbx, r14
-    jae .unknown
-    movzx edx, byte [r12 + rbx]
-    inc rbx
-    mov [rsp + 8], edx
-    mov eax, edx
-    shr eax, 3
-    and eax, 7
-    lea rsi, [rel da_sh_tab]
-    lea rsi, [rsi + rax * 4]
-    mov rdi, rbp
-    mov ecx, 4
-    call da_puts
-    mov rdi, rax
-    mov esi, [rsp + 8]
-    call .emit_rm64
-    test rax, rax
-    jz .unknown
-    cmp rbx, r14
-    jae .unknown
-    movzx rcx, byte [r12 + rbx]
-    inc rbx
-    mov [rsp + 16], rcx
-    mov rdi, rax
-    lea rsi, [rel da_s_comma_sp]
-    mov ecx, 2
-    call da_puts
-    mov rdi, rax
-    mov rsi, [rsp + 16]
-    mov edx, 1
-    call da_put_hex
-    mov rbp, rax
-    jmp .finish
-
-.rw_ff:
-    ; 48 FF /0 (inc), /1 (dec)
-    cmp al, 0xFF
-    jne .rw_0f
-    cmp rbx, r14
-    jae .unknown
-    movzx edx, byte [r12 + rbx]
-    inc rbx
-    mov [rsp + 8], edx
-    mov eax, edx
-    shr eax, 3
-    and eax, 7
-    cmp eax, 0
-    je .rw_inc
-    cmp eax, 1
-    je .rw_dec
+    mov ecx, [rsp + 24]         ; pfx
+    cmp ecx, 0xF2
+    je .sse_f2
+    cmp ecx, 0xF3
+    je .sse_f3
+    cmp ecx, 0x66
+    je .sse_66
     jmp .unknown
-.rw_inc:
-    mov rdi, rbp
-    lea rsi, [rel da_s_inc]
-    mov ecx, 4
-    call da_puts
-    jmp .rw_ff_rm
-.rw_dec:
-    mov rdi, rbp
-    lea rsi, [rel da_s_dec]
-    mov ecx, 4
-    call da_puts
-.rw_ff_rm:
-    mov rdi, rax
-    mov esi, [rsp + 8]
-    call .emit_rm64
-    test rax, rax
-    jz .unknown
-    mov rbp, rax
-    jmp .finish
 
-.rw_0f:
-    ; 48 0F AF /r: imul r64, r/m64
-    cmp al, 0x0F
-    jne .unknown
-    cmp rbx, r14
-    jae .unknown
-    movzx eax, byte [r12 + rbx]
-    inc rbx
-    cmp al, 0xAF
-    jne .unknown
-    cmp rbx, r14
-    jae .unknown
-    movzx edx, byte [r12 + rbx]
-    inc rbx
-    mov [rsp + 8], edx
-    mov rdi, rbp
-    lea rsi, [rel da_s_imul]
+.sse_f2:
+    cmp al, 0x10
+    je .f2_movsd_ld
+    cmp al, 0x11
+    je .f2_movsd_st
+    cmp al, 0x51
+    je .f2_sqrtsd
+    cmp al, 0x58
+    je .f2_addsd
+    cmp al, 0x59
+    je .f2_mulsd
+    cmp al, 0x5A
+    je .f2_cvtsd2ss
+    cmp al, 0x5C
+    je .f2_subsd
+    cmp al, 0x5D
+    je .f2_minsd
+    cmp al, 0x5E
+    je .f2_divsd
+    cmp al, 0x5F
+    je .f2_maxsd
+    cmp al, 0x2A
+    je .f2_cvtsi2sd
+    cmp al, 0x2C
+    je .f2_cvttsd2si
+    cmp al, 0x2D
+    je .f2_cvtsd2si
+    jmp .unknown
+.f2_movsd_ld:
+    lea rsi, [rel da_s_movsd]
+    mov ecx, 6
+    jmp .sse_fmt_xmm_rm
+.f2_movsd_st:
+    lea rsi, [rel da_s_movsd]
+    mov ecx, 6
+    jmp .sse_fmt_rm_xmm
+.f2_sqrtsd:
+    lea rsi, [rel da_s_sqrtsd]
+    mov ecx, 7
+    jmp .sse_fmt_xmm_rm
+.f2_addsd:
+    lea rsi, [rel da_s_addsd]
+    mov ecx, 6
+    jmp .sse_fmt_xmm_rm
+.f2_mulsd:
+    lea rsi, [rel da_s_mulsd]
+    mov ecx, 6
+    jmp .sse_fmt_xmm_rm
+.f2_cvtsd2ss:
+    lea rsi, [rel da_s_cvtsd2ss]
+    mov ecx, 9
+    jmp .sse_fmt_xmm_rm
+.f2_subsd:
+    lea rsi, [rel da_s_subsd]
+    mov ecx, 6
+    jmp .sse_fmt_xmm_rm
+.f2_minsd:
+    lea rsi, [rel da_s_minsd]
+    mov ecx, 6
+    jmp .sse_fmt_xmm_rm
+.f2_divsd:
+    lea rsi, [rel da_s_divsd]
+    mov ecx, 6
+    jmp .sse_fmt_xmm_rm
+.f2_maxsd:
+    lea rsi, [rel da_s_maxsd]
+    mov ecx, 6
+    jmp .sse_fmt_xmm_rm
+.f2_cvtsi2sd:
+    lea rsi, [rel da_s_cvtsi2sd]
+    mov ecx, 9
+    jmp .sse_fmt_xmm_gpr
+.f2_cvttsd2si:
+    lea rsi, [rel da_s_cvttsd2si]
+    mov ecx, 10
+    jmp .sse_fmt_gpr_xmm
+.f2_cvtsd2si:
+    lea rsi, [rel da_s_cvtsd2si]
+    mov ecx, 9
+    jmp .sse_fmt_gpr_xmm
+
+.sse_f3:
+    cmp al, 0x10
+    je .f3_movss_ld
+    cmp al, 0x11
+    je .f3_movss_st
+    cmp al, 0x51
+    je .f3_sqrtss
+    cmp al, 0x58
+    je .f3_addss
+    cmp al, 0x59
+    je .f3_mulss
+    cmp al, 0x5A
+    je .f3_cvtss2sd
+    cmp al, 0x5C
+    je .f3_subss
+    cmp al, 0x5D
+    je .f3_minss
+    cmp al, 0x5E
+    je .f3_divss
+    cmp al, 0x5F
+    je .f3_maxss
+    cmp al, 0x2A
+    je .f3_cvtsi2ss
+    cmp al, 0x2C
+    je .f3_cvttss2si
+    cmp al, 0x2D
+    je .f3_cvtss2si
+    jmp .unknown
+.f3_movss_ld:
+    lea rsi, [rel da_s_movss]
+    mov ecx, 6
+    jmp .sse_fmt_xmm_rm
+.f3_movss_st:
+    lea rsi, [rel da_s_movss]
+    mov ecx, 6
+    jmp .sse_fmt_rm_xmm
+.f3_sqrtss:
+    lea rsi, [rel da_s_sqrtss]
+    mov ecx, 7
+    jmp .sse_fmt_xmm_rm
+.f3_addss:
+    lea rsi, [rel da_s_addss]
+    mov ecx, 6
+    jmp .sse_fmt_xmm_rm
+.f3_mulss:
+    lea rsi, [rel da_s_mulss]
+    mov ecx, 6
+    jmp .sse_fmt_xmm_rm
+.f3_cvtss2sd:
+    lea rsi, [rel da_s_cvtss2sd]
+    mov ecx, 9
+    jmp .sse_fmt_xmm_rm
+.f3_subss:
+    lea rsi, [rel da_s_subss]
+    mov ecx, 6
+    jmp .sse_fmt_xmm_rm
+.f3_minss:
+    lea rsi, [rel da_s_minss]
+    mov ecx, 6
+    jmp .sse_fmt_xmm_rm
+.f3_divss:
+    lea rsi, [rel da_s_divss]
+    mov ecx, 6
+    jmp .sse_fmt_xmm_rm
+.f3_maxss:
+    lea rsi, [rel da_s_maxss]
+    mov ecx, 6
+    jmp .sse_fmt_xmm_rm
+.f3_cvtsi2ss:
+    lea rsi, [rel da_s_cvtsi2ss]
+    mov ecx, 9
+    jmp .sse_fmt_xmm_gpr
+.f3_cvttss2si:
+    lea rsi, [rel da_s_cvttss2si]
+    mov ecx, 10
+    jmp .sse_fmt_gpr_xmm
+.f3_cvtss2si:
+    lea rsi, [rel da_s_cvtss2si]
+    mov ecx, 9
+    jmp .sse_fmt_gpr_xmm
+
+.sse_66:
+    cmp al, 0x2E
+    je .s66_ucomisd
+    cmp al, 0x2F
+    je .s66_comisd
+    cmp al, 0x54
+    je .s66_andpd
+    cmp al, 0x57
+    je .s66_xorpd
+    cmp al, 0xEF
+    je .s66_pxor
+    cmp al, 0x28
+    je .s66_movapd_ld
+    cmp al, 0x29
+    je .s66_movapd_st
+    cmp al, 0x6F
+    je .s66_movdqa_ld
+    cmp al, 0x7F
+    je .s66_movdqa_st
+    cmp al, 0x6E
+    je .s66_movdq_ld
+    cmp al, 0x7E
+    je .s66_movdq_st
+    jmp .unknown
+.s66_ucomisd:
+    lea rsi, [rel da_s_ucomisd]
+    mov ecx, 8
+    jmp .sse_fmt_xmm_rm
+.s66_comisd:
+    lea rsi, [rel da_s_comisd]
+    mov ecx, 7
+    jmp .sse_fmt_xmm_rm
+.s66_andpd:
+    lea rsi, [rel da_s_andpd]
+    mov ecx, 6
+    jmp .sse_fmt_xmm_rm
+.s66_xorpd:
+    lea rsi, [rel da_s_xorpd]
+    mov ecx, 6
+    jmp .sse_fmt_xmm_rm
+.s66_pxor:
+    lea rsi, [rel da_s_pxor]
     mov ecx, 5
+    jmp .sse_fmt_xmm_rm
+.s66_movapd_ld:
+    lea rsi, [rel da_s_movapd]
+    mov ecx, 7
+    jmp .sse_fmt_xmm_rm
+.s66_movapd_st:
+    lea rsi, [rel da_s_movapd]
+    mov ecx, 7
+    jmp .sse_fmt_rm_xmm
+.s66_movdqa_ld:
+    lea rsi, [rel da_s_movdqa]
+    mov ecx, 7
+    jmp .sse_fmt_xmm_rm
+.s66_movdqa_st:
+    lea rsi, [rel da_s_movdqa]
+    mov ecx, 7
+    jmp .sse_fmt_rm_xmm
+.s66_movdq_ld:
+    lea rsi, [rel da_s_movd]
+    test dword [rsp + 28], 8
+    jz .s66_mdq_l1
+    lea rsi, [rel da_s_movq]
+.s66_mdq_l1:
+    mov ecx, 5
+    jmp .sse_fmt_xmm_gpr
+.s66_movdq_st:
+    lea rsi, [rel da_s_movd]
+    test dword [rsp + 28], 8
+    jz .s66_mdq_s1
+    lea rsi, [rel da_s_movq]
+.s66_mdq_s1:
+    mov ecx, 5
+    jmp .sse_fmt_gprrm_xmm
+
+    ; --- Shared SSE2 operand formatters (rsi=mnem, ecx=len, [rsp+4]=modrm, [rsp+28]=rex) ---
+.sse_fmt_xmm_rm:
+    mov rdi, rbp
     call da_puts
     mov rdi, rax
-    mov esi, [rsp + 8]
+    mov esi, [rsp + 4]
     shr esi, 3
-    call da_put_reg64
+    and esi, 7
+    mov edx, [rsp + 28]
+    and edx, 4
+    shl edx, 1
+    or esi, edx
+    call da_put_xmm
     mov rdi, rax
     lea rsi, [rel da_s_comma_sp]
     mov ecx, 2
     call da_puts
     mov rdi, rax
-    mov esi, [rsp + 8]
-    call .emit_rm64
+    mov esi, [rsp + 4]
+    mov edx, [rsp + 28]
+    call .emit_rm_xmm
     test rax, rax
     jz .unknown
     mov rbp, rax
     jmp .finish
 
-    ; --- Internal ModRM r/m64 emitter (rdi=out, esi=modrm, uses r12/rbx/r14) ---
-.emit_rm64:
+.sse_fmt_rm_xmm:
+    mov rdi, rbp
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    mov edx, [rsp + 28]
+    call .emit_rm_xmm
+    test rax, rax
+    jz .unknown
+    mov rdi, rax
+    lea rsi, [rel da_s_comma_sp]
+    mov ecx, 2
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    shr esi, 3
+    and esi, 7
+    mov edx, [rsp + 28]
+    and edx, 4
+    shl edx, 1
+    or esi, edx
+    call da_put_xmm
+    mov rbp, rax
+    jmp .finish
+
+.sse_fmt_xmm_gpr:
+    mov rdi, rbp
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    shr esi, 3
+    and esi, 7
+    mov edx, [rsp + 28]
+    and edx, 4
+    shl edx, 1
+    or esi, edx
+    call da_put_xmm
+    mov rdi, rax
+    lea rsi, [rel da_s_comma_sp]
+    mov ecx, 2
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    mov edx, [rsp + 28]
+    call .emit_rm_gpr
+    test rax, rax
+    jz .unknown
+    mov rbp, rax
+    jmp .finish
+
+.sse_fmt_gpr_xmm:
+    mov rdi, rbp
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    shr esi, 3
+    and esi, 7
+    mov edx, [rsp + 28]
+    mov ecx, edx
+    and ecx, 4
+    shl ecx, 1
+    or esi, ecx
+    call da_put_gpr
+    mov rdi, rax
+    lea rsi, [rel da_s_comma_sp]
+    mov ecx, 2
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    mov edx, [rsp + 28]
+    call .emit_rm_xmm
+    test rax, rax
+    jz .unknown
+    mov rbp, rax
+    jmp .finish
+
+.sse_fmt_gprrm_xmm:
+    mov rdi, rbp
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    mov edx, [rsp + 28]
+    call .emit_rm_gpr
+    test rax, rax
+    jz .unknown
+    mov rdi, rax
+    lea rsi, [rel da_s_comma_sp]
+    mov ecx, 2
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    shr esi, 3
+    and esi, 7
+    mov edx, [rsp + 28]
+    and edx, 4
+    shl edx, 1
+    or esi, edx
+    call da_put_xmm
+    mov rbp, rax
+    jmp .finish
+
+    ; --- Internal ModRM r/m emitters (rdi=out, esi=modrm, edx=rex; uses r12/rbx/r14) ---
+.emit_rm_gpr:
     mov ecx, esi
     shr ecx, 6
-    and ecx, 3                  ; mod
-    and esi, 7                  ; rm
+    and ecx, 3
     cmp ecx, 3
-    je da_put_reg64
-    cmp esi, 4                  ; SIB not used by JIT -> fallback cleanly
-    je .rm_bad
-    cmp ecx, 0
-    jne .rm_disp
-    cmp esi, 5                  ; RIP-rel -> fallback
-    je .rm_bad
+    jne .emit_rm_mem
+    and esi, 7
+    mov ecx, edx
+    and ecx, 1
+    shl ecx, 3
+    or esi, ecx
+    jmp da_put_gpr
+
+.emit_rm_xmm:
+    mov ecx, esi
+    shr ecx, 6
+    and ecx, 3
+    cmp ecx, 3
+    jne .emit_rm_mem
+    and esi, 7
+    mov ecx, edx
+    and ecx, 1
+    shl ecx, 3
+    or esi, ecx
+    jmp da_put_xmm
+
+.emit_rm_mem:
+    ; ecx = mod (0..2), esi = modrm, edx = rex
+    push r9
+    push r10
+    push r11                    ; 3 pushes + ret = 32B (16B aligned)
+    mov r9d, ecx                ; mod
+    mov r10d, esi
+    and r10d, 7                 ; rm (0..7)
+    mov r11d, edx               ; rex
+
+    cmp r10d, 4
+    je .rm_sib
+
+    ; Non-SIB addressing
+    cmp r9d, 0
+    jne .rm_nonsib_disp
+    cmp r10d, 5
+    je .rm_rip_rel
     mov byte [rdi], '['
     inc rdi
+    mov esi, r10d
+    mov ecx, r11d
+    and ecx, 1
+    shl ecx, 3
+    or esi, ecx
     call da_put_reg64
     mov byte [rax], ']'
     inc rax
-    ret
-.rm_disp:
-    cmp ecx, 1
+    jmp .rm_ret
+
+.rm_rip_rel:
+    lea rax, [rbx + 4]
+    cmp rax, r14
+    ja .rm_bad
+    movsxd r9, dword [r12 + rbx]
+    add rbx, 4
+    mov byte [rdi], '['
+    inc rdi
+    lea rsi, [rel da_s_rip]
+    mov ecx, 3
+    call da_puts
+    test r9, r9
+    jz .rm_close
+    mov rdi, rax
+    mov rsi, r9
+    mov edx, 1
+    call da_put_shex
+    jmp .rm_close
+
+.rm_nonsib_disp:
+    cmp r9d, 1
     jne .rm_d32
+    cmp rbx, r14
+    jae .rm_bad
+    movsx r9, byte [r12 + rbx]
+    inc rbx
+    jmp .rm_emit_base
+.rm_d32:
+    lea rax, [rbx + 4]
+    cmp rax, r14
+    ja .rm_bad
+    movsxd r9, dword [r12 + rbx]
+    add rbx, 4
+.rm_emit_base:
+    mov byte [rdi], '['
+    inc rdi
+    mov esi, r10d
+    mov ecx, r11d
+    and ecx, 1
+    shl ecx, 3
+    or esi, ecx
+    call da_put_reg64
+    test r9, r9
+    jz .rm_close
+    mov rdi, rax
+    mov rsi, r9
+    mov edx, 1
+    call da_put_shex
+    jmp .rm_close
+
+.rm_sib:
+    cmp rbx, r14
+    jae .rm_bad
+    movzx r10d, byte [r12 + rbx]    ; r10d = sib
+    inc rbx
+    ; mod==0 && base==5 (disp32 without base) -> fallback cleanly
+    mov eax, r10d
+    and eax, 7
+    cmp r9d, 0
+    jne .sib_disp
+    cmp eax, 5
+    je .rm_bad
+    xor r8d, r8d                    ; disp = 0
+    jmp .sib_emit
+.sib_disp:
+    cmp r9d, 1
+    jne .sib_d32
     cmp rbx, r14
     jae .rm_bad
     movsx r8, byte [r12 + rbx]
     inc rbx
-    jmp .rm_emit_mem
-.rm_d32:
+    jmp .sib_emit
+.sib_d32:
     lea rax, [rbx + 4]
     cmp rax, r14
     ja .rm_bad
     movsxd r8, dword [r12 + rbx]
     add rbx, 4
-.rm_emit_mem:
-    push r8                     ; save disp (8 bytes; keep call aligned below)
+.sib_emit:
+    ; Save disp in r9 (r9 was mod, no longer needed!)
+    mov r9, r8
     mov byte [rdi], '['
     inc rdi
+    ; Base register = (sib & 7) | ((rex & 1) << 3)
+    mov esi, r10d
+    and esi, 7
+    mov ecx, r11d
+    and ecx, 1
+    shl ecx, 3
+    or esi, ecx
     call da_put_reg64
-    pop rsi                     ; disp
-    test rsi, rsi
+    ; Index register = ((sib >> 3) & 7) | ((rex & 2) << 2); index==4 means no index
+    mov esi, r10d
+    shr esi, 3
+    and esi, 7
+    mov ecx, r11d
+    and ecx, 2
+    shl ecx, 2
+    or esi, ecx
+    cmp esi, 4
+    je .sib_chk_disp
+    mov byte [rax], '+'
+    lea rdi, [rax + 1]
+    call da_put_reg64
+    mov ecx, r10d
+    shr ecx, 6
+    test ecx, ecx
+    jz .sib_chk_disp
+    mov byte [rax], '*'
+    mov dl, '2'
+    cmp ecx, 1
+    je .sib_sc
+    mov dl, '4'
+    cmp ecx, 2
+    je .sib_sc
+    mov dl, '8'
+.sib_sc:
+    mov [rax + 1], dl
+    add rax, 2
+.sib_chk_disp:
+    test r9, r9
     jz .rm_close
     mov rdi, rax
-    mov edx, 1                  ; always +/- sign
+    mov rsi, r9
+    mov edx, 1
     call da_put_shex
 .rm_close:
     mov byte [rax], ']'
     inc rax
+.rm_ret:
+    pop r11
+    pop r10
+    pop r9
     ret
 .rm_bad:
     xor eax, eax
+    pop r11
+    pop r10
+    pop r9
     ret
 
 .unknown:
@@ -2677,7 +3643,7 @@ disasm_x64_one:
     mov byte [rbp], 0
     mov rax, rbx
     sub rax, r13
-    add rsp, 24
+    add rsp, 40
     pop r15
     pop r14
     pop r13
@@ -2723,9 +3689,9 @@ dt_paint_jit:
     lea r12, [rbx + BS_FB]
     mov [rbp - 56], r12
 
-    ; Vertical column divider at x = 448
+    ; Vertical column divider at x = DT_JIT_SPLIT_X (468)
     mov rdi, r12
-    mov esi, 448
+    mov esi, DT_JIT_SPLIT_X
     mov edx, [rbp - 60]
     add edx, DT_HDR_H
     mov ecx, 1
@@ -2801,7 +3767,7 @@ dt_paint_jit:
     mov edx, [rbp - 60]
     add edx, 90
     lea rcx, [rel s_jit_empty2]
-    mov r8d, 53
+    mov r8d, 54
     mov r9d, DT_DIM
     sub rsp, 16
     mov qword [rsp], LFLAG_MONO
@@ -2809,7 +3775,7 @@ dt_paint_jit:
     add rsp, 16
 
     mov rdi, r12
-    mov esi, 456
+    mov esi, DT_JIT_SPLIT_X + 8
     mov edx, [rbp - 60]
     add edx, 35
     lea rcx, [rel s_jit_dis_idle]
@@ -2821,7 +3787,7 @@ dt_paint_jit:
     add rsp, 16
 
     mov rdi, r12
-    mov esi, 456
+    mov esi, DT_JIT_SPLIT_X + 8
     mov edx, [rbp - 60]
     add edx, 68
     lea rcx, [rel s_jit_dis_wait]
@@ -2876,7 +3842,7 @@ dt_paint_jit:
     mov esi, 4
     mov edx, [rbp - 76]
     sub edx, 2
-    mov ecx, 440
+    mov ecx, DT_JIT_SPLIT_X - 8
     mov r8d, 22
     mov r9d, DT_SEL_BG
     call fb_fill_rect
@@ -2898,22 +3864,68 @@ dt_paint_jit:
     mov esi, 4
     mov edx, [rbp - 76]
     sub edx, 2
-    mov ecx, 440
+    mov ecx, DT_JIT_SPLIT_X - 8
     mov r8d, 22
     mov r9d, DT_ROW_ALT
     call fb_fill_rect
 
 .fn_draw_cols:
-    ; 1. Function name at x = 12 (#79C0FF, max 14 chars)
+    ; 0. Kind badge pill at x = 10: [JS JIT] (cyan) or [WASM JIT] (magenta)
+    cmp dword [rbp - 160 + JITINFO_KIND], JITKIND_WASM
+    je .fn_kind_wasm
+    mov rdi, r12
+    mov esi, 10
+    mov edx, [rbp - 76]
+    sub edx, 1
+    mov ecx, 84
+    mov r8d, 17
+    mov r9d, DT_CYAN_BG
+    call fb_fill_rect
+
+    mov rdi, r12
+    mov esi, 14
+    mov edx, [rbp - 76]
+    lea rcx, [rel s_jit_kind_js]
+    mov r8d, 8
+    mov r9d, DT_CYAN
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+    jmp .fn_name
+
+.fn_kind_wasm:
+    mov rdi, r12
+    mov esi, 10
+    mov edx, [rbp - 76]
+    sub edx, 1
+    mov ecx, 84
+    mov r8d, 17
+    mov r9d, DT_MAGENTA_BG
+    call fb_fill_rect
+
+    mov rdi, r12
+    mov esi, 12
+    mov edx, [rbp - 76]
+    lea rcx, [rel s_jit_kind_wasm]
+    mov r8d, 10
+    mov r9d, DT_MAGENTA
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+    ; 1. Function name at x = 98 (#79C0FF, max 12 chars)
+.fn_name:
     mov rcx, [rbp - 160 + JITINFO_NAME_PTR]
     mov r8d, [rbp - 160 + JITINFO_NAME_LEN]
     test rcx, rcx
     jz .fn_addr
     test r8d, r8d
     jle .fn_addr
-    cmp r8d, 14
+    cmp r8d, 12
     jle .fn_nlen_ok
-    mov r8d, 14
+    mov r8d, 12
 .fn_nlen_ok:
     mov eax, LFLAG_MONO
     cmp r13d, [rbp - 68]
@@ -2921,7 +3933,7 @@ dt_paint_jit:
     or eax, LFLAG_BOLD
 .fn_nfl_ok:
     mov rdi, r12
-    mov esi, 12
+    mov esi, 98
     mov edx, [rbp - 76]
     mov r9d, DT_TAG_BLUE
     sub rsp, 16
@@ -2929,7 +3941,7 @@ dt_paint_jit:
     call fb_draw_text
     add rsp, 16
 
-    ; 2. mmap address "0x<12-hex>" at x = 132 (#D2A8FF)
+    ; 2. mmap address "0x<12-hex>" at x = 198 (#D2A8FF)
 .fn_addr:
     mov byte [rbp - 432], '0'
     mov byte [rbp - 432 + 1], 'x'
@@ -2943,7 +3955,7 @@ dt_paint_jit:
     mov r8d, 14
 .fn_alen_ok:
     mov rdi, r12
-    mov esi, 132
+    mov esi, 198
     mov edx, [rbp - 76]
     lea rcx, [rbp - 432]
     mov r9d, DT_FILE_PURPLE
@@ -2952,14 +3964,14 @@ dt_paint_jit:
     call fb_draw_text
     add rsp, 16
 
-    ; 3. Byte size "<N>B" at x = 252 (#FFA657)
+    ; 3. Byte size "<N>B" at x = 316 (#FFA657)
     mov edi, [rbp - 160 + JITINFO_CODE_SIZE]
     lea rsi, [rbp - 432]
     call u64_to_dec
     mov byte [rbp - 432 + rax], 'B'
     lea r8d, [eax + 1]
     mov rdi, r12
-    mov esi, 252
+    mov esi, 316
     mov edx, [rbp - 76]
     lea rcx, [rbp - 432]
     mov r9d, DT_ATTR_ORANGE
@@ -2968,19 +3980,19 @@ dt_paint_jit:
     call fb_draw_text
     add rsp, 16
 
-    ; 4. Call count "c:<N>" at x = 304 (#E6EDF3)
+    ; 4. Call count "c:<N>" at x = 364 (#E6EDF3)
     mov byte [rbp - 432], 'c'
     mov byte [rbp - 432 + 1], ':'
     mov rdi, [rbp - 160 + JITINFO_CALL_COUNT]
     lea rsi, [rbp - 432 + 2]
     call u64_to_dec
     lea r8d, [eax + 2]
-    cmp r8d, 8
+    cmp r8d, 6
     jle .fn_clen_ok
-    mov r8d, 8
+    mov r8d, 6
 .fn_clen_ok:
     mov rdi, r12
-    mov esi, 304
+    mov esi, 364
     mov edx, [rbp - 76]
     lea rcx, [rbp - 432]
     mov r9d, DT_TEXT
@@ -2989,19 +4001,19 @@ dt_paint_jit:
     call fb_draw_text
     add rsp, 16
 
-    ; 5. Timing "<us>us" at x = 376 (#7EE787)
+    ; 5. Timing "<us>us" at x = 416 (#7EE787)
     mov rdi, [rbp - 160 + JITINFO_LAST_US]
     lea rsi, [rbp - 432]
     call u64_to_dec
     mov byte [rbp - 432 + rax], 'u'
     mov byte [rbp - 432 + rax + 1], 's'
     lea r8d, [eax + 2]
-    cmp r8d, 8
+    cmp r8d, 6
     jle .fn_tlen_ok
-    mov r8d, 8
+    mov r8d, 6
 .fn_tlen_ok:
     mov rdi, r12
-    mov esi, 376
+    mov esi, 416
     mov edx, [rbp - 76]
     lea rcx, [rbp - 432]
     mov r9d, DT_ATTR_GREEN
@@ -3015,7 +4027,7 @@ dt_paint_jit:
     jmp .fn_loop
 
     ; ========================================================================
-    ; Right Column: Live x86-64 Machine-Code Disassembler
+    ; Right Column: Live x86-64 + SSE2 Machine-Code Disassembler
     ; ========================================================================
 .paint_disasm:
     mov edi, [rbp - 68]
@@ -3024,13 +4036,61 @@ dt_paint_jit:
     test rax, rax
     js .done
 
-    ; Build header: "Live x86-64 Disassembly @ 0x<addr> (<N> bytes, RX)"
+    ; Kind badge pill in disassembly header at x = DT_JIT_SPLIT_X + 8
+    cmp dword [rbp - 224 + JITINFO_KIND], JITKIND_WASM
+    je .dh_wasm_badge
+    mov rdi, r12
+    mov esi, DT_JIT_SPLIT_X + 8
+    mov edx, [rbp - 60]
+    add edx, 34
+    mov ecx, 84
+    mov r8d, 18
+    mov r9d, DT_CYAN_BG
+    call fb_fill_rect
+
+    mov rdi, r12
+    mov esi, DT_JIT_SPLIT_X + 12
+    mov edx, [rbp - 60]
+    add edx, 35
+    lea rcx, [rel s_jit_kind_js]
+    mov r8d, 8
+    mov r9d, DT_CYAN
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+    jmp .dh_build_hdr
+
+.dh_wasm_badge:
+    mov rdi, r12
+    mov esi, DT_JIT_SPLIT_X + 8
+    mov edx, [rbp - 60]
+    add edx, 34
+    mov ecx, 84
+    mov r8d, 18
+    mov r9d, DT_MAGENTA_BG
+    call fb_fill_rect
+
+    mov rdi, r12
+    mov esi, DT_JIT_SPLIT_X + 10
+    mov edx, [rbp - 60]
+    add edx, 35
+    lea rcx, [rel s_jit_kind_wasm]
+    mov r8d, 10
+    mov r9d, DT_MAGENTA
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+    ; Build header: "Disassembly @ 0x<addr> (<N> B, RX)"
+.dh_build_hdr:
     lea r15, [rbp - 432]
     mov rdi, r15
     lea rsi, [rel s_jit_dis_pre]
-    mov edx, 28
+    mov edx, 16
     call mem_copy
-    add r15, 28
+    add r15, 16
 
     mov rdi, [rbp - 224 + JITINFO_CODE_PTR]
     mov rsi, r15
@@ -3051,16 +4111,16 @@ dt_paint_jit:
 
     mov rdi, r15
     lea rsi, [rel s_jit_dis_suf]
-    mov edx, 11
+    mov edx, 7
     call mem_copy
-    add r15, 11
+    add r15, 7
 
     lea rcx, [rbp - 432]
     sub r15, rcx                ; header len
 
-    ; Clamp header to available right-column width
+    ; Clamp header to available right-column width (starts at DT_JIT_SPLIT_X + 98)
     mov eax, [r12 + FB_WIDTH]
-    sub eax, 468
+    sub eax, DT_JIT_SPLIT_X + 108
     sar eax, 3
     cmp eax, 8
     jl .done
@@ -3069,7 +4129,7 @@ dt_paint_jit:
     mov r15d, eax
 .dh_len_ok:
     mov rdi, r12
-    mov esi, 456
+    mov esi, DT_JIT_SPLIT_X + 98
     mov edx, [rbp - 60]
     add edx, 35
     lea rcx, [rbp - 432]
@@ -3135,17 +4195,17 @@ dt_paint_jit:
     test dword [rbp - 88], 1
     jz .dis_no_alt
     mov rdi, r12
-    mov esi, 450
+    mov esi, DT_JIT_SPLIT_X + 2
     mov edx, [rbp - 76]
     sub edx, 1
     mov ecx, [r12 + FB_WIDTH]
-    sub ecx, 450
+    sub ecx, DT_JIT_SPLIT_X + 2
     mov r8d, 18
     mov r9d, DT_ROW_ALT
     call fb_fill_rect
 .dis_no_alt:
 
-    ; 1. Offset "+0000:" at x = 456 (#6E7681)
+    ; 1. Offset "+0000:" at x = DT_JIT_SPLIT_X + 8 (#6E7681)
     mov byte [rbp - 432], '+'
     mov edi, [rbp - 80]
     lea rsi, [rbp - 432 + 1]
@@ -3153,7 +4213,7 @@ dt_paint_jit:
     call u64_to_hex
     mov byte [rbp - 432 + 5], ':'
     mov rdi, r12
-    mov esi, 456
+    mov esi, DT_JIT_SPLIT_X + 8
     mov edx, [rbp - 76]
     lea rcx, [rbp - 432]
     mov r8d, 6
@@ -3163,7 +4223,7 @@ dt_paint_jit:
     call fb_draw_text
     add rsp, 16
 
-    ; 2. Raw hex bytes at x = 514 (#FFA657), up to 8 bytes
+    ; 2. Raw hex bytes at x = DT_JIT_SPLIT_X + 66 (#FFA657), up to 8 bytes
     lea rdi, [rbp - 432]
     lea r10, [rel da_hex_ch]
     mov ecx, [rbp - 92]         ; insn_len
@@ -3202,7 +4262,7 @@ dt_paint_jit:
     sub rdi, rcx
     mov r8d, edi
     mov rdi, r12
-    mov esi, 514
+    mov esi, DT_JIT_SPLIT_X + 66
     mov edx, [rbp - 76]
     mov r9d, DT_ATTR_ORANGE
     sub rsp, 16
@@ -3231,7 +4291,7 @@ dt_paint_jit:
     push rcx
     sub rsp, 8
     mov rdi, r12
-    mov esi, 716
+    mov esi, DT_JIT_SPLIT_X + 268
     mov edx, [rbp - 76]
     lea rcx, [rbp - 320]
     mov r8d, [rsp + 8]
@@ -3252,7 +4312,7 @@ dt_paint_jit:
     mov eax, [r12 + FB_WIDTH]
     mov esi, ecx
     shl esi, 3
-    add esi, 716                ; operand x
+    add esi, DT_JIT_SPLIT_X + 268   ; operand x
     sub eax, esi
     sub eax, 12
     sar eax, 3
@@ -3283,6 +4343,808 @@ dt_paint_jit:
 
 .done:
     add rsp, 392
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; ============================================================================
+; Internal: dt_paint_sys(rdi=state_ptr, esi=y0)
+; Renders 5th DevTools sub-tab: Live Linux Kernel & Runtime Telemetry Dashboard.
+; ============================================================================
+dt_paint_sys:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 264                ; 6 pushes + 264 + ret = 320 (16-byte aligned!)
+
+    ; Locals:
+    ; [rbp - 48]  = state_ptr
+    ; [rbp - 56]  = fb_ptr
+    ; [rbp - 60]  = y0
+    ; [rbp - 64]  = row_y
+    ; [rbp - 72]  = stat_a (qword)
+    ; [rbp - 80]  = stat_b (qword)
+    ; [rbp - 84]  = cpu_flags (dword: bit0=SSE2, bit1=AVX2, bit2=AES-NI, bit3=PCLMULQDQ)
+    ; [rbp - 88]  = max_val_cols
+    ; [rbp - 280] = fmt_buf[192]
+    mov [rbp - 48], rdi
+    mov [rbp - 60], esi
+    mov rbx, rdi
+    lea r12, [rbx + BS_FB]
+    mov [rbp - 56], r12
+
+    mov eax, [r12 + FB_WIDTH]
+    sub eax, 264
+    sar eax, 3
+    cmp eax, 8
+    jge .mc_ok
+    mov eax, 8
+.mc_ok:
+    mov [rbp - 88], eax
+
+    ; Sub-header row at y0 + 35
+    mov rdi, r12
+    mov esi, 14
+    mov edx, [rbp - 60]
+    add edx, 35
+    lea rcx, [rel s_sys_hdr_l]
+    mov r8d, 39
+    mov r9d, DT_TEXT
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+    ; Sub-header right pill badge: "ZERO LIBC | RAW SYSCALLS"
+    mov rdi, r12
+    mov esi, 340
+    mov edx, [rbp - 60]
+    add edx, 34
+    mov ecx, 208
+    mov r8d, 18
+    mov r9d, DT_BADGE_BG
+    call fb_fill_rect
+
+    mov rdi, r12
+    mov esi, 348
+    mov edx, [rbp - 60]
+    add edx, 35
+    lea rcx, [rel s_sys_badge_hdr]
+    mov r8d, 24
+    mov r9d, DT_ATTR_GREEN
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO
+    call fb_draw_text
+    add rsp, 16
+
+    ; Horizontal divider at y0 + 54
+    mov rdi, r12
+    xor esi, esi
+    mov edx, [rbp - 60]
+    add edx, 54
+    mov ecx, [r12 + FB_WIDTH]
+    mov r8d, DT_BORDER
+    call fb_draw_hline
+
+    ; ========================================================================
+    ; Row 0: Linux Syscalls (y0 + 60)
+    ; ========================================================================
+    mov r13d, [rbp - 60]
+    add r13d, 60
+    mov [rbp - 64], r13d
+
+    mov rdi, r12
+    mov esi, 14
+    mov edx, r13d
+    lea rcx, [rel s_sys_l0]
+    mov r8d, 14
+    mov r9d, DT_TAG_BLUE
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+    mov rdi, r12
+    mov esi, 156
+    lea edx, [r13d - 2]
+    mov ecx, 82
+    mov r8d, 19
+    mov r9d, DT_BADGE_BG
+    call fb_fill_rect
+
+    mov rdi, r12
+    mov esi, 168
+    mov edx, r13d
+    lea rcx, [rel s_sys_b_raw]
+    mov r8d, 7
+    mov r9d, DT_ATTR_GREEN
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+    lea r15, [rbp - 280]
+    mov rdi, [rel g_sys_syscall_count]
+    mov rsi, r15
+    call u64_to_dec
+    add r15, rax
+    mov rdi, r15
+    lea rsi, [rel s_sys_sc_suf]
+    mov edx, 38
+    call mem_copy
+    add r15, 38
+    lea rcx, [rbp - 280]
+    sub r15, rcx
+    cmp r15d, [rbp - 88]
+    jle .r0_len_ok
+    mov r15d, [rbp - 88]
+.r0_len_ok:
+    mov rdi, r12
+    mov esi, 252
+    mov edx, r13d
+    lea rcx, [rbp - 280]
+    mov r8d, r15d
+    mov r9d, DT_TEXT
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO
+    call fb_draw_text
+    add rsp, 16
+
+    ; ========================================================================
+    ; Row 1: Memory (mmap Arenas) (y0 + 89)
+    ; ========================================================================
+    add r13d, 29
+    mov [rbp - 64], r13d
+
+    mov rdi, r12
+    xor esi, esi
+    lea edx, [r13d - 4]
+    mov ecx, [r12 + FB_WIDTH]
+    mov r8d, 28
+    mov r9d, DT_ROW_ALT
+    call fb_fill_rect
+
+    mov rdi, r12
+    mov esi, 14
+    mov edx, r13d
+    lea rcx, [rel s_sys_l1]
+    mov r8d, 13
+    mov r9d, DT_TAG_BLUE
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+    mov rdi, r12
+    mov esi, 156
+    lea edx, [r13d - 2]
+    mov ecx, 82
+    mov r8d, 19
+    mov r9d, DT_SEL_BG
+    call fb_fill_rect
+
+    mov rdi, r12
+    mov esi, 172
+    mov edx, r13d
+    lea rcx, [rel s_sys_b_mmap]
+    mov r8d, 6
+    mov r9d, DT_ACCENT
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+    lea r15, [rbp - 280]
+    mov rdi, [rel g_mem_mmap_count]
+    mov rsi, r15
+    call u64_to_dec
+    add r15, rax
+    mov rdi, r15
+    lea rsi, [rel s_sys_m_mid1]
+    mov edx, 9
+    call mem_copy
+    add r15, 9
+    mov rdi, [rel g_mem_mmap_bytes]
+    shr rdi, 10                 ; bytes -> KB
+    mov rsi, r15
+    call u64_to_dec
+    add r15, rax
+    mov rdi, r15
+    lea rsi, [rel s_sys_m_mid2]
+    mov edx, 20
+    call mem_copy
+    add r15, 20
+    mov rdi, [rbx + BS_RSS_KB]
+    mov rsi, r15
+    call u64_to_dec
+    add r15, rax
+    mov rdi, r15
+    lea rsi, [rel s_sys_kb_suf]
+    mov edx, 3
+    call mem_copy
+    add r15, 3
+    lea rcx, [rbp - 280]
+    sub r15, rcx
+    cmp r15d, [rbp - 88]
+    jle .r1_len_ok
+    mov r15d, [rbp - 88]
+.r1_len_ok:
+    mov rdi, r12
+    mov esi, 252
+    mov edx, r13d
+    lea rcx, [rbp - 280]
+    mov r8d, r15d
+    mov r9d, DT_TEXT
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO
+    call fb_draw_text
+    add rsp, 16
+
+    ; ========================================================================
+    ; Row 2: OS Thread Pool (y0 + 118)
+    ; ========================================================================
+    add r13d, 29
+    mov [rbp - 64], r13d
+
+    mov rdi, r12
+    mov esi, 14
+    mov edx, r13d
+    lea rcx, [rel s_sys_l2]
+    mov r8d, 14
+    mov r9d, DT_TAG_BLUE
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+    mov rdi, r12
+    mov esi, 156
+    lea edx, [r13d - 2]
+    mov ecx, 82
+    mov r8d, 19
+    mov r9d, DT_CYAN_BG
+    call fb_fill_rect
+
+    mov rdi, r12
+    mov esi, 176
+    mov edx, r13d
+    lea rcx, [rel s_sys_b_thr]
+    mov r8d, 5
+    mov r9d, DT_CYAN
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+    call threads_get_count
+    mov edi, eax
+    lea r15, [rbp - 280]
+    mov rsi, r15
+    call u64_to_dec
+    add r15, rax
+    mov rdi, r15
+    lea rsi, [rel s_sys_th_suf]
+    mov edx, 42
+    call mem_copy
+    add r15, 42
+    lea rcx, [rbp - 280]
+    sub r15, rcx
+    cmp r15d, [rbp - 88]
+    jle .r2_len_ok
+    mov r15d, [rbp - 88]
+.r2_len_ok:
+    mov rdi, r12
+    mov esi, 252
+    mov edx, r13d
+    lea rcx, [rbp - 280]
+    mov r8d, r15d
+    mov r9d, DT_TEXT
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO
+    call fb_draw_text
+    add rsp, 16
+
+    ; ========================================================================
+    ; Row 3: W^X JIT Pages (y0 + 147)
+    ; ========================================================================
+    add r13d, 29
+    mov [rbp - 64], r13d
+
+    mov rdi, r12
+    xor esi, esi
+    lea edx, [r13d - 4]
+    mov ecx, [r12 + FB_WIDTH]
+    mov r8d, 28
+    mov r9d, DT_ROW_ALT
+    call fb_fill_rect
+
+    mov rdi, r12
+    mov esi, 14
+    mov edx, r13d
+    lea rcx, [rel s_sys_l3]
+    mov r8d, 13
+    mov r9d, DT_TAG_BLUE
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+    mov rdi, r12
+    mov esi, 156
+    lea edx, [r13d - 2]
+    mov ecx, 82
+    mov r8d, 19
+    mov r9d, DT_BADGE_BG
+    call fb_fill_rect
+
+    mov rdi, r12
+    mov esi, 168
+    mov edx, r13d
+    lea rcx, [rel s_sys_b_wx]
+    mov r8d, 7
+    mov r9d, DT_ATTR_GREEN
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+    mov qword [rbp - 72], 0
+    mov qword [rbp - 80], 0
+    lea rdi, [rbp - 72]
+    lea rsi, [rbp - 80]
+    call js_jit_get_page_stats
+
+    lea r15, [rbp - 280]
+    mov rdi, [rbp - 72]
+    mov rsi, r15
+    call u64_to_dec
+    add r15, rax
+    mov rdi, r15
+    lea rsi, [rel s_sys_wx_mid]
+    mov edx, 38
+    call mem_copy
+    add r15, 38
+    mov rdi, [rbp - 80]
+    mov rsi, r15
+    call u64_to_dec
+    add r15, rax
+    mov rdi, r15
+    lea rsi, [rel s_sys_wx_suf]
+    mov edx, 10
+    call mem_copy
+    add r15, 10
+    lea rcx, [rbp - 280]
+    sub r15, rcx
+    cmp r15d, [rbp - 88]
+    jle .r3_len_ok
+    mov r15d, [rbp - 88]
+.r3_len_ok:
+    mov rdi, r12
+    mov esi, 252
+    mov edx, r13d
+    lea rcx, [rbp - 280]
+    mov r8d, r15d
+    mov r9d, DT_TEXT
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO
+    call fb_draw_text
+    add rsp, 16
+
+    ; ========================================================================
+    ; Row 4: TrueType (.ttf) Engine (y0 + 176)
+    ; ========================================================================
+    add r13d, 29
+    mov [rbp - 64], r13d
+
+    mov rdi, r12
+    mov esi, 14
+    mov edx, r13d
+    lea rcx, [rel s_sys_l4]
+    mov r8d, 15
+    mov r9d, DT_TAG_BLUE
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+    call ttf_is_active
+    test eax, eax
+    jz .ttf_fallback
+
+    ; Active TrueType engine
+    mov rdi, r12
+    mov esi, 156
+    lea edx, [r13d - 2]
+    mov ecx, 82
+    mov r8d, 19
+    mov r9d, DT_BADGE_BG
+    call fb_fill_rect
+
+    mov rdi, r12
+    mov esi, 172
+    mov edx, r13d
+    lea rcx, [rel s_sys_b_act]
+    mov r8d, 6
+    mov r9d, DT_ATTR_GREEN
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+    mov qword [rbp - 72], 0
+    mov qword [rbp - 80], 0
+    lea rdi, [rbp - 72]
+    lea rsi, [rbp - 80]
+    call ttf_get_cache_stats
+
+    lea r15, [rbp - 280]
+    mov rdi, r15
+    lea rsi, [rel s_sys_ttf_on]
+    mov edx, 33
+    call mem_copy
+    add r15, 33
+    mov rdi, [rbp - 72]
+    mov rsi, r15
+    call u64_to_dec
+    add r15, rax
+    mov rdi, r15
+    lea rsi, [rel s_sys_ttf_ms]
+    mov edx, 10
+    call mem_copy
+    add r15, 10
+    mov rdi, [rbp - 80]
+    mov rsi, r15
+    call u64_to_dec
+    add r15, rax
+    lea rcx, [rbp - 280]
+    sub r15, rcx
+    cmp r15d, [rbp - 88]
+    jle .r4_on_ok
+    mov r15d, [rbp - 88]
+.r4_on_ok:
+    mov rdi, r12
+    mov esi, 252
+    mov edx, r13d
+    lea rcx, [rbp - 280]
+    mov r8d, r15d
+    mov r9d, DT_TEXT
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO
+    call fb_draw_text
+    add rsp, 16
+    jmp .row5_bpf
+
+.ttf_fallback:
+    mov rdi, r12
+    mov esi, 156
+    lea edx, [r13d - 2]
+    mov ecx, 82
+    mov r8d, 19
+    mov r9d, DT_WARN_BG
+    call fb_fill_rect
+
+    mov rdi, r12
+    mov esi, 164
+    mov edx, r13d
+    lea rcx, [rel s_sys_b_fb]
+    mov r8d, 8
+    mov r9d, DT_WARN_YELLOW
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+    mov r8d, 35
+    cmp r8d, [rbp - 88]
+    jle .r4_off_ok
+    mov r8d, [rbp - 88]
+.r4_off_ok:
+    mov rdi, r12
+    mov esi, 252
+    mov edx, r13d
+    lea rcx, [rel s_sys_ttf_off]
+    mov r9d, DT_MUTED
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO
+    call fb_draw_text
+    add rsp, 16
+
+    ; ========================================================================
+    ; Row 5: Security (seccomp-bpf) (y0 + 205)
+    ; ========================================================================
+.row5_bpf:
+    add r13d, 29
+    mov [rbp - 64], r13d
+
+    mov rdi, r12
+    xor esi, esi
+    lea edx, [r13d - 4]
+    mov ecx, [r12 + FB_WIDTH]
+    mov r8d, 28
+    mov r9d, DT_ROW_ALT
+    call fb_fill_rect
+
+    mov rdi, r12
+    mov esi, 14
+    mov edx, r13d
+    lea rcx, [rel s_sys_l5]
+    mov r8d, 14
+    mov r9d, DT_TAG_BLUE
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+    cmp dword [rel g_sys_sandbox_active], 0
+    je .bpf_off
+
+    mov rdi, r12
+    mov esi, 156
+    lea edx, [r13d - 2]
+    mov ecx, 82
+    mov r8d, 19
+    mov r9d, DT_BADGE_BG
+    call fb_fill_rect
+
+    mov rdi, r12
+    mov esi, 172
+    mov edx, r13d
+    lea rcx, [rel s_sys_b_act]
+    mov r8d, 6
+    mov r9d, DT_ATTR_GREEN
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+    mov r8d, 39
+    cmp r8d, [rbp - 88]
+    jle .r5_on_ok
+    mov r8d, [rbp - 88]
+.r5_on_ok:
+    mov rdi, r12
+    mov esi, 252
+    mov edx, r13d
+    lea rcx, [rel s_sys_bpf_on]
+    mov r9d, DT_ATTR_GREEN
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO
+    call fb_draw_text
+    add rsp, 16
+    jmp .row6_cpu
+
+.bpf_off:
+    mov rdi, r12
+    mov esi, 156
+    lea edx, [r13d - 2]
+    mov ecx, 82
+    mov r8d, 19
+    mov r9d, DT_WARN_BG
+    call fb_fill_rect
+
+    mov rdi, r12
+    mov esi, 164
+    mov edx, r13d
+    lea rcx, [rel s_sys_b_inact]
+    mov r8d, 8
+    mov r9d, DT_WARN_YELLOW
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+    mov r8d, 43
+    cmp r8d, [rbp - 88]
+    jle .r5_off_ok
+    mov r8d, [rbp - 88]
+.r5_off_ok:
+    mov rdi, r12
+    mov esi, 252
+    mov edx, r13d
+    lea rcx, [rel s_sys_bpf_off]
+    mov r9d, DT_WARN_YELLOW
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO
+    call fb_draw_text
+    add rsp, 16
+
+    ; ========================================================================
+    ; Row 6: CPU Hardware SIMD / Crypto (live cpuid) (y0 + 234)
+    ; ========================================================================
+.row6_cpu:
+    add r13d, 29
+    mov [rbp - 64], r13d
+
+    mov rdi, r12
+    mov esi, 14
+    mov edx, r13d
+    lea rcx, [rel s_sys_l6]
+    mov r8d, 15
+    mov r9d, DT_TAG_BLUE
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+    mov rdi, r12
+    mov esi, 156
+    lea edx, [r13d - 2]
+    mov ecx, 82
+    mov r8d, 19
+    mov r9d, DT_PURPLE_BG
+    call fb_fill_rect
+
+    mov rdi, r12
+    mov esi, 176
+    mov edx, r13d
+    lea rcx, [rel s_sys_b_cpu]
+    mov r8d, 5
+    mov r9d, DT_FILE_PURPLE
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+    ; Live CPUID feature detection (preserve rbx!)
+    push rbx
+    xor r14d, r14d              ; bit0=SSE2, bit1=AVX2, bit2=AES-NI, bit3=PCLMULQDQ
+    xor eax, eax
+    cpuid
+    mov r15d, eax               ; max standard leaf
+    cmp r15d, 1
+    jb .cpu_done
+    mov eax, 1
+    xor ecx, ecx
+    cpuid
+    test edx, (1 << 26)         ; SSE2
+    jz .no_sse2
+    or r14d, 1
+.no_sse2:
+    test ecx, (1 << 25)         ; AES-NI
+    jz .no_aes
+    or r14d, 4
+.no_aes:
+    test ecx, (1 << 1)          ; PCLMULQDQ
+    jz .no_pclmul
+    or r14d, 8
+.no_pclmul:
+    cmp r15d, 7
+    jb .cpu_done
+    mov eax, 7
+    xor ecx, ecx
+    cpuid
+    test ebx, (1 << 5)          ; AVX2
+    jz .cpu_done
+    or r14d, 2
+.cpu_done:
+    pop rbx
+    mov [rbp - 84], r14d
+
+    ; Pill 1: SSE2 (x = 252, w = 54)
+    mov r9d, DT_HDR_BG
+    test dword [rbp - 84], 1
+    jz .p_sse2_bg
+    mov r9d, DT_BADGE_BG
+.p_sse2_bg:
+    mov rdi, r12
+    mov esi, 252
+    lea edx, [r13d - 2]
+    mov ecx, 54
+    mov r8d, 19
+    call fb_fill_rect
+    mov r9d, DT_DIM
+    mov eax, LFLAG_MONO
+    test dword [rbp - 84], 1
+    jz .p_sse2_tx
+    mov r9d, DT_ATTR_GREEN
+    or eax, LFLAG_BOLD
+.p_sse2_tx:
+    mov rdi, r12
+    mov esi, 263
+    mov edx, r13d
+    lea rcx, [rel s_cpu_sse2]
+    mov r8d, 4
+    sub rsp, 16
+    mov [rsp], rax
+    call fb_draw_text
+    add rsp, 16
+
+    ; Pill 2: AVX2 (x = 316, w = 54)
+    mov r9d, DT_HDR_BG
+    test dword [rbp - 84], 2
+    jz .p_avx2_bg
+    mov r9d, DT_BADGE_BG
+.p_avx2_bg:
+    mov rdi, r12
+    mov esi, 316
+    lea edx, [r13d - 2]
+    mov ecx, 54
+    mov r8d, 19
+    call fb_fill_rect
+    mov r9d, DT_DIM
+    mov eax, LFLAG_MONO
+    test dword [rbp - 84], 2
+    jz .p_avx2_tx
+    mov r9d, DT_ATTR_GREEN
+    or eax, LFLAG_BOLD
+.p_avx2_tx:
+    mov rdi, r12
+    mov esi, 327
+    mov edx, r13d
+    lea rcx, [rel s_cpu_avx2]
+    mov r8d, 4
+    sub rsp, 16
+    mov [rsp], rax
+    call fb_draw_text
+    add rsp, 16
+
+    ; Pill 3: AES-NI (x = 380, w = 70)
+    mov r9d, DT_HDR_BG
+    test dword [rbp - 84], 4
+    jz .p_aes_bg
+    mov r9d, DT_BADGE_BG
+.p_aes_bg:
+    mov rdi, r12
+    mov esi, 380
+    lea edx, [r13d - 2]
+    mov ecx, 70
+    mov r8d, 19
+    call fb_fill_rect
+    mov r9d, DT_DIM
+    mov eax, LFLAG_MONO
+    test dword [rbp - 84], 4
+    jz .p_aes_tx
+    mov r9d, DT_ATTR_GREEN
+    or eax, LFLAG_BOLD
+.p_aes_tx:
+    mov rdi, r12
+    mov esi, 391
+    mov edx, r13d
+    lea rcx, [rel s_cpu_aes]
+    mov r8d, 6
+    sub rsp, 16
+    mov [rsp], rax
+    call fb_draw_text
+    add rsp, 16
+
+    ; Pill 4: PCLMULQDQ (x = 460, w = 94)
+    mov r9d, DT_HDR_BG
+    test dword [rbp - 84], 8
+    jz .p_pcl_bg
+    mov r9d, DT_BADGE_BG
+.p_pcl_bg:
+    mov rdi, r12
+    mov esi, 460
+    lea edx, [r13d - 2]
+    mov ecx, 94
+    mov r8d, 19
+    call fb_fill_rect
+    mov r9d, DT_DIM
+    mov eax, LFLAG_MONO
+    test dword [rbp - 84], 8
+    jz .p_pcl_tx
+    mov r9d, DT_ATTR_GREEN
+    or eax, LFLAG_BOLD
+.p_pcl_tx:
+    mov rdi, r12
+    mov esi, 471
+    mov edx, r13d
+    lea rcx, [rel s_cpu_pclmul]
+    mov r8d, 9
+    sub rsp, 16
+    mov [rsp], rax
+    call fb_draw_text
+    add rsp, 16
+
+    add rsp, 264
     pop r15
     pop r14
     pop r13
@@ -3463,13 +5325,41 @@ devtools_paint:
     call fb_draw_text
     add rsp, 16
     cmp r14d, DTAB_JIT
-    jne .hdr_summary
+    jne .t4
     mov rdi, r12
     mov esi, 296
     lea edx, [r13d + 28]
     mov ecx, 68
     mov r8d, 2
     mov r9d, DT_ATTR_GREEN
+    call fb_fill_rect
+
+    ; --- Tab 4: Sys (x=368..436) ---
+.t4:
+    mov r9d, DT_MUTED
+    xor eax, eax
+    cmp r14d, DTAB_SYS
+    jne .t4_draw
+    mov r9d, DT_CYAN
+    mov eax, LFLAG_BOLD
+.t4_draw:
+    mov rdi, r12
+    mov esi, 390
+    lea edx, [r13d + 8]
+    lea rcx, [rel s_tab_sys]
+    mov r8d, 3
+    sub rsp, 16
+    mov [rsp], rax
+    call fb_draw_text
+    add rsp, 16
+    cmp r14d, DTAB_SYS
+    jne .hdr_summary
+    mov rdi, r12
+    mov esi, 368
+    lea edx, [r13d + 28]
+    mov ecx, 68
+    mov r8d, 2
+    mov r9d, DT_CYAN
     call fb_fill_rect
 
     ; 5. Right-side live summary: "DOM: <N> nodes | Reqs: <M>"
@@ -3508,7 +5398,7 @@ devtools_paint:
     mov esi, [r12 + FB_WIDTH]
     sub esi, eax
     sub esi, 14
-    cmp esi, 376
+    cmp esi, 444
     jl .dispatch_tab
 
     mov rdi, r12
@@ -3531,6 +5421,8 @@ devtools_paint:
     je .call_con
     cmp r14d, DTAB_JIT
     je .call_jit
+    cmp r14d, DTAB_SYS
+    je .call_sys
     call dt_paint_elements
     jmp .done
 .call_net:
@@ -3541,6 +5433,9 @@ devtools_paint:
     jmp .done
 .call_jit:
     call dt_paint_jit
+    jmp .done
+.call_sys:
+    call dt_paint_sys
 
 .done:
     add rsp, 120
@@ -3619,8 +5514,19 @@ devtools_handle_click:
     cmp esi, 296
     jl .handled
     cmp esi, 364
-    jge .handled
+    jge .chk_t4
     mov dword [rdi + BS_DEVTOOLS_TAB], DTAB_JIT
+    mov dword [rdi + BS_DEVTOOLS_SCROLL], 0
+    mov dword [rdi + BS_CONSOLE_FOCUSED], 0
+    jmp .handled
+
+.chk_t4:
+    ; Tab 4: Sys (368..436)
+    cmp esi, 368
+    jl .handled
+    cmp esi, 436
+    jge .handled
+    mov dword [rdi + BS_DEVTOOLS_TAB], DTAB_SYS
     mov dword [rdi + BS_DEVTOOLS_SCROLL], 0
     mov dword [rdi + BS_CONSOLE_FOCUSED], 0
     jmp .handled
@@ -3631,8 +5537,8 @@ devtools_handle_click:
     mov dword [rdi + BS_CONSOLE_FOCUSED], 0
     cmp dword [rdi + BS_DEVTOOLS_TAB], DTAB_JIT
     jne .handled
-    ; Left column function row selection (x < 448, y >= y0 + 56)
-    cmp esi, 448
+    ; Left column function row selection (x < DT_JIT_SPLIT_X, y >= y0 + 56)
+    cmp esi, DT_JIT_SPLIT_X
     jge .handled
     lea r8d, [ecx + 56]
     cmp edx, r8d

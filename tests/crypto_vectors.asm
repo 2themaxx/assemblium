@@ -11,6 +11,7 @@ extern x25519_scalarmult, x25519_base
 extern chacha20_block, poly1305_mac, aead_chacha20_poly1305_encrypt, aead_chacha20_poly1305_decrypt
 extern sha1_oneshot, base64_encode
 extern crc32_compute, adler32_compute
+extern aes128_gcm_encrypt, aes128_gcm_decrypt, quic_derive_initial_secrets
 
 section .rodata
 hex_tbl:    db "0123456789abcdef"
@@ -34,7 +35,30 @@ lbl_crc32:      db "CRC32_123456789=", 0
 lbl_adler32:    db "ADLER32_WIKI=", 0
 lbl_sha384_abc: db "SHA384_ABC=", 0
 lbl_hpack_huff: db "HPACK_HUFF=", 0
+lbl_gcm_ct:     db "AES_GCM_CT=", 0
+lbl_gcm_tag:    db "AES_GCM_TAG=", 0
+lbl_gcm_dec:    db "AES_GCM_DEC_OK=", 0
+lbl_gcm_bad:    db "AES_GCM_TAMPER_REJ=", 0
+lbl_q_ckey:     db "QUIC_CKEY=", 0
+lbl_q_civ:      db "QUIC_CIV=", 0
+lbl_q_chp:      db "QUIC_CHP=", 0
+lbl_q_skey:     db "QUIC_SKEY=", 0
+lbl_q_siv:      db "QUIC_SIV=", 0
+lbl_q_shp:      db "QUIC_SHP=", 0
 vec_hpack_huff: db 0xf1,0xe3,0xc2,0xe5,0xf2,0x3a,0x6b,0xa0,0xab,0x90,0xf4,0xff
+
+; NIST SP 800-38D AES-128-GCM Test Case 4 (60B PT + 20B AAD)
+gcm_key:        db 0xfe,0xff,0xe9,0x92,0x86,0x65,0x73,0x1c,0x6d,0x6a,0x8f,0x94,0x67,0x30,0x83,0x08
+gcm_iv:         db 0xca,0xfe,0xba,0xbe,0xfa,0xce,0xdb,0xad,0xde,0xca,0xf8,0x88
+gcm_aad:        db 0xfe,0xed,0xfa,0xce,0xde,0xad,0xbe,0xef,0xfe,0xed,0xfa,0xce,0xde,0xad,0xbe,0xef
+                db 0xab,0xad,0xda,0xd2
+gcm_pt:         db 0xd9,0x31,0x32,0x25,0xf8,0x84,0x06,0xe5,0xa5,0x59,0x09,0xc5,0xaf,0xf5,0x26,0x9a
+                db 0x86,0xa7,0xa9,0x53,0x15,0x34,0xf7,0xda,0x2e,0x4c,0x30,0x3d,0x8a,0x31,0x8a,0x72
+                db 0x1c,0x3c,0x0c,0x95,0x95,0x68,0x09,0x53,0x2f,0xcf,0x0e,0x24,0x49,0xa6,0xb5,0x25
+                db 0xb1,0x6a,0xed,0xf5,0xaa,0x0d,0xe6,0x57,0xba,0x63,0x7b,0x39
+
+; RFC 9001 Appendix A.1 QUIC v1 DCID
+quic_dcid:      db 0x83,0x94,0xc8,0xf0,0x3e,0x51,0x57,0x08
 str_nl:         db 10, 0
 str_one:        db "1", 10, 0
 str_zero:       db "0", 10, 0
@@ -405,6 +429,124 @@ _start:
     mov edi, STDOUT_FD
     lea rsi, [rel str_nl]
     call print_cstr
+
+    ; 12. NIST AES-128-GCM TC4 (Hardware AES-NI + PCLMULQDQ)
+    sub rsp, 16
+    lea rax, [rel out_buf]
+    mov [rsp], rax
+    lea rax, [rel tag_buf]
+    mov [rsp + 8], rax
+    lea rdi, [rel gcm_key]
+    lea rsi, [rel gcm_iv]
+    lea rdx, [rel gcm_aad]
+    mov ecx, 20
+    lea r8, [rel gcm_pt]
+    mov r9d, 60
+    call aes128_gcm_encrypt
+    add rsp, 16
+
+    lea rdi, [rel lbl_gcm_ct]
+    lea rsi, [rel out_buf]
+    mov edx, 60
+    call print_hex_line
+    lea rdi, [rel lbl_gcm_tag]
+    lea rsi, [rel tag_buf]
+    mov edx, 16
+    call print_hex_line
+
+    sub rsp, 16
+    lea rax, [rel out_buf2]
+    mov [rsp], rax
+    lea rax, [rel tag_buf]
+    mov [rsp + 8], rax
+    lea rdi, [rel gcm_key]
+    lea rsi, [rel gcm_iv]
+    lea rdx, [rel gcm_aad]
+    mov ecx, 20
+    lea r8, [rel out_buf]
+    mov r9d, 60
+    call aes128_gcm_decrypt
+    add rsp, 16
+    push rax
+    mov edi, STDOUT_FD
+    lea rsi, [rel lbl_gcm_dec]
+    call print_cstr
+    pop rax
+    lea rsi, [rel str_one]
+    test rax, rax
+    jz .p_gdec
+    lea rsi, [rel str_zero]
+.p_gdec:
+    mov edi, STDOUT_FD
+    call print_cstr
+
+    xor byte [rel tag_buf], 1
+    sub rsp, 16
+    lea rax, [rel out_buf2]
+    mov [rsp], rax
+    lea rax, [rel tag_buf]
+    mov [rsp + 8], rax
+    lea rdi, [rel gcm_key]
+    lea rsi, [rel gcm_iv]
+    lea rdx, [rel gcm_aad]
+    mov ecx, 20
+    lea r8, [rel out_buf]
+    mov r9d, 60
+    call aes128_gcm_decrypt
+    add rsp, 16
+    push rax
+    mov edi, STDOUT_FD
+    lea rsi, [rel lbl_gcm_bad]
+    call print_cstr
+    pop rax
+    lea rsi, [rel str_one]
+    test rax, rax
+    js .p_gbad
+    lea rsi, [rel str_zero]
+.p_gbad:
+    mov edi, STDOUT_FD
+    call print_cstr
+
+    ; 13. RFC 9001 Appendix A.1 QUIC v1 Initial Secrets
+    ; out_buf+0: c_key(16), +16: c_iv(12), +32: c_hp(16), +48: s_key(16), +64: s_iv(12), +80: s_hp(16)
+    sub rsp, 16
+    lea rax, [rel out_buf + 64]
+    mov [rsp], rax
+    lea rax, [rel out_buf + 80]
+    mov [rsp + 8], rax
+    lea rdi, [rel quic_dcid]
+    mov esi, 8
+    lea rdx, [rel out_buf]
+    lea rcx, [rel out_buf + 16]
+    lea r8, [rel out_buf + 32]
+    lea r9, [rel out_buf + 48]
+    call quic_derive_initial_secrets
+    add rsp, 16
+
+    lea rdi, [rel lbl_q_ckey]
+    lea rsi, [rel out_buf]
+    mov edx, 16
+    call print_hex_line
+    lea rdi, [rel lbl_q_civ]
+    lea rsi, [rel out_buf + 16]
+    mov edx, 12
+    call print_hex_line
+    lea rdi, [rel lbl_q_chp]
+    lea rsi, [rel out_buf + 32]
+    mov edx, 16
+    call print_hex_line
+    lea rdi, [rel lbl_q_skey]
+    lea rsi, [rel out_buf + 48]
+    mov edx, 16
+    call print_hex_line
+    lea rdi, [rel lbl_q_siv]
+    lea rsi, [rel out_buf + 64]
+    mov edx, 12
+    call print_hex_line
+    lea rdi, [rel lbl_q_shp]
+    lea rsi, [rel out_buf + 80]
+    mov edx, 16
+    call print_hex_line
 
     xor edi, edi
     call sys_exit

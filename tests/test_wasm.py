@@ -144,6 +144,13 @@ extern int64_t wasm_call_export(void* inst, const char* name, size_t name_len,
                                 const int64_t* args, size_t argc, int64_t* out_ret);
 extern uint8_t* wasm_get_memory(void* inst, size_t* out_len);
 extern void wasm_free(void* inst);
+extern void wasm_jit_set_enabled(int flag);
+extern uint64_t sys_now_us(void);
+
+int js_jit_register_wasm(const char* name, int nlen, void* code, int csize, void* cc, void* lu) {
+    (void)name; (void)nlen; (void)code; (void)csize; (void)cc; (void)lu;
+    return 0;
+}
 
 static uint8_t* read_all(const char* path, size_t* out_len) {
     FILE* f = fopen(path, "rb");
@@ -212,11 +219,33 @@ int main(int argc, char** argv) {
     if (!out || fwrite(mem, 1, 64 * 48 * 4, out) != 64 * 48 * 4) return 1;
     fclose(out);
 
-    /* Full render 480x300 @ 48 iters -> verify exact iteration count */
+    /* Full render 480x300 @ 48 iters -> compare WASM Interpreter vs WASM x86-64 W^X JIT byte-for-byte! */
     int64_t full3[3] = {480, 300, 48};
+    uint8_t* interp_buf = malloc(480 * 300 * 4);
+    uint8_t* jit_buf = malloc(480 * 300 * 4);
+    if (!interp_buf || !jit_buf) return 1;
+
+    wasm_jit_set_enabled(0);
+    uint64_t t0 = sys_now_us();
     if (wasm_call_export(inst, "render_mandelbrot", 17, full3, 3, &ret) != 0 || ret != 2026728) {
-        fprintf(stderr, "render_mandelbrot(480,300,48) got %ld\n", (long)ret); return 1;
+        fprintf(stderr, "interp render_mandelbrot(480,300,48) got %ld\n", (long)ret); return 1;
     }
+    uint64_t interp_us = sys_now_us() - t0;
+    memcpy(interp_buf, mem, 480 * 300 * 4);
+
+    wasm_jit_set_enabled(1);
+    t0 = sys_now_us();
+    if (wasm_call_export(inst, "render_mandelbrot", 17, full3, 3, &ret) != 0 || ret != 2026728) {
+        fprintf(stderr, "jit render_mandelbrot(480,300,48) got %ld\n", (long)ret); return 1;
+    }
+    uint64_t jit_us = sys_now_us() - t0;
+    memcpy(jit_buf, mem, 480 * 300 * 4);
+
+    if (memcmp(interp_buf, jit_buf, 480 * 300 * 4) != 0) {
+        fprintf(stderr, "WASM JIT vs Interpreter RGBA mismatch!\n"); return 1;
+    }
+    free(interp_buf);
+    free(jit_buf);
     wasm_free(inst);
 
     /* 3. Synthetic opcode coverage module */
@@ -242,6 +271,8 @@ int main(int argc, char** argv) {
 
     printf("SMALL_ITERS=%ld\n", (long)small_iters);
     printf("FULL_ITERS=2026728\n");
+    printf("WASM_INTERP_US=%lu\n", (unsigned long)interp_us);
+    printf("WASM_JIT_US=%lu\n", (unsigned long)jit_us);
     return 0;
 }
 """
@@ -255,7 +286,7 @@ def test_wasm_asm_runtime() -> None:
 
     with tempfile.TemporaryDirectory(prefix="assemblium_wasm_test_") as tmp:
         objs = []
-        for rel in ("src/sys.asm", "src/mem.asm", "src/util.asm", "src/js/wasm.asm"):
+        for rel in ("src/sys.asm", "src/sys/threads.asm", "src/mem.asm", "src/util.asm", "src/js/wasm.asm", "src/js/wasm_jit.asm"):
             src = os.path.join(REPO_ROOT, rel)
             obj = os.path.join(tmp, os.path.basename(rel).replace(".asm", ".o"))
             subprocess.run(
@@ -292,9 +323,12 @@ def test_wasm_asm_runtime() -> None:
         assert has_inside, "Mandelbrot interior (#080c18) missing from rendered RGBA buffer"
         assert len(colors) >= 16, f"Expected vivid multi-color Mandelbrot palette, got only {len(colors)} colors"
 
+        kv = dict(line.split("=", 1) for line in res.stdout.strip().splitlines() if "=" in line)
+        iu = int(kv.get("WASM_INTERP_US", 1))
+        ju = max(1, int(kv.get("WASM_JIT_US", 1)))
         print(
-            f"[PASS] Pure-ASM wasm.asm runtime: add(40,2)=42, fib(20)=6765, "
-            f"render_mandelbrot(64x48 -> {len(colors)} unique RGB colors, 480x300 -> 2,026,728 iters), "
+            f"[PASS] Pure-ASM wasm32 + W^X x86-64 WASM JIT: add(40,2)=42, fib(20)=6765, "
+            f"576,000 RGBA bytes 100% byte-identical (interp={iu} us vs JIT={ju} us = {iu/ju:.1f}x), "
             f"bad-header rejection, i32/i64/f64/memory/traps"
         )
 

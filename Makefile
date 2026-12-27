@@ -12,11 +12,14 @@ LD_FLAGS   := --nostdlib -static -z noexecstack -z noseparate-code -z max-page-s
 SRCS := \
 	src/main.asm \
 	src/sys.asm \
+	src/sys/threads.asm \
 	src/mem.asm \
 	src/util.asm \
 	src/net/dns.asm \
 	src/net/x509.asm \
 	src/net/tls13.asm \
+	src/net/quic.asm \
+	src/net/h3.asm \
 	src/net/h2.asm \
 	src/net/inflate.asm \
 	src/net/http.asm \
@@ -27,14 +30,21 @@ SRCS := \
 	src/js/vm.asm \
 	src/js/jit.asm \
 	src/js/wasm.asm \
+	src/js/wasm_jit.asm \
 	src/render/png.asm \
 	src/render/jpeg.asm \
+	src/render/gif.asm \
+	src/render/svg.asm \
 	src/render/font.asm \
+	src/render/ttf.asm \
 	src/render/fb.asm \
 	src/render/canvas.asm \
+	src/render/webgl.asm \
+	src/render/pdf.asm \
 	src/render/layout.asm \
 	src/render/devtools.asm \
 	src/render/x11.asm \
+	src/media/audio.asm \
 	src/cli/markdown.asm
 
 OBJS     := $(patsubst src/%.asm,build/rel/%.o,$(SRCS))

@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Assemblium Web Audio DSP — Pure x86-64 SSE2 Synthesizer &amp; Oscilloscope</title>
+  <style>
+    body {
+      background-color: #090d16;
+      color: #e6edf3;
+      margin: 6px;
+      padding: 6px;
+    }
+    .title-accent {
+      color: #34d399;
+      font-weight: bold;
+    }
+    .badge {
+      background-color: #0d2a22;
+      color: #34d399;
+      padding: 6px;
+      border-radius: 6px;
+      font-weight: bold;
+    }
+    .stage {
+      display: flex;
+      flex-direction: row;
+      gap: 14px;
+      margin-bottom: 8px;
+    }
+    .canvas-card {
+      background-color: #0f172a;
+      padding: 8px;
+      border-color: #1e293b;
+      border-radius: 10px;
+    }
+    .info-card {
+      background-color: #111827;
+      color: #cbd5e1;
+      padding: 12px;
+      border-color: #1e293b;
+      border-radius: 10px;
+      flex-grow: 1;
+    }
+    .metric {
+      background-color: #0b1120;
+      color: #38bdf8;
+      padding: 7px;
+      margin-bottom: 6px;
+      border-color: #1e293b;
+      border-radius: 6px;
+      font-weight: bold;
+    }
+    .controls {
+      margin-top: 8px;
+    }
+  </style>
+</head>
+<body>
+  <div class="stage">
+    <div class="canvas-card">
+      <canvas id="scope" width="760" height="320"></canvas>
+    </div>
+
+    <div class="info-card">
+      <h2><span class="title-accent">Assemblium Web Audio DSP</span> — Pure x86-64 ASM</h2>
+      <p class="badge">SSE2 4-Wide Polyphonic Synthesizer + 16-bit PCM WAV Export</p>
+      <div class="metric" id="voice-readout">Patch: A-Major Chord (440 / 554 / 659 Hz)</div>
+      <div class="metric" id="dsp-readout">Sample Rate: 44100 Hz | 3 Oscillators | Frame: 0</div>
+      <p><b>Engine:</b> AudioContext, OscillatorNode, GainNode, SSE2 sample mixer</p>
+      <p><b>Display:</b> Live time-domain oscilloscope + 32-band harmonic spectrum bars</p>
+      <div class="controls">
+        <button id="btn-sine" onclick="playSine()">Sine</button>
+        <button id="btn-square" onclick="playSquare()">Square</button>
+        <button id="btn-saw" onclick="playSawtooth()">Sawtooth</button>
+        <button id="btn-tri" onclick="playTriangle()">Triangle</button>
+        <button id="btn-chord" onclick="playChord()">Chord</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let canvas = document.getElementById("scope");
+    let ctx = canvas.getContext("2d");
+    let audioCtx = new AudioContext();
+
+    let patchName = "A-Major Chord (440 / 554 / 659 Hz)";
+    let activeOscCount = 3;
+    let timeSec = 0.0;
+    let frameCount = 0;
+
+    function configureSingle(waveName, freqHz, gainVal, label) {
+      audioCtx = new AudioContext();
+      let osc = audioCtx.createOscillator();
+      let gain = audioCtx.createGain();
+      osc.type = waveName;
+      osc.frequency.value = freqHz;
+      gain.gain.value = gainVal;
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(0);
+      patchName = label;
+      activeOscCount = 1;
+      drawScope();
+    }
+
+    function playSine() {
+      configureSingle("sine", 440, 0.85, "Sine Wave (440 Hz A4)");
+    }
+
+    function playSquare() {
+      configureSingle("square", 330, 0.70, "Square Wave (330 Hz E4)");
+    }
+
+    function playSawtooth() {
+      configureSingle("sawtooth", 293, 0.75, "Sawtooth Wave (293 Hz D4)");
+    }
+
+    function playTriangle() {
+      configureSingle("triangle", 392, 0.85, "Triangle Wave (392 Hz G4)");
+    }
+
+    function playChord() {
+      audioCtx = new AudioContext();
+
+      let osc1 = audioCtx.createOscillator();
+      let g1 = audioCtx.createGain();
+      osc1.type = "sine";
+      osc1.frequency.value = 440;
+      g1.gain.value = 0.36;
+      osc1.connect(g1);
+      g1.connect(audioCtx.destination);
+      osc1.start(0);
+
+      let osc2 = audioCtx.createOscillator();
+      let g2 = audioCtx.createGain();
+      osc2.type = "sine";
+      osc2.frequency.value = 554;
+      g2.gain.value = 0.28;
+      osc2.connect(g2);
+      g2.connect(audioCtx.destination);
+      osc2.start(0);
+
+      let osc3 = audioCtx.createOscillator();
+      let g3 = audioCtx.createGain();
+      osc3.type = "triangle";
+      osc3.frequency.value = 659;
+      g3.gain.value = 0.26;
+      osc3.connect(g3);
+      g3.connect(audioCtx.destination);
+      osc3.start(0);
+
+      patchName = "A-Major Chord (440 / 554 / 659 Hz)";
+      activeOscCount = 3;
+      drawScope();
+    }
+
+    function drawScope() {
+      let W = 760;
+      let H = 320;
+      let scopeMid = 112;
+      let scopeAmp = 82;
+
+      // Dark studio oscilloscope background
+      ctx.fillStyle = "#060b14";
+      ctx.fillRect(0, 0, W, H);
+
+      // Subtle oscilloscope graticule grid
+      ctx.fillStyle = "#111c30";
+      for (let gx = 0; gx < W; gx = gx + 76) {
+        ctx.fillRect(gx, 24, 1, 184);
+      }
+      for (let gy = 36; gy <= 196; gy = gy + 38) {
+        ctx.fillRect(0, gy, W, 1);
+      }
+      ctx.fillStyle = "#1e3a5f";
+      ctx.fillRect(0, scopeMid, W, 1);
+
+      // Fetch real-time SSE2 DSP samples from src/media/audio.asm
+      let count = 190;
+      let samples = audioCtx.getWaveform(count, timeSec);
+
+      // Draw 32 animated spectrum bars across lower panel (y = 216..308)
+      ctx.fillStyle = "#0b1324";
+      ctx.fillRect(0, 212, W, 108);
+      ctx.fillStyle = "#1e293b";
+      ctx.fillRect(0, 212, W, 2);
+
+      let numBars = 32;
+      let barW = 20;
+      for (let b = 0; b < numBars; b++) {
+        let energy = 0.0;
+        let step = 5;
+        let startIdx = b * step;
+        for (let k = 0; k < step; k++) {
+          let idx = startIdx + k;
+          if (idx < count) {
+            let s = samples[idx];
+            if (s < 0) s = 0 - s;
+            energy = energy + s;
+          }
+        }
+        let avg = energy / step;
+        let barH = Math.floor(avg * 92);
+        if (barH < 4) barH = 4;
+        if (barH > 88) barH = 88;
+        let bx = 12 + b * 23;
+        let by = 304 - barH;
+
+        if (b < 11) {
+          ctx.fillStyle = "#06b6d4";
+        } else if (b < 22) {
+          ctx.fillStyle = "#34d399";
+        } else {
+          ctx.fillStyle = "#a855f7";
+        }
+        ctx.fillRect(bx, by, barW, barH);
+        ctx.fillStyle = "#e2e8f0";
+        ctx.fillRect(bx, by, barW, 2);
+      }
+
+      // Draw glowing oscilloscope trace across upper panel
+      let prevY = scopeMid;
+      for (let i = 0; i < count; i++) {
+        let val = samples[i];
+        let y = scopeMid - Math.floor(val * scopeAmp);
+        if (y < 28) y = 28;
+        if (y > 202) y = 202;
+        let x = i * 4;
+
+        // Vertical connector between adjacent samples for continuous curve
+        let yMin = y;
+        let yMax = prevY;
+        if (prevY < y) {
+          yMin = prevY;
+          yMax = y;
+        }
+        let segH = yMax - yMin + 3;
+        if (i == 0) {
+          yMin = y - 1;
+          segH = 3;
+        }
+
+        // Soft outer glow + bright neon core
+        ctx.fillStyle = "#0e7490";
+        ctx.fillRect(x, yMin - 1, 4, segH + 2);
+        ctx.fillStyle = "#34d399";
+        ctx.fillRect(x, yMin, 4, segH);
+
+        prevY = y;
+      }
+
+      // Top HUD overlay
+      ctx.fillStyle = "#0b1120";
+      ctx.fillRect(0, 0, W, 24);
+      ctx.fillStyle = "#e2e8f0";
+      ctx.fillText("ASSEMBLIUM WEB AUDIO DSP | 44.1 kHz SSE2 MIXER | " + patchName, 10, 4);
+
+      let voiceEl = document.getElementById("voice-readout");
+      voiceEl.textContent = "Patch: " + patchName;
+      let dspEl = document.getElementById("dsp-readout");
+      dspEl.textContent = "Sample Rate: 44100 Hz | " + activeOscCount + " Oscillators | Frame: " + frameCount;
+
+      frameCount = frameCount + 1;
+    }
+
+    function tick() {
+      timeSec = timeSec + 0.004;
+      drawScope();
+      requestAnimationFrame(tick);
+    }
+
+    // Initialize rich chord and render frame 0 immediately, then animate
+    playChord();
+    requestAnimationFrame(tick);
+  </script>
+</body>
+</html>

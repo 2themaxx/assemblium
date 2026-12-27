@@ -7,6 +7,7 @@
 
 extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero
 extern str_eq
+extern wasm_jit_compile_module, wasm_jit_call, wasm_jit_free_module
 
 ; ============================================================================
 ; Constants & WasmInstance Layout (73728 bytes = 18 pages)
@@ -788,6 +789,9 @@ wasm_instantiate:
     mov eax, [rbx + WI_FUNC_CNT]
     cmp eax, [rbx + WI_CODE_CNT]
     jne .fail
+    ; Compile module functions to native x86-64 W^X machine code
+    mov rdi, rbx
+    call wasm_jit_compile_module
     mov rax, rbx
     jmp .ret
 
@@ -835,6 +839,8 @@ wasm_free:
     jz .done
     push rbx
     mov rbx, rdi
+    mov rdi, rbx
+    call wasm_jit_free_module
     mov rdi, [rbx + WI_MEM_PTR]
     mov rsi, [rbx + WI_MEM_CAP]
     test rdi, rdi
@@ -1120,6 +1126,24 @@ wasm_call_export:
     mov eax, [r14 + WT_PARAM_CNT]
     cmp rax, [rsp + 8]
     jne .ret_err
+    test eax, eax
+    jz .try_jit
+    cmp qword [rsp + 0], 0
+    je .ret_err
+
+.try_jit:
+    ; Fast path: dispatch through native x86-64 W^X WASM JIT first
+    mov rdi, rbx
+    mov esi, [rsp + 24]         ; func_idx
+    mov rdx, [rsp + 0]          ; args_i64_arr
+    mov ecx, eax                ; argc
+    mov r8, [rsp + 16]          ; out_ret_i64_ptr
+    call wasm_jit_call
+    test eax, eax
+    jnz .ret_ok
+
+    ; Fallback: restore param_cnt in eax and run stack-machine interpreter
+    mov eax, [r14 + WT_PARAM_CNT]
 
     ; Check total_locals fits in WI_LOCALS
     mov ecx, [r15 + WF_TOTAL_LOCALS]
