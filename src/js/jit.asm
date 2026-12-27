@@ -22,13 +22,18 @@ extern g_js_jit_enabled
 %define JIT_PAGE_SIZE   4096
 %define JIT_CODE_LIMIT  4032
 
-; JIT cache entry (32 bytes, 64 slots in .bss)
-%define JCACHE_VM       0       ; qword: vm_ptr (0 = free)
-%define JCACHE_FN_IDX   8       ; dword
-%define JCACHE_STATE    12      ; dword: 0=empty, 1=compiled, 2=ineligible
-%define JCACHE_CODE     16      ; qword: RX page ptr
-%define JCACHE_SIZE     32
-%define JCACHE_CAP      64
+; JIT cache entry (80 bytes, 64 slots in .bss)
+%define JCACHE_VM           0       ; qword: vm_ptr (0 = free)
+%define JCACHE_FN_IDX       8       ; dword
+%define JCACHE_STATE        12      ; dword: 0=empty, 1=compiled, 2=ineligible
+%define JCACHE_CODE         16      ; qword: RX page ptr
+%define JCACHE_CODE_SIZE    24      ; dword: exact emitted byte count
+%define JCACHE_NAME_LEN     28      ; dword
+%define JCACHE_CALL_COUNT   32      ; qword
+%define JCACHE_LAST_US      40      ; qword
+%define JCACHE_NAME         48      ; 32 bytes (NUL-terminated)
+%define JCACHE_SIZE         80
+%define JCACHE_CAP          64
 
 ; FnInfo struct filled by js_vm_get_fn_info (40 bytes)
 %define FINFO_NAME_PTR  0
@@ -39,7 +44,7 @@ extern g_js_jit_enabled
 %define FINFO_PARAMS    32
 %define FINFO_SIZE      40
 
-; JitCtx struct (stack-allocated during compilation, 736 bytes)
+; JitCtx struct (stack-allocated during compilation, 1440 bytes)
 %define JCTX_CODE       0       ; qword
 %define JCTX_LEN        8       ; dword
 %define JCTX_ERR        12      ; dword
@@ -55,12 +60,14 @@ extern g_js_jit_enabled
 %define JCTX_FN_NLEN    80      ; dword
 %define JCTX_FN_PARAMS  84      ; dword
 %define JCTX_LAST_SLOT  88      ; dword (-1 if not assignable local)
-%define JCTX_LOCALS     96      ; 16 * 40 = 640 bytes
+%define JCTX_BRK_CNT    92      ; dword (number of pending break patches in active loop)
+%define JCTX_BRK_ARR    96      ; 16 * 4 = 64 bytes (rel32 patch offsets for break)
+%define JCTX_LOCALS     160     ; 32 * 40 = 1280 bytes
 %define JLOC_NAME       0       ; 32 bytes
 %define JLOC_LEN        32      ; dword
 %define JLOC_SIZE       40
-%define JLOC_MAX        16
-%define JCTX_SIZE       736
+%define JLOC_MAX        32
+%define JCTX_SIZE       1440
 
 ; JIT Lexer Tokens
 %define JT_EOF          0
@@ -101,6 +108,14 @@ extern g_js_jit_enabled
 %define JT_WHILE        35
 %define JT_FOR          36
 %define JT_RETURN       37
+%define JT_BREAK        38
+%define JT_BITAND       39
+%define JT_BITOR        40
+%define JT_BITXOR       41
+%define JT_BITNOT       42
+%define JT_SHL          43
+%define JT_SAR          44
+%define JT_SHR          45
 %define JT_UNSUP        99
 
 section .rodata
@@ -114,12 +129,13 @@ jkw_else:       db "else", 0
 jkw_while:      db "while", 0
 jkw_for:        db "for", 0
 jkw_return:     db "return", 0
+jkw_break:      db "break", 0
 jkw_true:       db "true", 0
 jkw_false:      db "false", 0
 
 ; x86-64 machine code templates
-; Prologue: push rbp; mov rbp, rsp; sub rsp, 128
-mc_prologue:    db 0x55, 0x48, 0x89, 0xE5, 0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00
+; Prologue: push rbp; mov rbp, rsp; sub rsp, 256 (room for 32 qword locals)
+mc_prologue:    db 0x55, 0x48, 0x89, 0xE5, 0x48, 0x81, 0xEC, 0x00, 0x01, 0x00, 0x00
 %define MC_PROLOGUE_LEN 11
 
 ; Implicit return 0: xor eax, eax; leave; ret
@@ -144,10 +160,13 @@ mc_div_safe:    db 0x48, 0x85, 0xC9, 0x75, 0x04, 0x31, 0xC0, 0xEB, 0x05, 0x48, 0
 mc_mod_safe:    db 0x48, 0x85, 0xC9, 0x75, 0x04, 0x31, 0xC0, 0xEB, 0x08, 0x48, 0x99, 0x48, 0xF7, 0xF9, 0x48, 0x89, 0xD0
 %define MC_MOD_LEN 17
 
-; Param store ModRM bytes for [rbp + disp8]: rdi=0x7D, rsi=0x75, rdx=0x55, rcx=0x4D
-param_modrm:    db 0x7D, 0x75, 0x55, 0x4D
-; Pop arg register opcodes in reverse order: arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59)
-arg_pop_op:     db 0x5F, 0x5E, 0x5A, 0x59
+; Param store REX & ModRM bytes for [rbp + disp8]:
+; rdi(48 7D), rsi(48 75), rdx(48 55), rcx(48 4D), r8(4C 45), r9(4C 4D)
+param_rex:      db 0x48, 0x48, 0x48, 0x48, 0x4C, 0x4C
+param_modrm:    db 0x7D, 0x75, 0x55, 0x4D, 0x45, 0x4D
+; Pop arg register opcodes in reverse order:
+; arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
+arg_pop_op:     db 0x5F, 0x5E, 0x5A, 0x59, 0x58, 0x59
 
 ; Live benchmark JS scripts (exercises BOTH tight arithmetic loop AND recursion!)
 bench_defs_js:
@@ -166,6 +185,7 @@ jit_cache:      resb JCACHE_CAP * JCACHE_SIZE
 section .text
 
 global js_jit_compile_fn, js_jit_call_fn, js_jit_bench, js_jit_free
+global js_jit_get_count, js_jit_get_entry
 
 ; ============================================================================
 ; Cache Helpers
@@ -197,6 +217,8 @@ jit_cache_alloc:
     call jit_cache_find
     test rax, rax
     jnz .found
+    mov r8, rdi
+    mov r9d, esi
     lea rax, [rel jit_cache]
     xor ecx, ecx
 .loop:
@@ -208,14 +230,86 @@ jit_cache_alloc:
     inc ecx
     jmp .loop
 .claim:
-    mov [rax + JCACHE_VM], rdi
-    mov [rax + JCACHE_FN_IDX], esi
-    mov dword [rax + JCACHE_STATE], 0
-    mov qword [rax + JCACHE_CODE], 0
+    push rax
+    push r8
+    push r9
+    mov rdi, rax
+    mov esi, JCACHE_SIZE
+    call mem_zero
+    pop r9
+    pop r8
+    pop rax
+    mov [rax + JCACHE_VM], r8
+    mov [rax + JCACHE_FN_IDX], r9d
 .found:
     ret
 .full:
     xor eax, eax
+    ret
+
+; ============================================================================
+; js_jit_get_count() -> rax = number of live compiled JIT entries
+; ============================================================================
+js_jit_get_count:
+    lea rcx, [rel jit_cache]
+    xor eax, eax
+    xor edx, edx
+.loop:
+    cmp edx, JCACHE_CAP
+    jae .done
+    cmp qword [rcx + JCACHE_VM], 0
+    je .next
+    cmp dword [rcx + JCACHE_STATE], 1
+    jne .next
+    inc eax
+.next:
+    add rcx, JCACHE_SIZE
+    inc edx
+    jmp .loop
+.done:
+    ret
+
+; ============================================================================
+; js_jit_get_entry(rdi=idx, rsi=out_jitinfo_ptr) -> rax = 0 ok, -1 out of range
+; ============================================================================
+js_jit_get_entry:
+    test rsi, rsi
+    jz .oob
+    lea rcx, [rel jit_cache]
+    xor eax, eax                ; matched count
+    xor edx, edx                ; slot index
+.loop:
+    cmp edx, JCACHE_CAP
+    jae .oob
+    cmp qword [rcx + JCACHE_VM], 0
+    je .next
+    cmp dword [rcx + JCACHE_STATE], 1
+    jne .next
+    cmp rax, rdi
+    je .found
+    inc eax
+.next:
+    add rcx, JCACHE_SIZE
+    inc edx
+    jmp .loop
+.found:
+    lea rax, [rcx + JCACHE_NAME]
+    mov [rsi + JITINFO_NAME_PTR], rax
+    mov eax, [rcx + JCACHE_NAME_LEN]
+    mov [rsi + JITINFO_NAME_LEN], eax
+    mov eax, [rcx + JCACHE_CODE_SIZE]
+    mov [rsi + JITINFO_CODE_SIZE], eax
+    mov rax, [rcx + JCACHE_CODE]
+    mov [rsi + JITINFO_CODE_PTR], rax
+    mov rax, [rcx + JCACHE_CALL_COUNT]
+    mov [rsi + JITINFO_CALL_COUNT], rax
+    mov rax, [rcx + JCACHE_LAST_US]
+    mov [rsi + JITINFO_LAST_US], rax
+    mov dword [rsi + JITINFO_PROT_FLAGS], PROT_RX
+    xor eax, eax
+    ret
+.oob:
+    mov rax, -1
     ret
 
 ; ============================================================================
@@ -242,10 +336,9 @@ js_jit_free:
     mov rsi, JIT_PAGE_SIZE
     call sys_munmap
 .clear:
-    mov qword [r12 + JCACHE_VM], 0
-    mov dword [r12 + JCACHE_FN_IDX], 0
-    mov dword [r12 + JCACHE_STATE], 0
-    mov qword [r12 + JCACHE_CODE], 0
+    mov rdi, r12
+    mov esi, JCACHE_SIZE
+    call mem_zero
 .next:
     add r12, JCACHE_SIZE
     inc r13d
@@ -363,7 +456,7 @@ emit_imm64:
     pop r12
     ret
 
-; emit_load_slot(eax=slot 0..15) -> 48 8B 45 disp8
+; emit_load_slot(eax=slot 0..31) -> 48 8B 45 disp8 (0..15) or 48 8B 85 disp32 (16..31)
 emit_load_slot:
     push r12
     inc eax
@@ -373,14 +466,23 @@ emit_load_slot:
     call emit1
     mov al, 0x8B
     call emit1
+    cmp r12d, -128
+    jl .d32
     mov al, 0x45
     call emit1
     mov al, r12b
     call emit1
     pop r12
     ret
+.d32:
+    mov al, 0x85
+    call emit1
+    mov eax, r12d
+    call emit4
+    pop r12
+    ret
 
-; emit_store_slot(eax=slot 0..15) -> 48 89 45 disp8
+; emit_store_slot(eax=slot 0..31) -> 48 89 45 disp8 (0..15) or 48 89 85 disp32 (16..31)
 emit_store_slot:
     push r12
     inc eax
@@ -390,10 +492,19 @@ emit_store_slot:
     call emit1
     mov al, 0x89
     call emit1
+    cmp r12d, -128
+    jl .d32
     mov al, 0x45
     call emit1
     mov al, r12b
     call emit1
+    pop r12
+    ret
+.d32:
+    mov al, 0x85
+    call emit1
+    mov eax, r12d
+    call emit4
     pop r12
     ret
 
@@ -696,6 +807,10 @@ jit_lex:
     je .t_amp
     cmp al, '|'
     je .t_pipe
+    cmp al, '^'
+    je .t_xor
+    cmp al, '~'
+    je .t_not
     ; Unsupported (strings, dots, brackets, etc.)
     mov dword [rbx + JCTX_TOK], JT_UNSUP
     jmp .save
@@ -826,10 +941,16 @@ jit_lex:
 .t_lt:
     cmp r14, r13
     jae .tlt1
+    cmp byte [r12 + r14], '<'
+    je .t_shl
     cmp byte [r12 + r14], '='
     jne .tlt1
     inc r14
     mov dword [rbx + JCTX_TOK], JT_LE
+    jmp .save
+.t_shl:
+    inc r14
+    mov dword [rbx + JCTX_TOK], JT_SHL
     jmp .save
 .tlt1:
     mov dword [rbx + JCTX_TOK], JT_LT
@@ -838,10 +959,24 @@ jit_lex:
 .t_gt:
     cmp r14, r13
     jae .tgt1
+    cmp byte [r12 + r14], '>'
+    je .t_shr_chk
     cmp byte [r12 + r14], '='
     jne .tgt1
     inc r14
     mov dword [rbx + JCTX_TOK], JT_GE
+    jmp .save
+.t_shr_chk:
+    inc r14
+    cmp r14, r13
+    jae .t_sar
+    cmp byte [r12 + r14], '>'
+    jne .t_sar
+    inc r14
+    mov dword [rbx + JCTX_TOK], JT_SHR
+    jmp .save
+.t_sar:
+    mov dword [rbx + JCTX_TOK], JT_SAR
     jmp .save
 .tgt1:
     mov dword [rbx + JCTX_TOK], JT_GT
@@ -849,20 +984,34 @@ jit_lex:
 
 .t_amp:
     cmp r14, r13
-    jae .t_unsup
+    jae .t_band
     cmp byte [r12 + r14], '&'
-    jne .t_unsup
+    jne .t_band
     inc r14
     mov dword [rbx + JCTX_TOK], JT_AND
+    jmp .save
+.t_band:
+    mov dword [rbx + JCTX_TOK], JT_BITAND
     jmp .save
 
 .t_pipe:
     cmp r14, r13
-    jae .t_unsup
+    jae .t_bor
     cmp byte [r12 + r14], '|'
-    jne .t_unsup
+    jne .t_bor
     inc r14
     mov dword [rbx + JCTX_TOK], JT_OR
+    jmp .save
+.t_bor:
+    mov dword [rbx + JCTX_TOK], JT_BITOR
+    jmp .save
+
+.t_xor:
+    mov dword [rbx + JCTX_TOK], JT_BITXOR
+    jmp .save
+
+.t_not:
+    mov dword [rbx + JCTX_TOK], JT_BITNOT
     jmp .save
 
 .t_unsup:
@@ -989,6 +1138,13 @@ jit_lex:
     jnz .k_ret
     mov rdi, r15
     mov rsi, r14
+    lea rdx, [rel jkw_break]
+    mov ecx, 5
+    call str_eq
+    test eax, eax
+    jnz .k_brk
+    mov rdi, r15
+    mov rsi, r14
     lea rdx, [rel jkw_true]
     mov ecx, 4
     call str_eq
@@ -1016,6 +1172,8 @@ jit_lex:
 .k_for:     mov dword [rbx + JCTX_TOK], JT_FOR
             jmp .ret
 .k_ret:     mov dword [rbx + JCTX_TOK], JT_RETURN
+            jmp .ret
+.k_brk:     mov dword [rbx + JCTX_TOK], JT_BREAK
             jmp .ret
 .k_true:    mov dword [rbx + JCTX_TOK], JT_INT
             mov qword [rbx + JCTX_TOK_INT], 1
@@ -1121,8 +1279,8 @@ jit_compile_primary:
     jne .done
     cmp dword [rbx + JCTX_TOK], JT_RPAREN
     je .arg_end
-    cmp r14d, 4
-    jae .p_err                  ; >4 args -> fallback
+    cmp r14d, 6
+    jae .p_err                  ; >6 args -> fallback
     call jit_compile_assign
     ; push rax (50)
     mov al, 0x50
@@ -1147,12 +1305,17 @@ jit_compile_primary:
     jmp .pad_args
 
 .pop_args:
-    ; Pop arguments in reverse order into rcx(3), rdx(2), rsi(1), rdi(0)
+    ; Pop arguments in reverse order into r9(5), r8(4), rcx(3), rdx(2), rsi(1), rdi(0)
     lea r12, [rel arg_pop_op]
 .pop_l:
     test r14d, r14d
     jz .emit_call
     dec r14d
+    cmp r14d, 4
+    jb .pop_no_rex
+    mov al, 0x41                ; REX.B for r8/r9
+    call emit1
+.pop_no_rex:
     mov al, [r12 + r14]
     call emit1
     jmp .pop_l
@@ -1200,7 +1363,7 @@ jit_compile_postfix:
     call jit_lex
     pop rcx
     pop r8
-    ; Old value is already in rax; update [rbp+disp8] in place!
+    ; Old value is already in rax; update [rbp+disp] in place!
     inc ecx
     imul ecx, -8
     push rcx
@@ -1209,10 +1372,22 @@ jit_compile_postfix:
     call emit1
     mov al, 0x83
     call emit1
-    pop rax                     ; ModRM (0x45 or 0x6D)
+    pop rax                     ; ModRM (0x45 or 0x6D for disp8)
+    pop rcx                     ; disp
+    cmp ecx, -128
+    jl .id_d32
+    push rcx
     call emit1
     pop rax                     ; disp8
     call emit1
+    jmp .id_imm
+.id_d32:
+    add al, 0x40                ; disp8 ModRM (01) -> disp32 ModRM (10): 45->85, 6D->AD
+    push rcx
+    call emit1
+    pop rax
+    call emit4
+.id_imm:
     mov al, 0x01
     call emit1
     mov dword [rbx + JCTX_LAST_SLOT], -1
@@ -1232,11 +1407,26 @@ jit_compile_unary:
     je .u_plus
     cmp eax, JT_BANG
     je .u_not
+    cmp eax, JT_BITNOT
+    je .u_bnot
     cmp eax, JT_PLUSPLUS
     je .u_pinc
     cmp eax, JT_MINUSMINUS
     je .u_pdec
     jmp jit_compile_postfix
+
+.u_bnot:
+    call jit_lex
+    call jit_compile_unary
+    ; not rax: 48 F7 D0
+    mov al, 0x48
+    call emit1
+    mov al, 0xF7
+    call emit1
+    mov al, 0xD0
+    call emit1
+    mov dword [rbx + JCTX_LAST_SLOT], -1
+    ret
 
 .u_neg:
     call jit_lex
@@ -1387,9 +1577,59 @@ jit_compile_add:
     pop r12
     ret
 
-jit_compile_rel:
+jit_compile_shift:
     push r12
     call jit_compile_add
+.loop:
+    cmp dword [rbx + JCTX_ERR], 0
+    jne .done
+    mov eax, [rbx + JCTX_TOK]
+    cmp eax, JT_SHL
+    je .op
+    cmp eax, JT_SAR
+    je .op
+    cmp eax, JT_SHR
+    je .op
+    jmp .done
+.op:
+    mov r12d, eax
+    mov al, 0x50                ; push rax
+    call emit1
+    call jit_lex
+    call jit_compile_add
+    lea rsi, [rel mc_pop_lhs]   ; mov rcx, rax; pop rax
+    mov ecx, MC_POP_LHS_LEN
+    call emit_bytes
+    cmp r12d, JT_SHR
+    je .do_shr
+    ; 64-bit shl (48 D3 E0) or sar (48 D3 F8)
+    mov al, 0x48
+    call emit1
+    mov al, 0xD3
+    call emit1
+    cmp r12d, JT_SHL
+    jne .do_sar
+    mov al, 0xE0
+    jmp .emit_end
+.do_sar:
+    mov al, 0xF8
+    jmp .emit_end
+.do_shr:
+    ; Unsigned 32-bit shift right: shr eax, cl (D3 E8, zero-extends to rax!)
+    mov al, 0xD3
+    call emit1
+    mov al, 0xE8
+.emit_end:
+    call emit1
+    mov dword [rbx + JCTX_LAST_SLOT], -1
+    jmp .loop
+.done:
+    pop r12
+    ret
+
+jit_compile_rel:
+    push r12
+    call jit_compile_shift
 .loop:
     cmp dword [rbx + JCTX_ERR], 0
     jne .done
@@ -1414,7 +1654,7 @@ jit_compile_rel:
     mov al, 0x50
     call emit1
     call jit_lex
-    call jit_compile_add
+    call jit_compile_shift
     lea rsi, [rel mc_pop_lhs]
     mov ecx, MC_POP_LHS_LEN
     call emit_bytes
@@ -1490,9 +1730,87 @@ jit_compile_eq:
     pop r12
     ret
 
+jit_compile_bitand:
+    call jit_compile_eq
+.loop:
+    cmp dword [rbx + JCTX_ERR], 0
+    jne .done
+    cmp dword [rbx + JCTX_TOK], JT_BITAND
+    jne .done
+    mov al, 0x50
+    call emit1
+    call jit_lex
+    call jit_compile_eq
+    lea rsi, [rel mc_pop_lhs]
+    mov ecx, MC_POP_LHS_LEN
+    call emit_bytes
+    ; and rax, rcx: 48 21 C8
+    mov al, 0x48
+    call emit1
+    mov al, 0x21
+    call emit1
+    mov al, 0xC8
+    call emit1
+    mov dword [rbx + JCTX_LAST_SLOT], -1
+    jmp .loop
+.done:
+    ret
+
+jit_compile_bitxor:
+    call jit_compile_bitand
+.loop:
+    cmp dword [rbx + JCTX_ERR], 0
+    jne .done
+    cmp dword [rbx + JCTX_TOK], JT_BITXOR
+    jne .done
+    mov al, 0x50
+    call emit1
+    call jit_lex
+    call jit_compile_bitand
+    lea rsi, [rel mc_pop_lhs]
+    mov ecx, MC_POP_LHS_LEN
+    call emit_bytes
+    ; xor rax, rcx: 48 31 C8
+    mov al, 0x48
+    call emit1
+    mov al, 0x31
+    call emit1
+    mov al, 0xC8
+    call emit1
+    mov dword [rbx + JCTX_LAST_SLOT], -1
+    jmp .loop
+.done:
+    ret
+
+jit_compile_bitor:
+    call jit_compile_bitxor
+.loop:
+    cmp dword [rbx + JCTX_ERR], 0
+    jne .done
+    cmp dword [rbx + JCTX_TOK], JT_BITOR
+    jne .done
+    mov al, 0x50
+    call emit1
+    call jit_lex
+    call jit_compile_bitxor
+    lea rsi, [rel mc_pop_lhs]
+    mov ecx, MC_POP_LHS_LEN
+    call emit_bytes
+    ; or rax, rcx: 48 09 C8
+    mov al, 0x48
+    call emit1
+    mov al, 0x09
+    call emit1
+    mov al, 0xC8
+    call emit1
+    mov dword [rbx + JCTX_LAST_SLOT], -1
+    jmp .loop
+.done:
+    ret
+
 jit_compile_and:
     push r12
-    call jit_compile_eq
+    call jit_compile_bitor
 .loop:
     cmp dword [rbx + JCTX_ERR], 0
     jne .done
@@ -1501,7 +1819,7 @@ jit_compile_and:
     call jit_lex
     call emit_jz_ph
     mov r12d, eax               ; short-circuit patch
-    call jit_compile_eq
+    call jit_compile_bitor
     mov eax, r12d
     mov edx, [rbx + JCTX_LEN]
     call patch_rel32
@@ -1719,6 +2037,8 @@ jit_compile_stmt:
     je .s_for
     cmp eax, JT_RETURN
     je .s_return
+    cmp eax, JT_BREAK
+    je .s_break
     cmp eax, JT_UNSUP
     je .s_err
 
@@ -1791,13 +2111,23 @@ jit_compile_stmt:
     call jit_expect
     call emit_jz_ph
     mov r13d, eax               ; exit_patch
+    mov r14d, [rbx + JCTX_BRK_CNT] ; save outer break count
     call jit_compile_stmt
     mov eax, r12d
     call emit_jmp_to
+    mov edx, [rbx + JCTX_LEN]
     mov eax, r13d
+    call patch_rel32
+.w_brk_patch:
+    mov ecx, [rbx + JCTX_BRK_CNT]
+    cmp ecx, r14d
+    jbe .done
+    dec ecx
+    mov [rbx + JCTX_BRK_CNT], ecx
+    mov eax, [rbx + JCTX_BRK_ARR + rcx * 4]
     mov edx, [rbx + JCTX_LEN]
     call patch_rel32
-    jmp .done
+    jmp .w_brk_patch
 
 .s_for:
     ; Zero-backtracking single-pass for-loop layout:
@@ -1848,15 +2178,43 @@ jit_compile_stmt:
     mov eax, r14d
     mov edx, [rbx + JCTX_LEN]
     call patch_rel32            ; body_pos
+    mov eax, [rbx + JCTX_BRK_CNT]
+    push rax                    ; save outer break count
     call jit_compile_stmt
     mov eax, r15d
     call emit_jmp_to            ; jmp step_pos
 
     test r13d, r13d
-    js .done
+    js .f_brk_loop
     mov eax, r13d
     mov edx, [rbx + JCTX_LEN]
     call patch_rel32            ; exit_pos
+.f_brk_loop:
+    pop r14                     ; outer break count
+.f_brk_patch:
+    mov ecx, [rbx + JCTX_BRK_CNT]
+    cmp ecx, r14d
+    jbe .done
+    dec ecx
+    mov [rbx + JCTX_BRK_CNT], ecx
+    mov eax, [rbx + JCTX_BRK_ARR + rcx * 4]
+    mov edx, [rbx + JCTX_LEN]
+    call patch_rel32
+    jmp .f_brk_patch
+
+.s_break:
+    call jit_lex
+    mov ecx, [rbx + JCTX_BRK_CNT]
+    cmp ecx, 16
+    jae .s_err
+    call emit_jmp_ph
+    mov ecx, [rbx + JCTX_BRK_CNT]
+    mov [rbx + JCTX_BRK_ARR + rcx * 4], eax
+    inc ecx
+    mov [rbx + JCTX_BRK_CNT], ecx
+    cmp dword [rbx + JCTX_TOK], JT_SEMI
+    jne .done
+    call jit_lex
     jmp .done
 
 .s_return:
@@ -1930,8 +2288,8 @@ js_jit_compile_fn:
     test rax, rax
     js .mark_ineligible
 
-    ; Require <= 4 integer parameters and non-empty body
-    cmp dword [r14 + FINFO_PARAM_CNT], 4
+    ; Require <= 6 integer parameters and non-empty body
+    cmp dword [r14 + FINFO_PARAM_CNT], 6
     ja .mark_ineligible
     cmp qword [r14 + FINFO_BODY_PTR], 0
     je .mark_ineligible
@@ -1986,8 +2344,9 @@ js_jit_compile_fn:
     call jit_add_local
     test eax, eax
     js .abort_unmap
-    ; Emit: 48 89 <param_modrm[i]> <disp8>
-    mov al, 0x48
+    ; Emit: <param_rex[i]> 89 <param_modrm[i]> <disp8>
+    lea rcx, [rel param_rex]
+    mov al, [rcx + r12]
     call emit1
     mov al, 0x89
     call emit1
@@ -2026,8 +2385,29 @@ js_jit_compile_fn:
     test rax, rax
     js .abort_unmap
 
+    ; Record JIT metadata for live F12 Disassembler introspection
     mov rax, [rbx + JCTX_CODE]
     mov [r15 + JCACHE_CODE], rax
+    mov eax, [rbx + JCTX_LEN]
+    mov [r15 + JCACHE_CODE_SIZE], eax
+    mov qword [r15 + JCACHE_CALL_COUNT], 0
+    mov qword [r15 + JCACHE_LAST_US], 0
+    mov ecx, [r14 + FINFO_NAME_LEN]
+    cmp ecx, 31
+    jbe .nl_ok
+    mov ecx, 31
+.nl_ok:
+    mov [r15 + JCACHE_NAME_LEN], ecx
+    test ecx, ecx
+    jz .no_nm
+    lea rdi, [r15 + JCACHE_NAME]
+    mov rsi, [r14 + FINFO_NAME_PTR]
+    mov edx, ecx
+    push rcx
+    call mem_copy
+    pop rcx
+.no_nm:
+    mov byte [r15 + JCACHE_NAME + rcx], 0
     mov dword [r15 + JCACHE_STATE], 1
 .already_ok:
     xor eax, eax
@@ -2062,13 +2442,14 @@ js_jit_call_fn:
     push r13
     push r14
     push r15
+    sub rsp, 32                 ; [rsp]=cache_entry, [rsp+8]=t0, [rsp+16]=ret_val (16-byte aligned)
     mov rbx, rdi                ; vm_ptr
     mov r12d, esi               ; fn_idx
     mov r13, rdx                ; args_i64_ptr
     mov r14d, ecx               ; argc
     mov r15, r8                 ; out_ret_i64_ptr
 
-    cmp r14d, 4
+    cmp r14d, 6
     ja .fallback
 
     mov rdi, rbx
@@ -2096,12 +2477,19 @@ js_jit_call_fn:
     jne .fallback
 
 .run_native:
+    mov [rsp], rax              ; save cache_entry
+    call sys_now_us
+    mov [rsp + 8], rax          ; t0
+
+    mov rax, [rsp]
     mov r10, [rax + JCACHE_CODE]
-    ; Marshal up to 4 int64 args into System V AMD64 regs (rdi, rsi, rdx, rcx)
+    ; Marshal up to 6 int64 args into System V AMD64 regs (rdi, rsi, rdx, rcx, r8, r9)
     xor edi, edi
     xor esi, esi
     xor edx, edx
     xor ecx, ecx
+    xor r8d, r8d
+    xor r9d, r9d
     cmp r14d, 1
     jb .do_call
     mov rdi, [r13]
@@ -2114,14 +2502,28 @@ js_jit_call_fn:
     cmp r14d, 4
     jb .do_call
     mov rcx, [r13 + 24]
+    cmp r14d, 5
+    jb .do_call
+    mov r8, [r13 + 32]
+    cmp r14d, 6
+    jb .do_call
+    mov r9, [r13 + 40]
 
 .do_call:
     call r10
+    mov [rsp + 16], rax         ; save native return value
+    call sys_now_us
+    sub rax, [rsp + 8]          ; elapsed us
+    mov rcx, [rsp]              ; cache_entry
+    inc qword [rcx + JCACHE_CALL_COUNT]
+    mov [rcx + JCACHE_LAST_US], rax
+    mov rax, [rsp + 16]
     test r15, r15
     jz .ok
     mov [r15], rax
 .ok:
     xor eax, eax
+    add rsp, 32
     pop r15
     pop r14
     pop r13
@@ -2131,6 +2533,7 @@ js_jit_call_fn:
 
 .fallback:
     mov rax, -1
+    add rsp, 32
     pop r15
     pop r14
     pop r13

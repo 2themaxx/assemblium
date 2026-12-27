@@ -21,14 +21,17 @@ SRCS := \
 	src/net/inflate.asm \
 	src/net/http.asm \
 	src/net/cdp.asm \
+	src/net/mcp.asm \
 	src/dom/html.asm \
 	src/dom/css.asm \
 	src/js/vm.asm \
 	src/js/jit.asm \
+	src/js/wasm.asm \
 	src/render/png.asm \
 	src/render/jpeg.asm \
 	src/render/font.asm \
 	src/render/fb.asm \
+	src/render/canvas.asm \
 	src/render/layout.asm \
 	src/render/devtools.asm \
 	src/render/x11.asm \

@@ -9,6 +9,7 @@ extern fb_clear, fb_fill_rect, fb_fill_rect_clipped, fb_draw_rect_outline
 extern fb_fill_rounded_rect, fb_fill_rounded_rect_r, fb_draw_hline, fb_draw_text, fb_blit_image_scaled
 extern font_measure_text
 extern devtools_paint
+extern canvas_find_by_node, canvas_create, canvas_get_info
 
 ; ============================================================================
 ; Color Palette (0xAARRGGBB)
@@ -102,7 +103,7 @@ str_f12_lbl:        db "F12"
 str_new_tab:        db "New Tab"
 str_x509_badge:     db "X.509"
 str_tls_badge:      db "TLS"
-str_brand:          db "Assemblium v0.2"
+str_brand:          db "Assemblium v0.3"
 str_kb_elf:         db " KB ELF | "
 str_us_boot:        db " us boot | "
 str_ms_boot:        db " ms boot | "
@@ -883,6 +884,660 @@ lay_tr_has_nested_table:
     ret
 
 ; ============================================================================
+; Internal helper: lay_cell_measure(rbx=ctx, edi=node_idx, esi=depth)
+;   -> eax = visible non-ws char count (capped at 64)
+;   -> edx = ctrl_kind (0=none, 1=small img <=40px, 2=input/button/canvas/large img)
+; Lightweight bounded subtree inspection for horizontal <tr> column sizing.
+; ============================================================================
+lay_cell_measure:
+    xor eax, eax
+    xor edx, edx
+    cmp esi, 8
+    jge .ret_now
+    test edi, edi
+    js .ret_now
+    mov rcx, [rbx + LCTX_DOC]
+    cmp edi, [rcx + DOC_NODE_COUNT]
+    jge .ret_now
+
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 24                 ; 4 pushes + ret + 24 = 64 (16-byte aligned)
+    ; [rsp+0] = total_chars, [rsp+4] = ctrl_kind, [rsp+8] = depth, [rsp+16] = tmp_val
+    mov dword [rsp], 0
+    mov dword [rsp + 4], 0
+    mov [rsp + 8], esi
+
+    mov r12, [rbx + LCTX_NODES]
+    movsxd rax, edi
+    shl rax, 7
+    mov r13d, [r12 + rax + NODE_FIRST_CHILD]
+
+.loop:
+    test r13d, r13d
+    js .done
+    mov rax, [rbx + LCTX_DOC]
+    cmp r13d, [rax + DOC_NODE_COUNT]
+    jge .done
+    cmp dword [rsp], 64
+    jl .chk_node
+    cmp dword [rsp + 4], 2
+    jge .done
+
+.chk_node:
+    movsxd rcx, r13d
+    shl rcx, 7
+    lea r14, [r12 + rcx]
+    test dword [r14 + NODE_FLAGS], NFLAG_HIDDEN
+    jnz .next
+
+    mov eax, [r14 + NODE_TYPE]
+    cmp eax, NODE_TEXT
+    je .is_text
+    cmp eax, NODE_ELEMENT
+    jne .next
+
+    cmp byte [r14 + NODE_STYLE_DISPLAY], DISPLAY_NONE
+    je .next
+    mov eax, [r14 + NODE_TAG_ID]
+    cmp eax, TAG_SCRIPT
+    je .next
+    cmp eax, TAG_STYLE
+    je .next
+    cmp eax, TAG_HEAD
+    je .next
+    cmp eax, TAG_TITLE
+    je .next
+
+    cmp eax, TAG_BUTTON
+    je .mark_ctrl2
+    cmp eax, TAG_CANVAS
+    je .mark_ctrl2
+    cmp eax, TAG_INPUT
+    je .chk_input
+    cmp eax, TAG_IMG
+    je .chk_img
+    jmp .recurse
+
+.chk_input:
+    ; Skip type="hidden"
+    lea rdx, [rel str_type]
+    mov ecx, 4
+    lea r8, [rsp + 16]
+    lea r9, [rsp + 12]
+    mov rdi, rbx
+    mov esi, r13d
+    call lay_get_attr
+    test eax, eax
+    jz .mark_ctrl2
+    mov rdi, [rsp + 16]
+    mov esi, [rsp + 12]
+    lea rdx, [rel str_hidden]
+    mov ecx, 6
+    call str_eq_ci
+    test eax, eax
+    jnz .next
+.mark_ctrl2:
+    mov dword [rsp + 4], 2
+    jmp .recurse
+
+.chk_img:
+    ; Check if valid decoded image with width > 40 -> ctrl_kind=2, else 1
+    mov eax, [r14 + NODE_IMG_INDEX]
+    test eax, eax
+    js .img_small
+    mov rcx, [rbx + LCTX_DOC]
+    cmp eax, [rcx + DOC_IMAGE_COUNT]
+    jge .img_small
+    mov rcx, [rbx + LCTX_IMAGES]
+    test rcx, rcx
+    jz .img_small
+    imul rax, IMG_SIZE
+    cmp dword [rcx + rax + IMG_VALID], 0
+    je .img_small
+    cmp dword [rcx + rax + IMG_WIDTH], 40
+    jg .mark_ctrl2
+.img_small:
+    cmp dword [rsp + 4], 1
+    jge .next
+    mov dword [rsp + 4], 1
+    jmp .next
+
+.is_text:
+    mov rsi, [r14 + NODE_TEXT_PTR]
+    mov ecx, [r14 + NODE_TEXT_LEN]
+    test rsi, rsi
+    jz .next
+    xor r8d, r8d
+    mov r9d, [rsp]
+.t_cnt:
+    cmp r8d, ecx
+    jge .t_done
+    cmp r9d, 64
+    jge .t_done
+    cmp byte [rsi + r8], ' '
+    jbe .t_inc
+    inc r9d
+.t_inc:
+    inc r8d
+    jmp .t_cnt
+.t_done:
+    mov [rsp], r9d
+    jmp .next
+
+.recurse:
+    mov edi, r13d
+    mov esi, [rsp + 8]
+    inc esi
+    call lay_cell_measure
+    add [rsp], eax
+    cmp dword [rsp], 64
+    jle .r_c
+    mov dword [rsp], 64
+.r_c:
+    cmp edx, [rsp + 4]
+    jle .next
+    mov [rsp + 4], edx
+
+.next:
+    mov r13d, [r14 + NODE_NEXT_SIBLING]
+    jmp .loop
+
+.done:
+    mov eax, [rsp]
+    mov edx, [rsp + 4]
+    add rsp, 24
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+.ret_now:
+    ret
+
+; ============================================================================
+; Internal helper: lay_layout_tr_row(rbx=ctx, edi=tr_node_idx) -> eax (1 handled, 0 fallback)
+; Lays out >= 2 direct visible <td>/<th> children side-by-side in independent
+; horizontal columns starting at the same row_y so inner block elements
+; (<center>, <div>) in one cell never push sibling cells onto the next line.
+; ============================================================================
+lay_layout_tr_row:
+    push rbp
+    mov rbp, rsp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 512                ; 5 pushes + ret = 48B; 512 % 16 == 0 -> aligned!
+
+    ; Locals:
+    ; [rbp - 40]  = n_cells (i32)
+    ; [rbp - 44]  = row_y (i32)
+    ; [rbp - 48]  = row_left (i32)
+    ; [rbp - 52]  = row_right (i32)
+    ; [rbp - 56]  = row_w (i32)
+    ; [rbp - 60]  = max_y (i32)
+    ; [rbp - 64]  = gap (i32)
+    ; [rbp - 68]  = has_long (i32)
+    ; [rbp - 72]  = fixed_sum (i32)
+    ; [rbp - 76]  = weight_sum (i32)
+    ; [rbp - 80]  = flex_count (i32)
+    ; [rbp - 84]  = rem_w (i32)
+    ; [rbp - 96]  = tmp_ptr (qword)
+    ; [rbp - 104] = tmp_len (i32)
+    ; [rbp - 112] = tmp_i64 (qword)
+    ; Arrays (12 dwords = 48 bytes each):
+    ; [rbp - 160] = cell_idx[12]
+    ; [rbp - 208] = cell_chars[12]
+    ; [rbp - 256] = cell_ctrl[12]
+    ; [rbp - 304] = cell_flags[12] (bit0=is_th, bit1=has_colspan2)
+    ; [rbp - 352] = col_w[12]
+    ; [rbp - 400] = col_x[12]
+    ; [rbp - 448] = cell_weight[12]
+    ; [rbp - 504] = saved_ctx (48B) + [rbp - 456] = saved_in_code (4B)
+
+    mov r12, [rbx + LCTX_NODES]
+    mov rax, [rbx + LCTX_DOC]
+    mov r13d, [rax + DOC_NODE_COUNT]
+    movsxd rcx, edi
+    shl rcx, 7
+    mov r14d, [r12 + rcx + NODE_FIRST_CHILD]
+    xor r15d, r15d              ; n_cells = 0
+
+.collect:
+    test r14d, r14d
+    js .collect_done
+    cmp r14d, r13d
+    jge .collect_done
+    cmp r15d, 12
+    jge .collect_done
+    movsxd rcx, r14d
+    shl rcx, 7
+    lea r8, [r12 + rcx]
+    test dword [r8 + NODE_FLAGS], NFLAG_HIDDEN
+    jnz .col_next
+    cmp dword [r8 + NODE_TYPE], NODE_ELEMENT
+    jne .col_next
+    cmp byte [r8 + NODE_STYLE_DISPLAY], DISPLAY_NONE
+    je .col_next
+    mov eax, [r8 + NODE_TAG_ID]
+    cmp eax, TAG_TD
+    je .col_add
+    cmp eax, TAG_TH
+    jne .col_next
+.col_add:
+    lea r9, [rbp - 160]
+    mov [r9 + r15 * 4], r14d
+    xor edx, edx
+    cmp eax, TAG_TH
+    jne .col_flg
+    mov edx, 1
+.col_flg:
+    lea r9, [rbp - 304]
+    mov [r9 + r15 * 4], edx
+    inc r15d
+.col_next:
+    mov r14d, [r8 + NODE_NEXT_SIBLING]
+    jmp .collect
+
+.collect_done:
+    cmp r15d, 2
+    jl .fallback
+    mov [rbp - 40], r15d        ; n_cells
+
+    mov eax, [rbx + LCTX_LEFT_X]
+    mov [rbp - 48], eax
+    mov ecx, [rbx + LCTX_RIGHT_X]
+    mov [rbp - 52], ecx
+    sub ecx, eax                ; row_w
+    cmp ecx, 80
+    jl .fallback
+    mov [rbp - 56], ecx
+    mov eax, [rbx + LCTX_CUR_Y]
+    mov [rbp - 44], eax         ; row_y
+    mov [rbp - 60], eax         ; max_y = row_y
+
+    mov eax, 8
+    cmp r15d, 6
+    jle .gap_ok
+    mov eax, 4
+.gap_ok:
+    mov [rbp - 64], eax         ; gap
+
+    ; Measure every cell's content and check colspan >= 2
+    mov dword [rbp - 68], 0     ; has_long = 0
+    xor r14d, r14d              ; k = 0
+.meas_loop:
+    cmp r14d, [rbp - 40]
+    jge .meas_done
+    lea r9, [rbp - 160]
+    mov edi, [r9 + r14 * 4]
+    xor esi, esi
+    call lay_cell_measure       ; eax=chars, edx=ctrl
+    lea r9, [rbp - 208]
+    mov [r9 + r14 * 4], eax
+    lea r9, [rbp - 256]
+    mov [r9 + r14 * 4], edx
+    cmp eax, 8
+    jg .set_long
+    cmp edx, 2
+    jne .chk_cs
+.set_long:
+    mov dword [rbp - 68], 1
+.chk_cs:
+    lea r9, [rbp - 160]
+    mov esi, [r9 + r14 * 4]
+    mov rdi, rbx
+    lea rdx, [rel str_colspan]
+    mov ecx, 7
+    lea r8, [rbp - 96]
+    lea r9, [rbp - 104]
+    call lay_get_attr
+    test eax, eax
+    jz .meas_next
+    mov rdi, [rbp - 96]
+    mov esi, [rbp - 104]
+    lea rdx, [rbp - 112]
+    call dec_to_i64
+    cmp qword [rbp - 112], 2
+    jl .meas_next
+    lea r9, [rbp - 304]
+    or dword [r9 + r14 * 4], 2
+.meas_next:
+    inc r14d
+    jmp .meas_loop
+
+.meas_done:
+    ; Special Case 1: 2-column [<th>, <td>] key-value row (Wikipedia infobox etc.) -> 35% / 65%
+    cmp dword [rbp - 40], 2
+    jne .general_cols
+    lea r9, [rbp - 304]
+    test dword [r9], 1          ; cell 0 is <th>?
+    jz .general_cols
+    test dword [r9 + 4], 1      ; cell 1 is <td>?
+    jnz .general_cols
+    mov eax, [rbp - 56]         ; row_w
+    imul eax, 35
+    xor edx, edx
+    mov ecx, 100
+    div ecx
+    cmp eax, 80
+    jge .kv_min
+    mov eax, 80
+.kv_min:
+    cmp eax, 280
+    jle .kv_max
+    mov eax, 280
+.kv_max:
+    mov ecx, [rbp - 56]
+    sub ecx, 64
+    cmp eax, ecx
+    jle .kv_fit
+    mov eax, ecx
+.kv_fit:
+    lea r9, [rbp - 352]         ; col_w
+    mov [r9], eax
+    mov ecx, [rbp - 56]
+    sub ecx, eax
+    sub ecx, [rbp - 64]
+    cmp ecx, 48
+    jge .kv_w1
+    mov ecx, 48
+.kv_w1:
+    mov [r9 + 4], ecx
+    jmp .assign_x
+
+.general_cols:
+    mov dword [rbp - 72], 0     ; fixed_sum
+    mov dword [rbp - 76], 0     ; weight_sum
+    mov dword [rbp - 80], 0     ; flex_count
+    xor r14d, r14d
+.cls_loop:
+    cmp r14d, [rbp - 40]
+    jge .cls_done
+    lea r9, [rbp - 208]
+    mov eax, [r9 + r14 * 4]     ; chars
+    lea r9, [rbp - 256]
+    mov ecx, [r9 + r14 * 4]     ; ctrl
+    lea r9, [rbp - 304]
+    mov edx, [r9 + r14 * 4]     ; flags
+
+    ; Empty cell: 48px if colspan>=2, else 16px
+    test eax, eax
+    jnz .cls_nonempty
+    test ecx, ecx
+    jnz .cls_img_only
+    mov esi, 16
+    test edx, 2
+    jz .cls_fixed
+    mov esi, 48
+    jmp .cls_fixed
+.cls_img_only:
+    cmp ecx, 1
+    jne .cls_flex
+    mov esi, 28
+    jmp .cls_fixed
+
+.cls_nonempty:
+    ; Short rank/index cell (1..4 chars, no ctrl, row has a substantive cell) -> 36px
+    cmp eax, 4
+    jg .cls_flex
+    test ecx, ecx
+    jnz .cls_flex
+    cmp dword [rbp - 68], 0
+    je .cls_flex
+    mov esi, 36
+    jmp .cls_fixed
+
+.cls_fixed:
+    lea r9, [rbp - 352]
+    mov [r9 + r14 * 4], esi
+    lea r9, [rbp - 448]
+    mov dword [r9 + r14 * 4], 0
+    add [rbp - 72], esi
+    jmp .cls_next
+
+.cls_flex:
+    ; Weight = clamp(chars, 8, 64), boosted to 48 if ctrl_kind == 2
+    cmp eax, 8
+    jge .cw_min
+    mov eax, 8
+.cw_min:
+    cmp eax, 64
+    jle .cw_max
+    mov eax, 64
+.cw_max:
+    cmp ecx, 2
+    jne .cw_set
+    cmp eax, 48
+    jge .cw_set
+    mov eax, 48
+.cw_set:
+    lea r9, [rbp - 448]
+    mov [r9 + r14 * 4], eax
+    lea r9, [rbp - 352]
+    mov dword [r9 + r14 * 4], 0
+    add [rbp - 76], eax
+    inc dword [rbp - 80]
+
+.cls_next:
+    inc r14d
+    jmp .cls_loop
+
+.cls_done:
+    ; Compute net_w = row_w - (n_cells - 1) * gap
+    mov eax, [rbp - 40]
+    dec eax
+    imul eax, [rbp - 64]
+    mov ecx, [rbp - 56]
+    sub ecx, eax                ; net_w
+    cmp dword [rbp - 80], 0
+    je .all_equal               ; all cells were compact -> distribute evenly
+
+    ; rem_w = net_w - fixed_sum
+    sub ecx, [rbp - 72]
+    mov eax, [rbp - 80]
+    imul eax, 48
+    cmp ecx, eax
+    jl .all_equal               ; not enough room for fixed+flex -> distribute evenly
+    mov [rbp - 84], ecx         ; rem_w
+    mov r10d, ecx               ; remaining flex pixels
+    mov r11d, [rbp - 80]        ; flex cells left
+    xor r14d, r14d
+.dist_loop:
+    cmp r14d, [rbp - 40]
+    jge .assign_x
+    lea r9, [rbp - 448]
+    mov eax, [r9 + r14 * 4]
+    test eax, eax
+    jz .dist_next
+    dec r11d
+    jz .dist_last
+    imul eax, [rbp - 84]
+    xor edx, edx
+    div dword [rbp - 76]
+    cmp eax, 48
+    jge .dist_store
+    mov eax, 48
+    jmp .dist_store
+.dist_last:
+    mov eax, r10d
+    cmp eax, 48
+    jge .dist_store
+    mov eax, 48
+.dist_store:
+    lea r9, [rbp - 352]
+    mov [r9 + r14 * 4], eax
+    sub r10d, eax
+.dist_next:
+    inc r14d
+    jmp .dist_loop
+
+.all_equal:
+    mov eax, [rbp - 40]
+    dec eax
+    imul eax, [rbp - 64]
+    mov ecx, [rbp - 56]
+    sub ecx, eax
+    mov eax, ecx
+    xor edx, edx
+    div dword [rbp - 40]
+    cmp eax, 24
+    jge .eq_ok
+    mov eax, 24
+.eq_ok:
+    xor r14d, r14d
+    lea r9, [rbp - 352]
+.eq_loop:
+    cmp r14d, [rbp - 40]
+    jge .assign_x
+    mov [r9 + r14 * 4], eax
+    inc r14d
+    jmp .eq_loop
+
+.assign_x:
+    mov r10d, [rbp - 48]        ; cur_x = row_left
+    xor r14d, r14d
+    lea r8, [rbp - 400]         ; col_x
+    lea r9, [rbp - 352]         ; col_w
+.ax_loop:
+    cmp r14d, [rbp - 40]
+    jge .layout_cells
+    mov [r8 + r14 * 4], r10d
+    add r10d, [r9 + r14 * 4]
+    add r10d, [rbp - 64]
+    inc r14d
+    jmp .ax_loop
+
+.layout_cells:
+    ; Save inheritable context once before laying out cells
+    lea rdi, [rbp - 504]
+    lea rsi, [rbx + LCTX_LEFT_X]
+    mov edx, 48
+    call mem_copy
+    mov eax, [rbx + LCTX_IN_CODE]
+    mov [rbp - 456], eax
+
+    xor r14d, r14d              ; k = 0
+.cell_loop:
+    cmp r14d, [rbp - 40]
+    jge .cells_done
+
+    ; Restore clean row inheritable context before each cell
+    lea rdi, [rbx + LCTX_LEFT_X]
+    lea rsi, [rbp - 504]
+    mov edx, 48
+    call mem_copy
+    mov eax, [rbp - 456]
+    mov [rbx + LCTX_IN_CODE], eax
+
+    ; Set cell horizontal bounds and reset Y to row_y
+    lea r8, [rbp - 400]
+    mov eax, [r8 + r14 * 4]     ; cx
+    lea r9, [rbp - 352]
+    mov ecx, [r9 + r14 * 4]     ; cw
+    add ecx, eax                ; cr = cx + cw
+    cmp ecx, [rbp - 52]
+    jle .cr_ok
+    mov ecx, [rbp - 52]
+.cr_ok:
+    mov [rbx + LCTX_LEFT_X], eax
+    mov [rbx + LCTX_RIGHT_X], ecx
+    mov [rbx + LCTX_CUR_X], eax
+    mov [rbx + LCTX_LINE_MAX_X], eax
+    mov edx, [rbp - 44]
+    mov [rbx + LCTX_CUR_Y], edx
+    mov dword [rbx + LCTX_LINE_H], 0
+    mov r10, [rbx + LCTX_LAY]
+    mov eax, [r10 + LAY_ITEM_COUNT]
+    mov [rbx + LCTX_LINE_START_I], eax
+    mov eax, [r10 + LAY_HIT_COUNT]
+    mov [rbx + LCTX_LINE_START_H], eax
+
+    ; Apply cell style (align, th bold, fg, weight)
+    lea r8, [rbp - 160]
+    mov eax, [r8 + r14 * 4]     ; cell_node_idx
+    shl rax, 7
+    add rax, [rbx + LCTX_NODES] ; cell DomNode*
+    movzx ecx, byte [rax + NODE_STYLE_ALIGN]
+    mov [rbx + LCTX_ALIGN], ecx
+    cmp dword [rax + NODE_TAG_ID], TAG_TH
+    jne .c_wt
+    mov dword [rbx + LCTX_BOLD], 1
+.c_wt:
+    cmp byte [rax + NODE_STYLE_WEIGHT], 0
+    je .c_fg
+    mov dword [rbx + LCTX_BOLD], 1
+.c_fg:
+    test byte [rax + NODE_STYLE_FLAGS], SFLAG_HAS_FG
+    jz .c_walk
+    mov ecx, [rax + NODE_STYLE_FG]
+    mov [rbx + LCTX_FG], ecx
+
+.c_walk:
+    mov r15d, [rax + NODE_FIRST_CHILD]
+.c_ch:
+    test r15d, r15d
+    js .c_done
+    mov edi, r15d
+    call lay_walk_node
+    movsxd rax, r15d
+    shl rax, 7
+    add rax, [rbx + LCTX_NODES]
+    mov r15d, [rax + NODE_NEXT_SIBLING]
+    jmp .c_ch
+
+.c_done:
+    xor edi, edi
+    call lay_flush_line
+    mov eax, [rbx + LCTX_CUR_Y]
+    cmp eax, [rbp - 60]
+    jle .c_next
+    mov [rbp - 60], eax
+.c_next:
+    inc r14d
+    jmp .cell_loop
+
+.cells_done:
+    ; Restore row context and advance cur_y to max_y
+    lea rdi, [rbx + LCTX_LEFT_X]
+    lea rsi, [rbp - 504]
+    mov edx, 48
+    call mem_copy
+    mov eax, [rbp - 456]
+    mov [rbx + LCTX_IN_CODE], eax
+
+    mov eax, [rbp - 48]
+    mov [rbx + LCTX_LEFT_X], eax
+    mov [rbx + LCTX_CUR_X], eax
+    mov [rbx + LCTX_LINE_MAX_X], eax
+    mov eax, [rbp - 52]
+    mov [rbx + LCTX_RIGHT_X], eax
+    mov eax, [rbp - 60]
+    mov [rbx + LCTX_CUR_Y], eax
+    mov dword [rbx + LCTX_LINE_H], 0
+    mov rax, [rbx + LCTX_LAY]
+    mov ecx, [rax + LAY_ITEM_COUNT]
+    mov [rbx + LCTX_LINE_START_I], ecx
+    mov ecx, [rax + LAY_HIT_COUNT]
+    mov [rbx + LCTX_LINE_START_H], ecx
+
+    mov eax, 1
+    jmp .ret
+
+.fallback:
+    xor eax, eax
+.ret:
+    add rsp, 512
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    ret
+
+; ============================================================================
 ; Internal helper: lay_shift_range(rbx=ctx, edi=istart, esi=iend, edx=hstart, ecx=hend, r8d=dx, r9d=dy)
 ; Shifts X/Y of all LayoutItems in [istart..iend) and HitRegions in [hstart..hend).
 ; ============================================================================
@@ -1604,6 +2259,8 @@ lay_walk_node:
     mov dword [rsp + 60], 0     ; is_block
     mov dword [rsp + 64], 0     ; m_bot
     mov dword [rsp + 68], 0     ; p_bot
+    mov dword [rsp + 108], 0    ; inline_mr
+    mov dword [rsp + 112], 0    ; is_tr_row
 
     ; Apply CSS computed style overrides from DomNode
     movzx eax, byte [r13 + NODE_STYLE_FLAGS]
@@ -1636,6 +2293,8 @@ lay_walk_node:
     je .tag_hr
     cmp r14d, TAG_IMG
     je .tag_img
+    cmp r14d, TAG_CANVAS
+    je .tag_canvas
     cmp r14d, TAG_INPUT
     je .tag_input
     cmp r14d, TAG_BUTTON
@@ -1681,9 +2340,13 @@ lay_walk_node:
     cmp r14d, TAG_P
     je .tag_p
 
-    ; Check if generic block element (keep <span> inline for inline-block button wrappers)
+    ; Check if generic block or inline element (respect CSS display: inline / inline-block!)
     cmp r14d, TAG_SPAN
-    je .walk_children
+    je .inline_walk
+    cmp byte [r13 + NODE_STYLE_DISPLAY], DISPLAY_INLINE
+    je .inline_walk
+    cmp byte [r13 + NODE_STYLE_DISPLAY], DISPLAY_INLINE_BLOCK
+    je .inline_walk
     cmp byte [r13 + NODE_STYLE_DISPLAY], DISPLAY_BLOCK
     je .generic_block
     cmp r14d, TAG_DIV
@@ -1705,7 +2368,7 @@ lay_walk_node:
     cmp r14d, TAG_BODY
     je .generic_block
     ; Otherwise inline (span, code, i, label, unknown...)
-    jmp .walk_children
+    jmp .inline_walk
 
     ; --- <br> ---
 .tag_br:
@@ -1752,17 +2415,41 @@ lay_walk_node:
 .a_fg_ok:
     mov dword [rbx + LCTX_UNDERLINE], 1
     mov [rbx + LCTX_LINK_NODE], r12d
-    jmp .walk_children
+    ; Prevent adjacent <a><a> siblings with zero gap from mashing together
+    mov eax, [rbx + LCTX_CUR_X]
+    cmp eax, [rbx + LCTX_LEFT_X]
+    jle .inline_walk
+    mov ecx, [r13 + NODE_STYLE_M_LEFT]
+    add ecx, [r13 + NODE_STYLE_P_LEFT]
+    test ecx, ecx
+    jg .inline_walk
+    mov rdx, [rbx + LCTX_LAY]
+    mov ecx, [rdx + LAY_HIT_COUNT]
+    cmp ecx, [rbx + LCTX_LINE_START_H]
+    jle .inline_walk
+    dec ecx
+    shl rcx, 5
+    add rcx, [rdx + LAY_HITS_PTR]
+    cmp dword [rcx + HIT_KIND], HKIND_LINK
+    jne .inline_walk
+    cmp [rcx + HIT_NODE_IDX], r12d
+    je .inline_walk
+    mov esi, [rcx + HIT_X]
+    add esi, [rcx + HIT_W]
+    cmp esi, eax
+    jne .inline_walk
+    add dword [rbx + LCTX_CUR_X], 8
+    jmp .inline_walk
 
     ; --- <b>, <strong> ---
 .tag_b:
     mov dword [rbx + LCTX_BOLD], 1
-    jmp .walk_children
+    jmp .inline_walk
 
     ; --- <code> ---
 .tag_code:
     mov dword [rbx + LCTX_IN_CODE], 1
-    jmp .walk_children
+    jmp .inline_walk
 
     ; --- CSS Flexbox Container (display: flex) ---
 .tag_flex:
@@ -1944,6 +2631,12 @@ lay_walk_node:
 
     ; --- <li> ---
 .tag_li:
+    ; Respect CSS display: inline / inline-block on <li> (horizontal nav bars)
+    movzx eax, byte [r13 + NODE_STYLE_DISPLAY]
+    cmp eax, DISPLAY_INLINE
+    je .li_inline
+    cmp eax, DISPLAY_INLINE_BLOCK
+    je .li_inline
     xor edi, edi
     call lay_flush_line
     mov dword [rsp + 60], 1
@@ -1956,6 +2649,16 @@ lay_walk_node:
     mov edx, r12d
     call lay_emit_text_slice
     jmp .walk_children
+.li_inline:
+    mov eax, [rbx + LCTX_CUR_X]
+    cmp eax, [rbx + LCTX_LEFT_X]
+    jle .inline_walk
+    mov ecx, [r13 + NODE_STYLE_M_LEFT]
+    add ecx, [r13 + NODE_STYLE_P_LEFT]
+    test ecx, ecx
+    jg .inline_walk
+    add dword [rbx + LCTX_CUR_X], 8
+    jmp .inline_walk
 .li_ordered:
     mov eax, [rbx + LCTX_LIST_NUM]
     ; Increment parent's list_num on saved stack copy too!
@@ -2137,7 +2840,8 @@ lay_walk_node:
     call lay_tr_has_nested_table
     test eax, eax
     jnz .check_box_bg
-    ; Content row: check optional row bg, then walk cells inline horizontally!
+    ; Content row: emit optional row bg/padding, then lay out cells side-by-side!
+    mov dword [rsp + 112], 1    ; is_tr_row = 1
     jmp .check_box_bg
 
     ; --- <td> / <th> ---
@@ -2336,6 +3040,144 @@ lay_walk_node:
     mov esi, [rsp + 80]
     mov edx, r12d
     call lay_flow_text
+    jmp .restore_ctx
+
+    ; --- <canvas> ---
+.tag_canvas:
+    ; Default dimensions: 300 x 150
+    mov dword [rsp + 116], 300  ; cw
+    mov dword [rsp + 120], 150  ; ch
+    mov rdi, rbx
+    mov esi, r12d
+    lea rdx, [rel str_width]
+    mov ecx, 5
+    lea r8, [rsp + 72]
+    lea r9, [rsp + 80]
+    call lay_get_attr
+    test eax, eax
+    jz .cv_attr_h
+    mov rdi, [rsp + 72]
+    mov esi, [rsp + 80]
+    lea rdx, [rsp + 96]
+    call dec_to_i64
+    mov rax, [rsp + 96]
+    cmp rax, 1
+    jl .cv_attr_h
+    cmp rax, 2048
+    jg .cv_attr_h
+    mov [rsp + 116], eax
+.cv_attr_h:
+    mov rdi, rbx
+    mov esi, r12d
+    lea rdx, [rel str_height]
+    mov ecx, 6
+    lea r8, [rsp + 72]
+    lea r9, [rsp + 80]
+    call lay_get_attr
+    test eax, eax
+    jz .cv_lookup
+    mov rdi, [rsp + 72]
+    mov esi, [rsp + 80]
+    lea rdx, [rsp + 96]
+    call dec_to_i64
+    mov rax, [rsp + 96]
+    cmp rax, 1
+    jl .cv_lookup
+    cmp rax, 2048
+    jg .cv_lookup
+    mov [rsp + 120], eax
+.cv_lookup:
+    movsxd rdi, r12d
+    call canvas_find_by_node
+    test rax, rax
+    jns .cv_got_id
+    movsxd rdi, r12d
+    mov esi, [rsp + 116]
+    mov edx, [rsp + 120]
+    call canvas_create
+    test rax, rax
+    js .restore_ctx
+.cv_got_id:
+    mov r15d, eax               ; canvas_id
+    ; Query live canvas dimensions (in case JS created/resized it)
+    mov qword [rsp + 72], 0
+    mov dword [rsp + 80], 0
+    mov dword [rsp + 84], 0
+    movsxd rdi, r15d
+    lea rsi, [rsp + 72]
+    lea rdx, [rsp + 80]
+    lea rcx, [rsp + 84]
+    call canvas_get_info
+    test rax, rax
+    js .cv_dims_ok
+    cmp dword [rsp + 80], 0
+    jle .cv_dims_ok
+    cmp dword [rsp + 84], 0
+    jle .cv_dims_ok
+    mov eax, [rsp + 80]
+    mov [rsp + 116], eax
+    mov eax, [rsp + 84]
+    mov [rsp + 120], eax
+.cv_dims_ok:
+    mov r8d, [rsp + 116]        ; disp_w
+    mov r9d, [rsp + 120]        ; disp_h
+    ; Clamp disp_w to available viewport width preserving aspect ratio
+    mov ecx, [rbx + LCTX_RIGHT_X]
+    sub ecx, [rbx + LCTX_LEFT_X]
+    cmp r8d, ecx
+    jle .cv_fit_line
+    mov eax, r9d
+    imul eax, ecx
+    xor edx, edx
+    div r8d
+    test eax, eax
+    jnz .cv_cl_nz
+    mov eax, 1
+.cv_cl_nz:
+    mov r8d, ecx
+    mov r9d, eax
+.cv_fit_line:
+    mov eax, [rbx + LCTX_CUR_X]
+    cmp eax, [rbx + LCTX_LEFT_X]
+    jle .cv_emit
+    add eax, r8d
+    cmp eax, [rbx + LCTX_RIGHT_X]
+    jle .cv_emit
+    push r8
+    push r9
+    xor edi, edi
+    call lay_flush_line
+    pop r9
+    pop r8
+.cv_emit:
+    push r8
+    push r9
+    call lay_alloc_item
+    pop r9
+    pop r8
+    test rax, rax
+    jz .restore_ctx
+    mov dword [rax + LITEM_KIND], LKIND_CANVAS
+    mov esi, [rbx + LCTX_CUR_X]
+    mov edx, [rbx + LCTX_CUR_Y]
+    mov [rax + LITEM_X], esi
+    mov [rax + LITEM_Y], edx
+    mov [rax + LITEM_W], r8d
+    mov [rax + LITEM_H], r9d
+    mov [rax + LITEM_LEN], r15d     ; canvas_id
+    mov [rax + LITEM_NODE_IDX], r12d
+    mov eax, [rbx + LCTX_CUR_X]
+    add eax, r8d
+    cmp eax, [rbx + LCTX_LINE_MAX_X]
+    jle .cv_cx
+    mov [rbx + LCTX_LINE_MAX_X], eax
+.cv_cx:
+    add eax, 4
+    mov [rbx + LCTX_CUR_X], eax
+    lea eax, [r9d + 4]
+    cmp eax, [rbx + LCTX_LINE_H]
+    jle .restore_ctx
+    mov [rbx + LCTX_LINE_H], eax
     jmp .restore_ctx
 
     ; --- <input> ---
@@ -2778,9 +3620,44 @@ lay_walk_node:
     mov [rbx + LCTX_LINE_MAX_X], eax
 
     ; ------------------------------------------------------------------------
-    ; Walk all child nodes
+    ; Inline Horizontal Margin/Padding Helper (<a>, <b>, <span>, inline divs)
+    ; ------------------------------------------------------------------------
+.inline_walk:
+    mov eax, [r13 + NODE_STYLE_M_LEFT]
+    add eax, [r13 + NODE_STYLE_P_LEFT]
+    test eax, eax
+    jle .iw_mr
+    cmp eax, 64
+    jle .iw_ml_ok
+    mov eax, 64
+.iw_ml_ok:
+    mov ecx, [rbx + LCTX_CUR_X]
+    add ecx, eax
+    cmp ecx, [rbx + LCTX_RIGHT_X]
+    jge .iw_mr
+    mov [rbx + LCTX_CUR_X], ecx
+.iw_mr:
+    mov eax, [r13 + NODE_STYLE_M_RIGHT]
+    add eax, [r13 + NODE_STYLE_P_RIGHT]
+    test eax, eax
+    jle .walk_children
+    cmp eax, 64
+    jle .iw_mr_ok
+    mov eax, 64
+.iw_mr_ok:
+    mov [rsp + 108], eax
+
+    ; ------------------------------------------------------------------------
+    ; Walk all child nodes (or horizontal <tr> column layout)
     ; ------------------------------------------------------------------------
 .walk_children:
+    cmp dword [rsp + 112], 0
+    je .wc_normal
+    mov edi, r12d
+    call lay_layout_tr_row
+    test eax, eax
+    jnz .after_children
+.wc_normal:
     mov r15d, [r13 + NODE_FIRST_CHILD]
 .ch_loop:
     test r15d, r15d
@@ -2795,7 +3672,20 @@ lay_walk_node:
 
 .after_children:
     cmp dword [rsp + 60], 0     ; is_block?
-    je .restore_ctx
+    jne .ac_block
+    ; Apply trailing inline margin-right + padding-right
+    mov eax, [rsp + 108]
+    test eax, eax
+    jle .restore_ctx
+    mov ecx, [rbx + LCTX_CUR_X]
+    cmp ecx, [rbx + LCTX_LEFT_X]
+    jle .restore_ctx
+    add ecx, eax
+    cmp ecx, [rbx + LCTX_RIGHT_X]
+    jg .restore_ctx
+    mov [rbx + LCTX_CUR_X], ecx
+    jmp .restore_ctx
+.ac_block:
     xor edi, edi
     call lay_flush_line
     mov eax, [rsp + 68]         ; p_bot
@@ -3295,6 +4185,8 @@ layout_paint:
     je .paint_text
     cmp eax, LKIND_IMAGE
     je .paint_image
+    cmp eax, LKIND_CANVAS
+    je .paint_canvas
     cmp eax, LKIND_INPUT
     je .paint_input
     cmp eax, LKIND_BUTTON
@@ -3391,6 +4283,43 @@ layout_paint:
     push rax                    ; [rsp+8] = src_w
     call fb_blit_image_scaled
     add rsp, 16
+    jmp .next_item
+
+.paint_canvas:
+    push rcx                    ; [rsp+24] = LayoutItem*
+    push rdx                    ; [rsp+16] = screen_y
+    sub rsp, 16                 ; [rsp+0]=pixels, [rsp+8]=cw, [rsp+12]=ch (16-byte aligned!)
+    mov qword [rsp], 0
+    mov dword [rsp + 8], 0
+    mov dword [rsp + 12], 0
+    movsxd rdi, dword [rcx + LITEM_LEN]
+    lea rsi, [rsp]
+    lea rdx, [rsp + 8]
+    lea rcx, [rsp + 12]
+    call canvas_get_info
+    test rax, rax
+    js .pc_done
+    mov r9, [rsp]
+    test r9, r9
+    jz .pc_done
+    mov r10d, [rsp + 8]
+    mov r11d, [rsp + 12]
+    test r10d, r10d
+    jle .pc_done
+    test r11d, r11d
+    jle .pc_done
+    mov rcx, [rsp + 24]
+    mov edx, [rsp + 16]
+    mov rdi, r12
+    mov esi, [rcx + LITEM_X]
+    mov r8d, [rcx + LITEM_H]
+    mov ecx, [rcx + LITEM_W]
+    push r11                    ; [rsp+16] = src_h
+    push r10                    ; [rsp+8]  = src_w
+    call fb_blit_image_scaled
+    add rsp, 16
+.pc_done:
+    add rsp, 32
     jmp .next_item
 
 .paint_input:

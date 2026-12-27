@@ -60,6 +60,7 @@ tname_button:     db "button", 0
 tname_label:      db "label", 0
 tname_center:     db "center", 0
 tname_link:       db "link", 0
+tname_canvas:     db "canvas", 0
 tname_unknown:    db "unknown", 0
 
 ; Tag aliases
@@ -118,13 +119,13 @@ rep_gt:           db ">", 0
 rep_quot:         db '"', 0
 rep_apos:         db "'", 0
 rep_sp:           db " ", 0
-rep_mdash:        db "--", 0
-rep_ndash:        db "-", 0
-rep_copy:         db "(c)", 0
-rep_raquo:        db ">>", 0
-rep_laquo:        db "<<", 0
-rep_bull:         db "*", 0
-rep_middot:       db ".", 0
+rep_mdash:        db 0x97, 0
+rep_ndash:        db 0x96, 0
+rep_copy:         db 0xA9, 0
+rep_raquo:        db 0xBB, 0
+rep_laquo:        db 0xAB, 0
+rep_bull:         db 0x95, 0
+rep_middot:       db 0xB7, 0
 rep_hellip:       db "...", 0
 
 align 8
@@ -135,7 +136,8 @@ tag_name_table:
     dq tname_nav, tname_footer, tname_a, tname_ul, tname_ol, tname_li, tname_pre
     dq tname_code, tname_blockquote, tname_b, tname_i, tname_hr, tname_br
     dq tname_table, tname_tr, tname_th, tname_td, tname_img, tname_span
-    dq tname_form, tname_input, tname_button, tname_label, tname_center, tname_link, tname_unknown
+    dq tname_form, tname_input, tname_button, tname_label, tname_center, tname_link
+    dq tname_canvas, tname_unknown
 
 tag_name_lens:
     db 0, 4, 4, 5, 5, 6
@@ -144,7 +146,8 @@ tag_name_lens:
     db 3, 6, 1, 2, 2, 2, 3
     db 4, 10, 1, 1, 2, 2
     db 5, 2, 2, 2, 3, 4
-    db 4, 5, 6, 5, 6, 4, 7
+    db 4, 5, 6, 5, 6, 4
+    db 6, 7
 
 align 8
 void_extra_ptrs:
@@ -170,15 +173,15 @@ entity_table:
     dq ent_nbsp,   rep_sp
     db 4, 1, 0,0,0,0,0,0
     dq ent_mdash,  rep_mdash
-    db 5, 2, 0,0,0,0,0,0
+    db 5, 1, 0,0,0,0,0,0
     dq ent_ndash,  rep_ndash
     db 5, 1, 0,0,0,0,0,0
     dq ent_copy,   rep_copy
-    db 4, 3, 0,0,0,0,0,0
+    db 4, 1, 0,0,0,0,0,0
     dq ent_raquo,  rep_raquo
-    db 5, 2, 0,0,0,0,0,0
+    db 5, 1, 0,0,0,0,0,0
     dq ent_laquo,  rep_laquo
-    db 5, 2, 0,0,0,0,0,0
+    db 5, 1, 0,0,0,0,0,0
     dq ent_bull,   rep_bull
     db 4, 1, 0,0,0,0,0,0
     dq ent_middot, rep_middot
@@ -195,6 +198,38 @@ entity_table:
     db 5, 1, 0,0,0,0,0,0
 %define ENTITY_COUNT 18
 
+; Compact case-sensitive Latin-1 named entity tables
+l1_suf_grave:     db "grave"
+l1_suf_acute:     db "acute"
+l1_suf_circ:      db "circ"
+l1_suf_tilde:     db "tilde"
+l1_suf_uml:       db "uml"
+l1_suf_ring:      db "ring"
+l1_suf_cedil:     db "cedil"
+l1_suf_slash:     db "slash"
+
+; Packed special Latin-1 entities: db len, name_bytes..., out_byte (0 = end)
+l1_special_ents:
+    db 5, "szlig", 0xDF
+    db 5, "AElig", 0xC6
+    db 5, "aelig", 0xE6
+    db 3, "reg",   0xAE
+    db 3, "deg",   0xB0
+    db 6, "plusmn",0xB1
+    db 5, "times", 0xD7
+    db 6, "divide",0xF7
+    db 4, "euro",  0x80
+    db 5, "pound", 0xA3
+    db 3, "yen",   0xA5
+    db 4, "sect",  0xA7
+    db 5, "micro", 0xB5
+    db 4, "cent",  0xA2
+    db 4, "para",  0xB6
+    db 5, "iexcl", 0xA1
+    db 6, "iquest",0xBF
+    db 3, "shy",   0x01         ; consume without emitting
+    db 0
+
 section .text
 
 global dom_init, dom_reset, dom_free
@@ -204,6 +239,7 @@ global dom_get_by_id, dom_query_selector, dom_query_selector_all, dom_node_match
 global dom_get_text_content, dom_set_text_content
 global dom_set_inner_html, dom_get_outer_html
 global dom_tag_name, dom_tag_from_name
+global dom_create_node, dom_create_element, dom_append_child, dom_remove_child
 
 ; ============================================================================
 ; dom_init(rdi=doc_ptr) -> rax = 0 ok, -1 err
@@ -372,11 +408,11 @@ dom_tag_from_name:
     mov r12, rdi
     mov r13, rsi
 
-    ; Loop TAG_HTML (1) .. TAG_LINK (43)
+    ; Loop TAG_HTML (1) .. TAG_CANVAS (44)
     mov ebx, 1
     lea r14, [rel tag_name_table]
 .loop:
-    cmp ebx, TAG_LINK
+    cmp ebx, TAG_CANVAS
     ja .check_aliases
     lea rax, [rel tag_name_lens]
     movzx ecx, byte [rax + rbx]
@@ -556,7 +592,8 @@ dom_alloc_node:
 
 ; ============================================================================
 ; Internal: emit_codepoint(eax=cp, rdi=dst, rcx=out_pos, r8=out_cap) -> rcx=new_pos
-; Maps ASCII + common Unicode punctuation to clean ASCII; skips unmapped >= 128.
+; Emits ASCII, Latin-1 Supplement (0xA1..0xFF direct), and CP1252 punctuation
+; (en-dash=0x96, em-dash=0x97, bullet=0x95, euro=0x80).
 ; ============================================================================
 emit_codepoint:
     cmp eax, 126
@@ -579,16 +616,15 @@ emit_codepoint:
 .unicode:
     cmp eax, 0xA0
     je .sp
-    cmp eax, 0xA9
-    je .copy
-    cmp eax, 0xAB
-    je .laquo
-    cmp eax, 0xBB
-    je .raquo
-    cmp eax, 0xB7
-    je .dot
+    cmp eax, 0xAD               ; soft hyphen: skip cleanly
+    je .ret
+    cmp eax, 0xA1
+    jb .chk_high
+    cmp eax, 0xFF
+    jbe .emit1                  ; direct Latin-1 Supplement byte (0xA1..0xFF)
+.chk_high:
     cmp eax, 0x2013
-    je .dash
+    je .ndash
     cmp eax, 0x2014
     je .mdash
     cmp eax, 0x2018
@@ -600,18 +636,26 @@ emit_codepoint:
     cmp eax, 0x201D
     je .dquote
     cmp eax, 0x2022
-    je .star
+    je .bullet
     cmp eax, 0x2026
     je .ellip
+    cmp eax, 0x20AC
+    je .euro
     ret
 .sp:
     mov al, ' '
     jmp .emit1
-.dot:
-    mov al, '.'
+.ndash:
+    mov al, 0x96
     jmp .emit1
-.dash:
-    mov al, '-'
+.mdash:
+    mov al, 0x97
+    jmp .emit1
+.bullet:
+    mov al, 0x95
+    jmp .emit1
+.euro:
+    mov al, 0x80
     jmp .emit1
 .squote:
     mov al, "'"
@@ -619,39 +663,6 @@ emit_codepoint:
 .dquote:
     mov al, '"'
     jmp .emit1
-.star:
-    mov al, '*'
-    jmp .emit1
-.mdash:
-    lea rdx, [rcx + 2]
-    cmp rdx, r8
-    ja .ret
-    mov word [rdi + rcx], "--"
-    add rcx, 2
-    ret
-.laquo:
-    lea rdx, [rcx + 2]
-    cmp rdx, r8
-    ja .ret
-    mov word [rdi + rcx], "<<"
-    add rcx, 2
-    ret
-.raquo:
-    lea rdx, [rcx + 2]
-    cmp rdx, r8
-    ja .ret
-    mov word [rdi + rcx], ">>"
-    add rcx, 2
-    ret
-.copy:
-    lea rdx, [rcx + 3]
-    cmp rdx, r8
-    ja .ret
-    mov byte [rdi + rcx], '('
-    mov byte [rdi + rcx + 1], 'c'
-    mov byte [rdi + rcx + 2], ')'
-    add rcx, 3
-    ret
 .ellip:
     lea rdx, [rcx + 3]
     cmp rdx, r8
@@ -661,6 +672,280 @@ emit_codepoint:
     mov byte [rdi + rcx + 2], '.'
     add rcx, 3
 .ret:
+    ret
+
+; ============================================================================
+; Internal: decode_latin1_entity(rdi=body_ptr, rsi=body_len) -> eax = byte or 0
+; Case-sensitive lookup for Latin-1 named HTML entities (&aacute;..&uuml;,
+; &Aacute;..&Uuml;, &ntilde;, &ccedil;, &szlig;, &deg;, &euro;, etc.).
+; Returns 0x01 for &shy; (consume silently), 0 if unrecognized.
+; ============================================================================
+decode_latin1_entity:
+    push rbx
+    push r12
+    push r13
+    mov r12, rdi
+    mov r13, rsi
+
+    ; 1) Check compact special entity table
+    lea rbx, [rel l1_special_ents]
+.sp_loop:
+    movzx eax, byte [rbx]
+    test eax, eax
+    jz .chk_accented
+    cmp rax, r13
+    jne .sp_next
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rbx + 1]
+    mov rcx, rax
+    call str_eq
+    test eax, eax
+    jz .sp_next
+    movzx ecx, byte [rbx]
+    movzx eax, byte [rbx + rcx + 1]
+    jmp .done
+.sp_next:
+    movzx eax, byte [rbx]
+    lea rbx, [rbx + rax + 2]
+    jmp .sp_loop
+
+.chk_accented:
+    ; Accented letters have length 4..6: [letter] + suffix
+    cmp r13, 4
+    jb .none
+    cmp r13, 6
+    ja .none
+    movzx ebx, byte [r12]       ; first char (case-sensitive!)
+    xor edx, edx                ; upper_sub = 0 for lowercase, 0x20 for uppercase
+    cmp bl, 'A'
+    jb .none
+    cmp bl, 'Z'
+    ja .chk_lower
+    or bl, 32                   ; normalize to lowercase letter
+    mov edx, 0x20
+    jmp .match_suf
+.chk_lower:
+    cmp bl, 'a'
+    jb .none
+    cmp bl, 'z'
+    ja .none
+
+.match_suf:
+    push rdx                    ; save upper_sub
+    lea rdi, [r12 + 1]
+    lea rsi, [r13 - 1]
+
+    cmp rsi, 5
+    je .len5
+    cmp rsi, 4
+    je .len4
+    ; len == 3: "uml"
+    lea rdx, [rel l1_suf_uml]
+    mov ecx, 3
+    call str_eq
+    pop rdx
+    test eax, eax
+    jz .none
+    cmp bl, 'a'
+    je .u_a
+    cmp bl, 'e'
+    je .u_e
+    cmp bl, 'i'
+    je .u_i
+    cmp bl, 'o'
+    je .u_o
+    cmp bl, 'u'
+    je .u_u
+    cmp bl, 'y'
+    jne .none
+    test edx, edx
+    jnz .none                   ; no uppercase Y-umlaut in Latin-1
+    mov eax, 0xFF
+    jmp .done
+.u_a: mov eax, 0xE4
+    jmp .apply_case
+.u_e: mov eax, 0xEB
+    jmp .apply_case
+.u_i: mov eax, 0xEF
+    jmp .apply_case
+.u_o: mov eax, 0xF6
+    jmp .apply_case
+.u_u: mov eax, 0xFC
+    jmp .apply_case
+
+.len4:
+    ; "circ" or "ring"
+    push rdi
+    lea rdx, [rel l1_suf_circ]
+    mov ecx, 4
+    call str_eq
+    pop rdi
+    test eax, eax
+    jnz .is_circ
+    lea rdx, [rel l1_suf_ring]
+    mov esi, 4
+    mov ecx, 4
+    call str_eq
+    pop rdx
+    test eax, eax
+    jz .none
+    cmp bl, 'a'
+    jne .none
+    mov eax, 0xE5
+    jmp .apply_case
+.is_circ:
+    pop rdx
+    cmp bl, 'a'
+    je .c_a
+    cmp bl, 'e'
+    je .c_e
+    cmp bl, 'i'
+    je .c_i
+    cmp bl, 'o'
+    je .c_o
+    cmp bl, 'u'
+    je .c_u
+    jmp .none
+.c_a: mov eax, 0xE2
+    jmp .apply_case
+.c_e: mov eax, 0xEA
+    jmp .apply_case
+.c_i: mov eax, 0xEE
+    jmp .apply_case
+.c_o: mov eax, 0xF4
+    jmp .apply_case
+.c_u: mov eax, 0xFB
+    jmp .apply_case
+
+.len5:
+    ; "grave", "acute", "tilde", "cedil", "slash"
+    push rdi
+    lea rdx, [rel l1_suf_acute]
+    mov ecx, 5
+    call str_eq
+    pop rdi
+    test eax, eax
+    jnz .is_acute
+    push rdi
+    mov esi, 5
+    lea rdx, [rel l1_suf_grave]
+    mov ecx, 5
+    call str_eq
+    pop rdi
+    test eax, eax
+    jnz .is_grave
+    push rdi
+    mov esi, 5
+    lea rdx, [rel l1_suf_tilde]
+    mov ecx, 5
+    call str_eq
+    pop rdi
+    test eax, eax
+    jnz .is_tilde
+    push rdi
+    mov esi, 5
+    lea rdx, [rel l1_suf_cedil]
+    mov ecx, 5
+    call str_eq
+    pop rdi
+    test eax, eax
+    jnz .is_cedil
+    mov esi, 5
+    lea rdx, [rel l1_suf_slash]
+    mov ecx, 5
+    call str_eq
+    pop rdx
+    test eax, eax
+    jz .none
+    cmp bl, 'o'
+    jne .none
+    mov eax, 0xF8
+    jmp .apply_case
+
+.is_cedil:
+    pop rdx
+    cmp bl, 'c'
+    jne .none
+    mov eax, 0xE7
+    jmp .apply_case
+
+.is_tilde:
+    pop rdx
+    cmp bl, 'a'
+    je .t_a
+    cmp bl, 'n'
+    je .t_n
+    cmp bl, 'o'
+    je .t_o
+    jmp .none
+.t_a: mov eax, 0xE3
+    jmp .apply_case
+.t_n: mov eax, 0xF1
+    jmp .apply_case
+.t_o: mov eax, 0xF5
+    jmp .apply_case
+
+.is_grave:
+    pop rdx
+    cmp bl, 'a'
+    je .g_a
+    cmp bl, 'e'
+    je .g_e
+    cmp bl, 'i'
+    je .g_i
+    cmp bl, 'o'
+    je .g_o
+    cmp bl, 'u'
+    je .g_u
+    jmp .none
+.g_a: mov eax, 0xE0
+    jmp .apply_case
+.g_e: mov eax, 0xE8
+    jmp .apply_case
+.g_i: mov eax, 0xEC
+    jmp .apply_case
+.g_o: mov eax, 0xF2
+    jmp .apply_case
+.g_u: mov eax, 0xF9
+    jmp .apply_case
+
+.is_acute:
+    pop rdx
+    cmp bl, 'a'
+    je .a_a
+    cmp bl, 'e'
+    je .a_e
+    cmp bl, 'i'
+    je .a_i
+    cmp bl, 'o'
+    je .a_o
+    cmp bl, 'u'
+    je .a_u
+    cmp bl, 'y'
+    je .a_y
+    jmp .none
+.a_a: mov eax, 0xE1
+    jmp .apply_case
+.a_e: mov eax, 0xE9
+    jmp .apply_case
+.a_i: mov eax, 0xED
+    jmp .apply_case
+.a_o: mov eax, 0xF3
+    jmp .apply_case
+.a_u: mov eax, 0xFA
+    jmp .apply_case
+.a_y: mov eax, 0xFD
+
+.apply_case:
+    sub eax, edx
+    jmp .done
+.none:
+    xor eax, eax
+.done:
+    pop r13
+    pop r12
+    pop rbx
     ret
 
 ; ============================================================================
@@ -923,7 +1208,25 @@ html_decode_arena:
     pop r9
     pop r8
     pop rcx
-    jmp .lit_amp
+    ; Try case-sensitive Latin-1 named entity decoder
+    push rcx
+    push r8
+    push r9
+    mov rdi, r11
+    mov rsi, r10
+    call decode_latin1_entity
+    pop r9
+    pop r8
+    pop rcx
+    test eax, eax
+    jz .lit_amp
+    cmp al, 1                   ; &shy;: consume without emitting
+    je .ent_done
+    cmp rcx, r8
+    jae .ent_done
+    mov [r14 + rcx], al
+    inc rcx
+    jmp .ent_done
 
 .num_entity:
     cmp r10, 2
@@ -2762,4 +3065,153 @@ dom_get_outer_html:
     ret
 .zero:
     xor eax, eax
+    ret
+
+; ============================================================================
+; dom_create_node(rdi=doc, esi=type, edx=tag_id) -> rax = node_idx or -1
+; Allocates a detached DOM node (parent = -1).
+; ============================================================================
+dom_create_node:
+    mov ecx, -1
+    jmp dom_alloc_node
+
+; ============================================================================
+; dom_create_element(rdi=doc, esi=tag_id) -> rax = node_idx or -1
+; Allocates a detached NODE_ELEMENT with the given tag_id.
+; ============================================================================
+dom_create_element:
+    mov edx, esi
+    mov esi, NODE_ELEMENT
+    mov ecx, -1
+    jmp dom_alloc_node
+
+; ============================================================================
+; dom_remove_child(rdi=doc, esi=parent_idx, edx=child_idx) -> rax = child_idx or -1
+; Unlinks child_idx from parent_idx's child list and marks DOC_DIRTY = 1.
+; ============================================================================
+dom_remove_child:
+    test esi, esi
+    js .err
+    test edx, edx
+    js .err
+    mov eax, [rdi + DOC_NODE_COUNT]
+    cmp esi, eax
+    jae .err
+    cmp edx, eax
+    jae .err
+
+    mov r8, [rdi + DOC_NODES_PTR]
+    movsxd r9, esi
+    shl r9, 7
+    lea r9, [r8 + r9]           ; parent DomNode*
+
+    mov r10d, -1                ; prev = -1
+    mov ecx, [r9 + NODE_FIRST_CHILD]
+.walk:
+    test ecx, ecx
+    js .err
+    cmp ecx, edx
+    je .found
+    mov r10d, ecx
+    movsxd rax, ecx
+    shl rax, 7
+    mov ecx, [r8 + rax + NODE_NEXT_SIBLING]
+    jmp .walk
+
+.found:
+    movsxd r11, edx
+    shl r11, 7
+    lea r11, [r8 + r11]         ; child DomNode*
+    mov eax, [r11 + NODE_NEXT_SIBLING]
+
+    test r10d, r10d
+    js .was_first
+    movsxd rcx, r10d
+    shl rcx, 7
+    mov [r8 + rcx + NODE_NEXT_SIBLING], eax
+    jmp .chk_last
+.was_first:
+    mov [r9 + NODE_FIRST_CHILD], eax
+.chk_last:
+    cmp [r9 + NODE_LAST_CHILD], edx
+    jne .detach
+    mov [r9 + NODE_LAST_CHILD], r10d
+.detach:
+    mov dword [r11 + NODE_PARENT], -1
+    mov dword [r11 + NODE_NEXT_SIBLING], -1
+    mov dword [rdi + DOC_DIRTY], 1
+    mov eax, edx
+    ret
+.err:
+    mov rax, -1
+    ret
+
+; ============================================================================
+; dom_append_child(rdi=doc, esi=parent_idx, edx=child_idx) -> rax = child_idx or -1
+; Appends child_idx to parent_idx (detaching from any previous parent first).
+; Marks DOC_DIRTY = 1.
+; ============================================================================
+dom_append_child:
+    test esi, esi
+    js .err
+    test edx, edx
+    js .err
+    cmp esi, edx
+    je .err
+    mov eax, [rdi + DOC_NODE_COUNT]
+    cmp esi, eax
+    jae .err
+    cmp edx, eax
+    jae .err
+
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi                ; doc
+    mov r12d, esi               ; parent_idx
+    mov r13d, edx               ; child_idx
+
+    ; If child already has a parent, detach from old parent first
+    mov r8, [rbx + DOC_NODES_PTR]
+    movsxd rcx, r13d
+    shl rcx, 7
+    mov esi, [r8 + rcx + NODE_PARENT]
+    test esi, esi
+    js .link
+    mov rdi, rbx
+    mov edx, r13d
+    call dom_remove_child
+
+.link:
+    mov r8, [rbx + DOC_NODES_PTR]
+    movsxd r9, r12d
+    shl r9, 7
+    lea r9, [r8 + r9]           ; parent DomNode*
+    movsxd r10, r13d
+    shl r10, 7
+    lea r10, [r8 + r10]         ; child DomNode*
+
+    mov [r10 + NODE_PARENT], r12d
+    mov dword [r10 + NODE_NEXT_SIBLING], -1
+
+    mov eax, [r9 + NODE_LAST_CHILD]
+    test eax, eax
+    js .first
+    movsxd rcx, eax
+    shl rcx, 7
+    mov [r8 + rcx + NODE_NEXT_SIBLING], r13d
+    mov [r9 + NODE_LAST_CHILD], r13d
+    jmp .done
+.first:
+    mov [r9 + NODE_FIRST_CHILD], r13d
+    mov [r9 + NODE_LAST_CHILD], r13d
+.done:
+    mov dword [rbx + DOC_DIRTY], 1
+    mov eax, r13d
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.err:
+    mov rax, -1
     ret

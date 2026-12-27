@@ -182,7 +182,8 @@
 %define TAG_LABEL               41
 %define TAG_CENTER              42
 %define TAG_LINK                43
-%define TAG_UNKNOWN             44
+%define TAG_CANVAS              44
+%define TAG_UNKNOWN             45
 
 ; CSS Display & Alignment
 %define DISPLAY_NONE            0
@@ -348,6 +349,7 @@
 %define LKIND_INPUT             5
 %define LKIND_BUTTON            6
 %define LKIND_RECT_OUTLINE      7
+%define LKIND_CANVAS            8
 
 ; HitRegion (32 bytes each): clickable/focusable regions in doc coordinates
 %define HIT_KIND                0       ; dword: 1=LINK, 2=INPUT, 3=BUTTON, 4=CHROME_BACK, 5=CHROME_FWD, 6=CHROME_URL
@@ -469,6 +471,32 @@
 %define DTAB_ELEMENTS           0
 %define DTAB_NETWORK            1
 %define DTAB_CONSOLE            2
+%define DTAB_JIT                3
+
+; ============================================================================
+; Canvas 2D Struct (64 bytes, managed by src/render/canvas.asm)
+; ============================================================================
+%define MAX_CANVASES            8
+%define CANVAS_PIXELS           0       ; qword: mmap'd 32-bit BGRA pixels
+%define CANVAS_ALLOC_SIZE       8       ; qword
+%define CANVAS_WIDTH            16      ; dword
+%define CANVAS_HEIGHT           20      ; dword
+%define CANVAS_FILL_COL         24      ; dword (0xAARRGGBB)
+%define CANVAS_NODE_IDX         28      ; dword
+%define CANVAS_DIRTY            32      ; dword
+%define CANVAS_SIZE             64
+
+; ============================================================================
+; JIT Function Inspection Struct (64 bytes, returned by js_jit_get_entry)
+; ============================================================================
+%define JITINFO_NAME_PTR        0       ; qword
+%define JITINFO_NAME_LEN        8       ; dword
+%define JITINFO_CODE_SIZE       12      ; dword
+%define JITINFO_CODE_PTR        16      ; qword
+%define JITINFO_CALL_COUNT      24      ; qword
+%define JITINFO_LAST_US         32      ; qword
+%define JITINFO_PROT_FLAGS      40      ; dword (PROT_RX = 5)
+%define JITINFO_SIZE            64
 
 ; ============================================================================
 ; CDP Server State Struct (64 bytes)

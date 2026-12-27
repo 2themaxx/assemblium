@@ -57,8 +57,8 @@ out_flush:
     pop rbx
     ret
 
-; out_put_raw_ch(rdi=ctx, sil=ch)
-out_put_raw_ch:
+; out_emit_byte(rdi=ctx, sil=raw_byte): appends single raw byte without UTF-8 recoding
+out_emit_byte:
     mov rax, [rdi + OUT_POS]
     cmp rax, OUT_BUF_CAP
     jb .store
@@ -80,6 +80,75 @@ out_put_raw_ch:
 .is_nl:
     inc dword [rdi + OUT_NL_COUNT]
     mov dword [rdi + OUT_NEED_SP], 0
+    ret
+
+; out_put_raw_ch(rdi=ctx, sil=ch): encodes internal Latin-1/CP1252 bytes >= 0x80 to valid UTF-8
+out_put_raw_ch:
+    movzx eax, sil
+    cmp eax, 0x80
+    jb out_emit_byte
+    cmp eax, 0xA0
+    jae .utf8_latin1
+    ; Special CP1252 punctuation emitted by html.asm
+    cmp eax, 0x97               ; em-dash U+2014 -> E2 80 94
+    je .u_mdash
+    cmp eax, 0x96               ; en-dash U+2013 -> E2 80 93
+    je .u_ndash
+    cmp eax, 0x95               ; bullet  U+2022 -> E2 80 A2
+    je .u_bull
+    cmp eax, 0x80               ; euro    U+20AC -> E2 82 AC
+    je .u_euro
+    mov sil, ' '
+    jmp out_emit_byte
+.u_mdash:
+    mov edx, 0x9480E2
+    jmp .emit3
+.u_ndash:
+    mov edx, 0x9380E2
+    jmp .emit3
+.u_bull:
+    mov edx, 0xA280E2
+    jmp .emit3
+.u_euro:
+    mov edx, 0xAC82E2
+.emit3:
+    push rbx
+    push r12
+    mov rbx, rdi
+    mov r12d, edx
+    mov sil, r12b
+    call out_emit_byte
+    mov rdi, rbx
+    mov eax, r12d
+    shr eax, 8
+    mov sil, al
+    call out_emit_byte
+    mov rdi, rbx
+    mov eax, r12d
+    shr eax, 16
+    mov sil, al
+    call out_emit_byte
+    pop r12
+    pop rbx
+    ret
+.utf8_latin1:
+    ; U+00A0..U+00FF -> 2-byte UTF-8: [0xC0 | (b>>6), 0x80 | (b&0x3F)]
+    push rbx
+    push r12
+    mov rbx, rdi
+    mov r12d, eax
+    shr eax, 6
+    or eax, 0xC0
+    mov sil, al
+    call out_emit_byte
+    mov rdi, rbx
+    mov eax, r12d
+    and eax, 0x3F
+    or eax, 0x80
+    mov sil, al
+    call out_emit_byte
+    pop r12
+    pop rbx
     ret
 
 ; out_put_raw(rdi=ctx, rsi=ptr, rdx=len)

@@ -12,6 +12,7 @@
 %define SYS_stat            4
 %define SYS_fstat           5
 %define SYS_poll            7
+%define SYS_lseek           8
 %define SYS_mmap            9
 %define SYS_mprotect        10
 %define SYS_munmap          11
@@ -31,6 +32,7 @@
 %define SYS_clock_gettime   228
 %define SYS_openat          257
 %define SYS_getrandom       318
+%define SYS_memfd_create    319
 
 ; Standard file descriptors
 %define STDIN_FD            0

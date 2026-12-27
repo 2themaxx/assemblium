@@ -1,6 +1,6 @@
-; src/main.asm - Assemblium v0.2 Entry Point, CLI, Multi-Tab Chrome, F12 DevTools,
-;                HTTP/2 Subresource Multiplexing, PNG/JPEG Loading & Event Loop
-; 100% Pure x86-64 Linux Assembly (NASM Intel syntax, zero libc)
+; src/main.asm - Assemblium v0.3 Entry Point, CLI, --mcp, assemblium://about,
+;                Multi-Tab Chrome, F12 DevTools, 60 FPS rAF Loop & H2 Multiplexing
+; Pure x86-64 Linux Assembly (authored directly in NASM, zero libc)
 
 %include "syscall.inc"
 %include "abi.inc"
@@ -17,20 +17,23 @@ extern http_fetch, http_fetch_batch_same_origin, http_response_free
 extern dom_init, dom_reset, dom_free, html_parse, dom_get_attr
 extern css_apply_document, css_parse_external_sheet
 extern js_vm_init, js_vm_free, js_run_scripts, js_trigger_click, js_vm_get_jit_used
+extern js_has_raf, js_tick_timers, js_dispatch_key
 extern js_jit_bench
 extern cli_render_markdown, cli_render_text, cli_render_links
 extern png_decode, png_encode, jpeg_decode
+extern canvas_reset_all
 extern fb_init, fb_resize, fb_free
 extern layout_init, layout_free, layout_build, layout_paint, layout_hit_test
 extern devtools_handle_click, devtools_handle_key
 extern x11_connect, x11_set_title, x11_present, x11_poll_event, x11_close
 extern cdp_init, cdp_close, cdp_serve_once
+extern mcp_serve_loop
 
 %define SUBRES_MAX              16
 
 section .rodata
 str_version:
-    db "Assemblium 0.2.0 (Linux x86-64, 100% pure NASM assembly, 0 shared libraries)", 10, 0
+    db "Assemblium 0.3.0 (Linux x86-64, pure NASM assembly, 0 shared libraries)", 10, 0
 str_usage:
     db "Usage: assemblium [OPTIONS] [URL]", 10
     db "Options:", 10
@@ -47,6 +50,7 @@ str_usage:
     db "  --insecure                    Disable X.509 cert verification (opt-in)", 10
     db "  --js-bench                    Benchmark pure-ASM JS interpreter vs x86-64 JIT", 10
     db "  --devtools                    Open GUI with F12 DevTools drawer active", 10
+    db "  --mcp                         Run stdio Model Context Protocol (MCP) server", 10
     db "  --remote-debugging-port=<N>   Start CDP WebSocket server on 127.0.0.1:N", 10, 0
 
 opt_version:    db "--version", 0
@@ -62,6 +66,7 @@ opt_height:     db "--height", 0
 opt_insecure:   db "--insecure", 0
 opt_js_bench:   db "--js-bench", 0
 opt_devtools:   db "--devtools", 0
+opt_mcp:        db "--mcp", 0
 opt_cdp_eq:     db "--remote-debugging-port=", 0
 opt_cdp:        db "--remote-debugging-port", 0
 
@@ -117,11 +122,61 @@ str_submit:     db "submit"
 str_post:       db "post"
 str_https_pre:  db "https://"
 str_file_pre:   db "file://"
-str_default_url:db "https://example.com/", 0
-str_newtab_url: db "https://example.com/", 0
-str_console_wel:db "Assemblium v0.2 JS Console (ASM Interpreter + W^X x86-64 JIT)", 10, 0
+str_about_url:  db "assemblium://about", 0
+str_console_wel:db "Assemblium v0.3 JS Console (ASM Interpreter + W^X x86-64 JIT + WASM)", 10, 0
 str_err_html_1: db "<html><body style='background:#fff;color:#1f2328;padding:32px'><h1>Connection / TLS Error</h1><p>Assemblium could not load: <b>", 0
 str_err_html_2: db "</b></p><p>Possible cause: TLS X.509 certificate verification failed (fail-closed), DNS error, or network unreachable.</p></body></html>", 0
+
+; Built-in assemblium://about page template (split for dynamic ELF size & CPUID SIMD)
+about_html_p1:
+    db "<!DOCTYPE html><html><head><title>assemblium://about</title><style>"
+    db "body{background-color:#0d1117;color:#e6edf3;margin:18px;padding:12px;}"
+    db ".hero{background-color:#161b22;border-color:#30363d;border-radius:12px;padding:20px;margin-bottom:14px;}"
+    db ".row{display:flex;flex-direction:row;gap:14px;margin-bottom:14px;}"
+    db ".card{background-color:#161b22;border-color:#30363d;border-radius:10px;padding:14px;flex-grow:1;}"
+    db ".pill{background-color:#1f6feb;color:#ffffff;padding:6px;border-radius:6px;font-weight:bold;}"
+    db ".ok{color:#7ee787;font-weight:bold;}"
+    db ".dim{color:#8b949e;}"
+    db "a{color:#58a6ff;}"
+    db "</style></head><body>"
+    db "<div class='hero'><center>"
+    db "<h1>Assemblium v0.3</h1>"
+    db "<p class='dim'>Pure x86-64 NASM Assembly Web Browser &mdash; Zero C/Rust, Zero libc, Zero Shared Libraries</p>"
+    db "<p class='ok'>Static ELF: ", 0
+about_html_p2:
+    db " KB (", 0
+about_html_p3:
+    db " bytes) &middot; 0 Shared Libraries &middot; CPU SIMD: ", 0
+about_html_simd_avx2: db "SSE2 + AVX2", 0
+about_html_simd_sse2: db "SSE2", 0
+about_html_p4:
+    db "</p></center></div>"
+    db "<div class='row'>"
+    db "<div class='card'><h2>Networking &amp; Security</h2>"
+    db "<p><span class='ok'>TLS 1.3:</span> X25519 + SSE2 ChaCha20-Poly1305 + SHA-256/384</p>"
+    db "<p><span class='ok'>X.509:</span> Fail-closed ECDSA P-256/P-384 &amp; RSA PKCS1/PSS</p>"
+    db "<p><span class='ok'>HTTP/2:</span> RFC 7540 multiplexing + RFC 7541 HPACK &amp; Huffman</p>"
+    db "<p><span class='ok'>Automation:</span> MCP stdio (--mcp) &amp; CDP WebSocket</p>"
+    db "</div>"
+    db "<div class='card'><h2>Runtime &amp; Rendering</h2>"
+    db "<p><span class='ok'>JS Engine:</span> Pure-ASM JS + W^X x86-64 Baseline JIT (PROT_RX)</p>"
+    db "<p><span class='ok'>WebAssembly:</span> Pure-ASM wasm32 MVP runtime (i32/i64/f64/mem)</p>"
+    db "<p><span class='ok'>Media &amp; UI:</span> PNG + Baseline JPEG + HTML5 Canvas 2D + Flexbox</p>"
+    db "<p><span class='ok'>DevTools:</span> Press F12 for Elements, Network, Console &amp; JIT Disasm</p>"
+    db "</div></div>"
+    db "<div class='row'>"
+    db "<div class='card'><h2>Live Verified HTTPS / HTTP/2 Sites</h2>"
+    db "<p><a href='https://www.google.com/?hl=en'>Google Search (TLS 1.3 + X.509 + HTTP/2 + PNG)</a></p>"
+    db "<p><a href='https://news.ycombinator.com/'>Hacker News (External CSS + Horizontal Table)</a></p>"
+    db "<p><a href='https://en.wikipedia.org/wiki/X86-64'>Wikipedia: x86-64 (Inline JPEG + PNG + Latin-1)</a></p>"
+    db "<p><a href='https://example.com/'>Example.com (496 KB RSS Smoke Check)</a></p>"
+    db "</div>"
+    db "<div class='card'><h2>Built-In Pure-ASM Demos</h2>"
+    db "<p><a href='file://demo/raycaster.html'>3D Wolfenstein Raycaster (Canvas 2D + W^X x86-64 JIT)</a></p>"
+    db "<p><a href='file://demo/wasm_demo.html'>WebAssembly Mandelbrot (Pure-ASM wasm32 on Canvas)</a></p>"
+    db "<p><a href='file://demo/interactive.html'>Interactive JS + Flexbox + JIT Benchmark Showcase</a></p>"
+    db "<p class='dim'>Shortcuts: Ctrl+T new tab &middot; Ctrl+L URL bar &middot; F12 DevTools</p>"
+    db "</div></div></body></html>", 0
 
 section .bss
 align 16
@@ -137,14 +192,15 @@ g_opt_width:    resd 1
 g_opt_height:   resd 1
 g_opt_cdp_port: resd 1
 g_opt_devtools: resd 1
+g_opt_mcp:      resd 1
 g_opt_shot:     resq 1
 g_opt_url:      resq 1
 
-; Scratch arrays for subresource loading (kept in .bss to save stack & ELF size)
+; Scratch arrays for subresource loading
 g_sub_resps:    resb (SUBRES_MAX * RESP_SIZE)
 g_sub_urls:     resb (SUBRES_MAX * URL_MAX_LEN)
 g_sub_nodes:    resd SUBRES_MAX
-g_sub_kinds:    resd SUBRES_MAX     ; 1=CSS stylesheet, 2=image
+g_sub_kinds:    resd SUBRES_MAX
 g_sub_url_lens: resd SUBRES_MAX
 g_sub_ptrs:     resq SUBRES_MAX
 g_sub_plens:    resd SUBRES_MAX
@@ -162,17 +218,15 @@ global browser_submit_form
 ; ============================================================================
 _start:
     xor ebp, ebp
-    mov r12, [rsp]              ; argc
-    lea r13, [rsp + 8]          ; argv
-    lea r14, [r13 + r12*8 + 8]  ; envp
+    mov r12, [rsp]
+    lea r13, [rsp + 8]
+    lea r14, [r13 + r12*8 + 8]
     and rsp, ~15
 
-    ; Timestamp cold boot immediately
     call sys_now_us
     mov [rel g_state + BS_BOOT_START_US], rax
     mov [rel g_envp], r14
 
-    ; Defaults
     mov dword [rel g_opt_width], ASSEMBLIUM_DEFAULT_W
     mov dword [rel g_opt_height], ASSEMBLIUM_DEFAULT_H
     mov dword [rel g_opt_cdp_port], 0
@@ -186,7 +240,6 @@ _start:
     lea rax, [rel g_tabs]
     mov [rel g_state + BS_TABS_PTR], rax
 
-    ; Parse CLI arguments
     mov rbx, 1
 .arg_loop:
     cmp rbx, r12
@@ -221,10 +274,20 @@ _start:
     lea rsi, [rel opt_js_bench]
     call str_cmp
     test rax, rax
-    jnz .chk_insecure
+    jnz .chk_mcp
     call run_cli_js_bench
     xor edi, edi
     call sys_exit
+
+.chk_mcp:
+    mov rdi, r15
+    lea rsi, [rel opt_mcp]
+    call str_cmp
+    test rax, rax
+    jnz .chk_insecure
+    mov dword [rel g_opt_mcp], 1
+    mov dword [rel g_opt_headless], 1
+    jmp .arg_next
 
 .chk_insecure:
     mov rdi, r15
@@ -407,7 +470,6 @@ _start:
     jmp .arg_loop
 
 .args_done:
-    ; Initialize core state (Tab 0)
     lea rdi, [rel g_state + BS_DOC]
     call dom_init
     test rax, rax
@@ -448,23 +510,29 @@ _start:
     call mem_copy
 .skip_cwel:
 
-    ; Initialize Tab 0 slot metadata
     mov dword [rel g_tabs + TAB_ACTIVE], 1
 
-    ; Collect ELF size & cold boot time
     call sys_get_self_size
     mov [rel g_state + BS_ELF_SIZE], rax
     call sys_now_us
     sub rax, [rel g_state + BS_BOOT_START_US]
     mov [rel g_state + BS_BOOT_US], rax
 
-    ; Headless / Chrome / DevTools flags
     mov eax, [rel g_opt_headless]
     mov [rel g_state + BS_HEADLESS], eax
     xor eax, 1
     mov [rel g_state + BS_DRAW_CHROME], eax
     mov eax, [rel g_opt_devtools]
     mov [rel g_state + BS_DEVTOOLS_OPEN], eax
+
+    ; --mcp stdio server mode!
+    cmp dword [rel g_opt_mcp], 0
+    je .not_mcp
+    lea rdi, [rel g_state]
+    call mcp_serve_loop
+    xor edi, edi
+    call sys_exit
+.not_mcp:
 
     ; Initialize CDP server if requested
     mov esi, [rel g_opt_cdp_port]
@@ -485,7 +553,7 @@ _start:
     call print_cstr
 .after_cdp_init:
 
-    ; Determine initial URL
+    ; Determine initial URL (default = assemblium://about!)
     mov rdi, [rel g_opt_url]
     test rdi, rdi
     jnz .have_url
@@ -494,7 +562,7 @@ _start:
     cmp dword [rel g_opt_cdp_port], 0
     jne .run_headless_cdp
 .use_default_url:
-    lea rdi, [rel str_default_url]
+    lea rdi, [rel str_about_url]
     mov [rel g_opt_url], rdi
 .have_url:
     sub rsp, URL_MAX_LEN
@@ -524,7 +592,6 @@ _start:
     cmp dword [rel g_opt_headless], 0
     je .run_gui
 
-    ; --- Headless CLI modes ---
     cmp dword [rel g_opt_markdown], 0
     je .chk_out_text
     lea rdi, [rel g_state + BS_DOC]
@@ -573,7 +640,7 @@ _start:
     jmp .run_headless_cdp
 
 ; ============================================================================
-; Interactive Raw X11 GUI Mode (Multi-Tab + F12 DevTools)
+; Interactive Raw X11 GUI Mode (Multi-Tab + F12 DevTools + 60 FPS rAF Loop)
 ; ============================================================================
 .run_gui:
     lea rdi, [rel g_state + BS_X11]
@@ -590,6 +657,34 @@ _start:
     mov dword [rel g_state + BS_NEEDS_REPAINT], 1
 
 .gui_loop:
+    ; Tick JS requestAnimationFrame / setTimeout timers
+    lea rdi, [rel g_state + BS_DOC]
+    call js_has_raf
+    test rax, rax
+    jz .gui_chk_paint
+    call sys_now_us
+    xor edx, edx
+    mov rcx, 1000
+    div rcx                     ; now_ms
+    mov rsi, rax
+    lea rdi, [rel g_state + BS_DOC]
+    call js_tick_timers
+    test rax, rax
+    jz .gui_chk_paint
+    lea rdi, [rel g_state + BS_DOC]
+    call js_vm_get_jit_used
+    mov [rel g_state + BS_JIT_USED], eax
+    cmp dword [rel g_state + BS_DOC + DOC_DIRTY], 0
+    je .raf_paint_only
+    lea rdi, [rel g_state + BS_DOC]
+    call css_apply_document
+    mov dword [rel g_state + BS_DOC + DOC_DIRTY], 0
+    lea rdi, [rel g_state]
+    call layout_build
+.raf_paint_only:
+    mov dword [rel g_state + BS_NEEDS_REPAINT], 1
+
+.gui_chk_paint:
     cmp dword [rel g_state + BS_NEEDS_REPAINT], 0
     je .gui_poll
     call sys_get_rss_kb
@@ -600,7 +695,7 @@ _start:
     lea rdi, [rel g_state]
     call tab_sync_active_meta
     lea rdi, [rel g_state]
-    mov esi, 1                  ; draw_chrome = 1
+    mov esi, 1
     call layout_paint
     lea rdi, [rel g_state + BS_X11]
     lea rsi, [rel g_state + BS_FB]
@@ -608,6 +703,14 @@ _start:
     mov dword [rel g_state + BS_NEEDS_REPAINT], 0
 
 .gui_poll:
+    ; Use 14ms poll timeout (~60 FPS) when rAF/timer is active, else 50ms
+    lea rdi, [rel g_state + BS_DOC]
+    call js_has_raf
+    mov edx, 50
+    test rax, rax
+    jz .poll_fd
+    mov edx, 14
+.poll_fd:
     mov esi, [rel g_state + BS_CDP + CDP_CLIENT_FD]
     cmp esi, 0
     jge .have_extra_fd
@@ -615,7 +718,6 @@ _start:
 .have_extra_fd:
     sub rsp, EV_SIZE
     lea rdi, [rel g_state + BS_X11]
-    mov edx, 50
     mov rcx, rsp
     call x11_poll_event
     cmp rax, 0
@@ -681,10 +783,118 @@ _start:
     call sys_exit
 
 ; ============================================================================
-; run_cli_js_bench() - --js-bench CLI mode
+; detect_cpu_avx2() -> eax = 1 if AVX2 supported via CPUID, else 0
+; ============================================================================
+detect_cpu_avx2:
+    push rbx
+    xor eax, eax
+    cpuid
+    cmp eax, 7
+    jb .no_avx2
+    mov eax, 7
+    xor ecx, ecx
+    cpuid
+    bt ebx, 5                   ; AVX2 = leaf 7 EBX bit 5
+    setc al
+    movzx eax, al
+    pop rbx
+    ret
+.no_avx2:
+    xor eax, eax
+    pop rbx
+    ret
+
+; ============================================================================
+; build_about_html(rdi=out_buf) -> rax = length
+; Generates the live assemblium://about HTML page with ELF size & CPUID SIMD.
+; ============================================================================
+build_about_html:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi                ; cursor
+    mov r12, rdi                ; start
+
+    ; Helper macro-like appends using str_len + mem_copy
+    lea rdi, [rel about_html_p1]
+    call str_len
+    mov r13, rax
+    mov rdi, rbx
+    lea rsi, [rel about_html_p1]
+    mov rdx, r13
+    call mem_copy
+    add rbx, r13
+
+    ; ELF size in KB
+    mov rdi, [rel g_state + BS_ELF_SIZE]
+    shr rdi, 10
+    mov rsi, rbx
+    call u64_to_dec
+    add rbx, rax
+
+    lea rdi, [rel about_html_p2]
+    call str_len
+    mov r13, rax
+    mov rdi, rbx
+    lea rsi, [rel about_html_p2]
+    mov rdx, r13
+    call mem_copy
+    add rbx, r13
+
+    ; ELF size in bytes
+    mov rdi, [rel g_state + BS_ELF_SIZE]
+    mov rsi, rbx
+    call u64_to_dec
+    add rbx, rax
+
+    lea rdi, [rel about_html_p3]
+    call str_len
+    mov r13, rax
+    mov rdi, rbx
+    lea rsi, [rel about_html_p3]
+    mov rdx, r13
+    call mem_copy
+    add rbx, r13
+
+    ; CPUID SIMD string
+    call detect_cpu_avx2
+    lea rsi, [rel about_html_simd_sse2]
+    test eax, eax
+    jz .copy_simd
+    lea rsi, [rel about_html_simd_avx2]
+.copy_simd:
+    push rsi
+    mov rdi, rsi
+    call str_len
+    mov r13, rax
+    pop rsi
+    mov rdi, rbx
+    mov rdx, r13
+    call mem_copy
+    add rbx, r13
+
+    lea rdi, [rel about_html_p4]
+    call str_len
+    mov r13, rax
+    mov rdi, rbx
+    lea rsi, [rel about_html_p4]
+    mov rdx, r13
+    call mem_copy
+    add rbx, r13
+
+    mov byte [rbx], 0
+    mov rax, rbx
+    sub rax, r12
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; run_cli_js_bench()
 ; ============================================================================
 run_cli_js_bench:
-    sub rsp, 48                 ; [0]=interp_us, [8]=jit_us, [16]=interp_res, [24]=jit_res
+    sub rsp, 48
     lea rdi, [rsp]
     lea rsi, [rsp + 8]
     lea rdx, [rsp + 16]
@@ -760,14 +970,13 @@ run_cli_js_bench:
 
 ; ============================================================================
 ; netlog_record(rdi=state_ptr, rsi=url_ptr, rdx=url_len, rcx=resp_ptr)
-; Records a network request entry for the F12 DevTools Network waterfall.
 ; ============================================================================
 netlog_record:
     push rbx
     push r12
     push r13
-    mov rbx, rdi                ; state
-    mov r12, rcx                ; resp
+    mov rbx, rdi
+    mov r12, rcx
     mov r8, [rbx + BS_NETLOG_PTR]
     test r8, r8
     jz .done
@@ -775,12 +984,11 @@ netlog_record:
     cmp eax, NETLOG_MAX
     jae .done
     inc dword [rbx + BS_NETLOG_COUNT]
-    shl rax, 7                  ; * NETLOG_ENTRY_SIZE (128)
+    shl rax, 7
     lea r13, [r8 + rax]
 
     mov eax, [r12 + RESP_STATUS]
     mov [r13 + NLOG_STATUS], eax
-    ; Protocol: 1=h2, 0=h1.1, 2=file
     mov eax, [r12 + RESP_USED_H2]
     cmp dword [r12 + RESP_USED_TLS], 0
     jne .proto_set
@@ -808,14 +1016,12 @@ netlog_record:
     mov rax, [r12 + RESP_BODY_LEN]
     mov [r13 + NLOG_BODY_BYTES], eax
 
-    ; Copy URL (max 91 bytes)
     cmp rdx, 91
     jbe .ul_ok
     mov rdx, 91
 .ul_ok:
     mov [r13 + NLOG_URL_LEN], edx
     lea rdi, [r13 + NLOG_URL]
-    ; rsi already url_ptr, rdx already len
     push rdx
     call mem_copy
     pop rdx
@@ -957,9 +1163,16 @@ browser_navigate_ex:
     call mem_copy
     mov byte [rbx + BS_URL_BUF + r14], 0
     mov [rbx + BS_URL_LEN], r14d
-
-    ; Reset per-navigation network log
     mov dword [rbx + BS_NETLOG_COUNT], 0
+
+    ; Built-in assemblium://about handler!
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel str_about_url]
+    mov ecx, 18
+    call str_eq_ci
+    test eax, eax
+    jnz .serve_about
 
     ; Fetch via HTTP/1.1, HTTP/2, or file://
     mov rdi, r12
@@ -972,9 +1185,9 @@ browser_navigate_ex:
     test rax, rax
     jns .fetch_ok
 
-    ; On fetch error in GUI mode, render error page
     cmp dword [rbx + BS_HEADLESS], 0
     jne .fetch_fail
+    call canvas_reset_all
     lea rdi, [rbx + BS_DOC]
     call dom_reset
     lea rdi, [rbx + BS_DOC]
@@ -1025,6 +1238,59 @@ browser_navigate_ex:
     mov rax, -1
     jmp .ret
 
+.serve_about:
+    mov dword [rbx + BS_HTTP_STATUS], 200
+    mov dword [rbx + BS_USED_TLS], 0
+    mov dword [rbx + BS_USED_H2], 0
+    mov dword [rbx + BS_CERT_VERIFIED], 0
+    mov qword [rbx + BS_LOAD_US], 10
+    cmp qword [rsp + RESP_SIZE], 0
+    je .about_no_hist
+    mov rdi, rbx
+    call history_push
+.about_no_hist:
+    call canvas_reset_all
+    lea rdi, [rbx + BS_DOC]
+    call dom_reset
+    lea rdi, [rbx + BS_DOC]
+    call js_vm_free
+    lea rdi, [rbx + BS_DOC]
+    call js_vm_init
+    ; Set base URL to file:// so relative demo links resolve cleanly
+    lea rdi, [rel str_file_pre]
+    mov esi, 7
+    lea rdx, [rbx + BS_CUR_URL]
+    call url_parse
+    lea rax, [rbx + BS_CUR_URL]
+    mov [rbx + BS_DOC + DOC_BASE_URL_PTR], rax
+
+    sub rsp, 8192
+    mov rdi, rsp
+    call build_about_html
+    mov rdx, rax
+    lea rdi, [rbx + BS_DOC]
+    mov rsi, rsp
+    call html_parse
+    add rsp, 8192
+
+    lea rdi, [rbx + BS_DOC]
+    call css_apply_document
+    mov dword [rbx + BS_DOC + DOC_DIRTY], 0
+    mov dword [rbx + BS_SCROLL_Y], 0
+    mov dword [rbx + BS_FOCUSED_NODE], -1
+    mov dword [rbx + BS_HOVER_NODE], -1
+    mov dword [rbx + BS_HOVER_URL_LEN], 0
+    mov dword [rbx + BS_URL_FOCUSED], 0
+    mov rdi, rbx
+    call layout_build
+    mov dword [rbx + BS_NEEDS_REPAINT], 1
+    call sys_get_rss_kb
+    mov [rbx + BS_RSS_KB], rax
+    cmp dword [rbx + BS_X11 + X11_FD], 0
+    jle .done_ok
+    call gui_update_title
+    jmp .done_ok
+
 .fetch_ok:
     mov eax, [rsp + RESP_STATUS]
     mov [rbx + BS_HTTP_STATUS], eax
@@ -1052,7 +1318,6 @@ browser_navigate_ex:
     lea rdx, [rbx + BS_CUR_URL]
     call url_parse
 
-    ; Log primary document request to DevTools Network waterfall
     mov rdi, rbx
     lea rsi, [rbx + BS_URL_BUF]
     mov edx, [rbx + BS_URL_LEN]
@@ -1065,6 +1330,7 @@ browser_navigate_ex:
     call history_push
 .skip_hist:
 
+    call canvas_reset_all
     lea rdi, [rbx + BS_DOC]
     call dom_reset
     lea rdi, [rbx + BS_DOC]
@@ -1083,23 +1349,20 @@ browser_navigate_ex:
     mov rdi, rsp
     call http_response_free
 
-    ; Execute inline <script> tags
     lea rdi, [rbx + BS_DOC]
     call js_run_scripts
     lea rdi, [rbx + BS_DOC]
     call js_vm_get_jit_used
     mov [rbx + BS_JIT_USED], eax
 
-    ; Skip subresources & full layout when running fast headless text/links/markdown/stats extraction!
     cmp dword [rbx + BS_HEADLESS], 0
     je .do_subres
     cmp qword [rel g_opt_shot], 0
     jne .do_subres
     cmp dword [rel g_opt_cdp_port], 0
     jne .do_subres
-    ; Only need CSS cascade for hidden/display:none filtering in text/markdown modes
-    ; Skip CSS on huge >20000-node pure-extraction tables when only --links is requested?
-    ; No! Keep CSS fast — actually on 12k rows (96k nodes), check if --links only (doesn't need CSS!)
+    cmp dword [rel g_opt_mcp], 0
+    jne .do_subres
     cmp dword [rel g_opt_links], 0
     je .headless_css
     cmp dword [rel g_opt_markdown], 0
@@ -1117,12 +1380,9 @@ browser_navigate_ex:
     jmp .done_ok
 
 .do_subres:
-    ; Fetch external <link rel="stylesheet"> CSS + PNG/JPEG <img> subresources
-    ; concurrently over multiplexed HTTP/2 when same-origin!
     mov rdi, rbx
     call browser_load_subresources
 
-    ; Apply CSS cascade (now includes external stylesheets!)
     lea rdi, [rbx + BS_DOC]
     call css_apply_document
     mov dword [rbx + BS_DOC + DOC_DIRTY], 0
@@ -1157,10 +1417,6 @@ browser_navigate_ex:
 
 ; ============================================================================
 ; browser_load_subresources(rdi=state_ptr)
-; Collects <link rel="stylesheet"> (up to 4) and <img> (up to 12) resources.
-; Fetches same-origin resources concurrently via http_fetch_batch_same_origin
-; (HTTP/2 multiplexing over the single TLS 1.3 connection!), and cross-origin
-; resources via http_fetch. Parses external CSS and decodes PNG & JPEG images!
 ; ============================================================================
 browser_load_subresources:
     push rbx
@@ -1168,16 +1424,15 @@ browser_load_subresources:
     push r13
     push r14
     push r15
-    sub rsp, URL_SIZE + 64      ; [0..URL_SIZE-1]=parsed sub url, [+0]=vp, [+8]=vl, [+16]=css_cnt, [+20]=img_cnt, [+24]=total_cnt, [+28]=batch_cnt
-    mov rbx, rdi                ; state_ptr
-    lea r12, [rbx + BS_DOC]     ; doc_ptr
-    mov dword [rsp + URL_SIZE + 16], 0  ; css_cnt
-    mov dword [rsp + URL_SIZE + 20], 0  ; img_cnt
-    mov dword [rsp + URL_SIZE + 24], 0  ; total_cnt
-    mov dword [rsp + URL_SIZE + 28], 0  ; batch_cnt
+    sub rsp, URL_SIZE + 64
+    mov rbx, rdi
+    lea r12, [rbx + BS_DOC]
+    mov dword [rsp + URL_SIZE + 16], 0
+    mov dword [rsp + URL_SIZE + 20], 0
+    mov dword [rsp + URL_SIZE + 24], 0
+    mov dword [rsp + URL_SIZE + 28], 0
 
-    ; 1. Scan DOM for <link rel="stylesheet"> and <img>
-    xor r13d, r13d              ; node_idx
+    xor r13d, r13d
 .scan_loop:
     cmp r13d, [r12 + DOC_NODE_COUNT]
     jae .fetch_phase
@@ -1201,7 +1456,6 @@ browser_load_subresources:
 .is_link:
     cmp dword [rsp + URL_SIZE + 16], 4
     jae .scan_next
-    ; Check rel == "stylesheet"
     mov rdi, r12
     mov esi, r13d
     lea rdx, [rel attr_rel]
@@ -1218,7 +1472,6 @@ browser_load_subresources:
     call str_eq_ci
     test rax, rax
     jz .scan_next
-    ; Get href
     mov rdi, r12
     mov esi, r13d
     lea rdx, [rel attr_href]
@@ -1228,7 +1481,7 @@ browser_load_subresources:
     call dom_get_attr
     test rax, rax
     jz .scan_next
-    mov r15d, 1                 ; kind = CSS
+    mov r15d, 1
     jmp .queue_res
 
 .is_img:
@@ -1243,14 +1496,13 @@ browser_load_subresources:
     call dom_get_attr
     test rax, rax
     jz .scan_next
-    mov r15d, 2                 ; kind = IMAGE
+    mov r15d, 2
 
 .queue_res:
     mov rsi, [rsp + URL_SIZE]
     mov rdx, [rsp + URL_SIZE + 8]
     test rdx, rdx
     jz .scan_next
-    ; Skip data: URIs
     cmp rdx, 5
     jb .q_resolve
     cmp dword [rsi], "data"
@@ -1258,12 +1510,10 @@ browser_load_subresources:
     cmp byte [rsi + 4], ':'
     je .scan_next
 .q_resolve:
-    ; Skip .svg images quickly (not raster PNG/JPEG)
     cmp r15d, 2
     jne .do_res_url
     cmp rdx, 4
     jb .do_res_url
-    ; Check if ends with ".svg" (before any '?')
     mov rcx, rdx
     xor r8d, r8d
 .find_q:
@@ -1284,12 +1534,10 @@ browser_load_subresources:
 
 .do_res_url:
     mov eax, [rsp + URL_SIZE + 24]
-    imul rcx, rax, URL_MAX_LEN
     lea rcx, [rel g_sub_urls]
     imul r8, rax, URL_MAX_LEN
     add rcx, r8
     lea rdi, [rbx + BS_CUR_URL]
-    ; rsi=raw, rdx=raw_len, rcx=dst
     mov r8d, URL_MAX_LEN
     call url_resolve
     test rax, rax
@@ -1314,18 +1562,16 @@ browser_load_subresources:
     inc r13d
     jmp .scan_loop
 
-    ; 2. Partition into same-origin batch (HTTP/2 multiplexed!) vs cross-origin
 .fetch_phase:
-    mov r14d, [rsp + URL_SIZE + 24]     ; total_cnt
+    mov r14d, [rsp + URL_SIZE + 24]
     test r14d, r14d
     jz .done
 
-    ; Zero g_sub_resps for total_cnt entries
     lea rdi, [rel g_sub_resps]
     imul rsi, r14, RESP_SIZE
     call mem_zero
 
-    xor r13d, r13d                      ; i = 0
+    xor r13d, r13d
 .part_loop:
     cmp r13d, r14d
     jae .run_batch
@@ -1334,12 +1580,11 @@ browser_load_subresources:
     add rdi, rax
     lea r8, [rel g_sub_url_lens]
     mov esi, [r8 + r13*4]
-    mov rdx, rsp                        ; parsed Url*
+    mov rdx, rsp
     call url_parse
     test rax, rax
     js .part_next
 
-    ; Check same-origin with BS_CUR_URL (only batch when SCHEME_HTTPS!)
     cmp dword [rbx + BS_CUR_URL + URL_SCHEME], SCHEME_HTTPS
     jne .fetch_single
     mov eax, [rsp + URL_SCHEME]
@@ -1356,14 +1601,11 @@ browser_load_subresources:
     test eax, eax
     jz .fetch_single
 
-    ; Same-origin HTTPS! Add to HTTP/2 multiplexed batch!
-    ; Find path start inside g_sub_urls[i] (after "https://host[:port]")
     imul rax, r13, URL_MAX_LEN
     lea r8, [rel g_sub_urls]
-    add r8, rax                         ; full url
+    add r8, rax
     lea r9, [rel g_sub_url_lens]
-    mov r9d, [r9 + r13*4]               ; full len
-    ; Skip "https://" (8 bytes) then scan to first '/'
+    mov r9d, [r9 + r13*4]
     mov ecx, 8
 .find_path_slash:
     cmp ecx, r9d
@@ -1373,7 +1615,7 @@ browser_load_subresources:
     inc ecx
     jmp .find_path_slash
 .got_path_off:
-    mov eax, [rsp + URL_SIZE + 28]      ; batch_idx
+    mov eax, [rsp + URL_SIZE + 28]
     lea r10, [rel g_sub_ptrs]
     lea r11, [r8 + rcx]
     mov [r10 + rax*8], r11
@@ -1419,7 +1661,6 @@ browser_load_subresources:
     lea rcx, [rel g_sub_rptrs]
     call http_fetch_batch_same_origin
 
-    ; 3. Process all fetched responses (CSS stylesheets & PNG/JPEG images)
 .process_resps:
     xor r13d, r13d
 .proc_loop:
@@ -1427,12 +1668,11 @@ browser_load_subresources:
     jae .done
     imul r15, r13, RESP_SIZE
     lea rax, [rel g_sub_resps]
-    add r15, rax                        ; HttpResponse*
+    add r15, rax
 
     cmp dword [r15 + RESP_STATUS], 0
     je .proc_next
 
-    ; Record in DevTools Network waterfall
     imul rax, r13, URL_MAX_LEN
     lea rsi, [rel g_sub_urls]
     add rsi, rax
@@ -1453,17 +1693,16 @@ browser_load_subresources:
     cmp dword [r8 + r13*4], 1
     je .handle_css
 
-    ; Image: decode PNG or JPEG!
     cmp dword [r12 + DOC_IMAGE_COUNT], DOM_MAX_IMAGES
     jae .proc_free
     mov rdi, [r15 + RESP_BODY_PTR]
     mov eax, [r12 + DOC_IMAGE_COUNT]
     imul rax, IMG_SIZE
     add rax, [r12 + DOC_IMAGES_PTR]
-    push rax                            ; save ImageAsset*
-    cmp dword [rdi], 0x474E5089         ; PNG "\x89PNG"
+    push rax
+    cmp dword [rdi], 0x474E5089
     je .try_png
-    cmp word [rdi], 0xD8FF              ; JPEG SOI FF D8
+    cmp word [rdi], 0xD8FF
     je .try_jpeg
     pop rax
     jmp .proc_free
@@ -1486,12 +1725,12 @@ browser_load_subresources:
     call jpeg_decode
 
 .img_decoded:
-    pop rcx                             ; ImageAsset*
+    pop rcx
     test rax, rax
     js .proc_free
     mov dword [rcx + IMG_VALID], 1
     lea r8, [rel g_sub_nodes]
-    mov eax, [r8 + r13*4]               ; node_idx
+    mov eax, [r8 + r13*4]
     shl rax, 7
     add rax, [r12 + DOC_NODES_PTR]
     mov edx, [r12 + DOC_IMAGE_COUNT]
@@ -1526,7 +1765,6 @@ browser_load_subresources:
 ; ============================================================================
 ; Multi-Tab State Management
 ; ============================================================================
-; tab_sync_active_meta(rdi=state_ptr): keeps active tab title/url fresh for tab bar
 tab_sync_active_meta:
     push rbx
     push r12
@@ -1536,7 +1774,6 @@ tab_sync_active_meta:
     lea r12, [rel g_tabs]
     add r12, rax
     mov dword [r12 + TAB_ACTIVE], 1
-    ; Copy title (prefer DOC_TITLE, fallback URL)
     mov rsi, [rbx + BS_DOC + DOC_TITLE_PTR]
     mov ecx, [rbx + BS_DOC + DOC_TITLE_LEN]
     test rsi, rsi
@@ -1562,7 +1799,6 @@ tab_sync_active_meta:
     pop rbx
     ret
 
-; tab_save_active(rdi=state_ptr): saves active tab fields + DomDoc into g_tabs[BS_ACTIVE_TAB]
 tab_save_active:
     push rbx
     push r12
@@ -1610,7 +1846,6 @@ tab_save_active:
     pop rbx
     ret
 
-; tab_switch(rdi=state_ptr, esi=target_idx)
 tab_switch:
     push rbx
     push r12
@@ -1665,7 +1900,6 @@ tab_switch:
     mov edx, DOC_SIZE
     call mem_copy
 
-    ; Re-parse BS_CUR_URL and relink DOC_BASE_URL_PTR
     lea rdi, [rbx + BS_URL_BUF]
     mov esi, [rbx + BS_URL_LEN]
     lea rdx, [rbx + BS_CUR_URL]
@@ -1689,7 +1923,6 @@ tab_switch:
     pop rbx
     ret
 
-; tab_new(rdi=state_ptr)
 tab_new:
     push rbx
     push r12
@@ -1704,7 +1937,6 @@ tab_new:
     inc dword [rbx + BS_TAB_COUNT]
     mov [rbx + BS_ACTIVE_TAB], r12d
 
-    ; Allocate fresh DomDoc, history, and netlog directly in g_state
     lea rdi, [rbx + BS_DOC]
     call dom_init
     mov rdi, HISTORY_MAX * URL_MAX_LEN
@@ -1717,14 +1949,11 @@ tab_new:
     mov [rbx + BS_NETLOG_PTR], rax
     mov dword [rbx + BS_NETLOG_COUNT], 0
 
-    ; Navigate new tab to default start URL and focus URL bar
-    mov rdi, rbx
-    lea rsi, [rel str_newtab_url]
-    mov rdi, rsi
+    lea rdi, [rel str_about_url]
     call str_len
     mov rdx, rax
     mov rdi, rbx
-    lea rsi, [rel str_newtab_url]
+    lea rsi, [rel str_about_url]
     call browser_navigate
     mov rdi, rbx
     call tab_save_active
@@ -1735,7 +1964,6 @@ tab_new:
     pop rbx
     ret
 
-; tab_close(rdi=state_ptr, esi=idx)
 tab_close:
     push rbx
     push r12
@@ -1750,11 +1978,9 @@ tab_close:
     cmp r12d, ecx
     jge .done
 
-    ; Save active tab first so g_tabs[] is consistent
     mov rdi, rbx
     call tab_save_active
 
-    ; Free tab[r12d] resources
     imul rax, r12, TAB_SIZE
     lea r13, [rel g_tabs]
     add r13, rax
@@ -1769,7 +1995,6 @@ tab_close:
     mov rsi, NETLOG_MAX * NETLOG_ENTRY_SIZE
     call mem_free_pages
 
-    ; Shift remaining tabs left
     mov ecx, r12d
     inc ecx
 .shift_loop:
@@ -1788,17 +2013,12 @@ tab_close:
 .shift_done:
     dec dword [rbx + BS_TAB_COUNT]
 
-    ; Pick new active tab
     mov eax, [rbx + BS_ACTIVE_TAB]
     cmp eax, [rbx + BS_TAB_COUNT]
     jl .act_ok
     mov eax, [rbx + BS_TAB_COUNT]
     dec eax
 .act_ok:
-    mov [rbx + BS_ACTIVE_TAB], -1      ; force load
-    mov rdi, rbx
-    mov esi, eax
-    ; Load directly without saving old active
     mov [rbx + BS_ACTIVE_TAB], eax
     imul rcx, rax, TAB_SIZE
     lea r13, [rel g_tabs]
@@ -2136,7 +2356,7 @@ history_go:
     ret
 
 ; ============================================================================
-; GUI Event Handling (Multi-Tab + F12 DevTools + Forms + Links + Scroll)
+; GUI Event Handling
 ; ============================================================================
 gui_handle_event:
     push rbx
@@ -2240,7 +2460,6 @@ gui_handle_event:
     cmp eax, 1
     jne .cont
 
-    ; Check if click lands inside F12 DevTools drawer first!
     cmp dword [r12 + BS_DEVTOOLS_OPEN], 0
     je .hit_browser
     mov rdi, r12
@@ -2292,7 +2511,6 @@ gui_handle_event:
     jmp .unfocus_all
 
 .wheel_up:
-    ; Scroll DevTools if pointer is inside DevTools drawer
     cmp dword [r12 + BS_DEVTOOLS_OPEN], 0
     je .wu_page
     mov eax, [r12 + BS_FB + FB_HEIGHT]
@@ -2390,13 +2608,14 @@ gui_handle_event:
     call js_vm_get_jit_used
     mov [r12 + BS_JIT_USED], eax
     cmp dword [r12 + BS_DOC + DOC_DIRTY], 0
-    je .cont
+    je .btn_repaint
     lea rdi, [r12 + BS_DOC]
     call css_apply_document
     mov dword [r12 + BS_DOC + DOC_DIRTY], 0
     mov rdi, r12
     call layout_build
     call gui_update_title
+.btn_repaint:
     mov dword [r12 + BS_NEEDS_REPAINT], 1
     jmp .cont
 .try_form_submit:
@@ -2461,11 +2680,9 @@ gui_handle_event:
     mov eax, [rbx + EV_KEY]
     mov ecx, [rbx + EV_MODS]
 
-    ; F12 -> toggle DevTools drawer!
     cmp eax, UIKEY_F12
     je .toggle_devtools
 
-    ; Ctrl shortcuts
     test ecx, MOD_CTRL
     jz .chk_alt_nav
     cmp eax, 'q'
@@ -2503,22 +2720,31 @@ gui_handle_event:
 
 .chk_alt_nav:
     test ecx, MOD_ALT
-    jz .chk_dt_console
+    jz .chk_dt_keys
     cmp eax, UIKEY_LEFT
     je .click_back
     cmp eax, UIKEY_RIGHT
     je .click_fwd
 
-.chk_dt_console:
+.chk_dt_keys:
     cmp dword [r12 + BS_DEVTOOLS_OPEN], 0
     je .chk_url_focus
+    ; Forward keys to DevTools when Console is focused OR JIT tab is open and navigating
     cmp dword [r12 + BS_CONSOLE_FOCUSED], 0
-    je .chk_url_focus
+    jne .do_dt_key
+    cmp dword [r12 + BS_DEVTOOLS_TAB], DTAB_JIT
+    jne .chk_url_focus
+.do_dt_key:
+    push rax
+    push rcx
     mov rdi, r12
     mov esi, eax
     mov edx, ecx
     call devtools_handle_key
-    test rax, rax
+    mov edx, eax
+    pop rcx
+    pop rax
+    test edx, edx
     jnz .cont
 
 .chk_url_focus:
@@ -2568,7 +2794,7 @@ gui_handle_event:
 .chk_input_focus:
     mov r13d, [r12 + BS_FOCUSED_NODE]
     cmp r13d, 0
-    jl .nav_keys
+    jl .chk_js_keydown
     cmp eax, UIKEY_ESCAPE
     je .unfocus_all
     cmp eax, UIKEY_ENTER
@@ -2583,7 +2809,7 @@ gui_handle_event:
     add rdx, [r12 + BS_DOC + DOC_NODES_PTR]
     mov r8, [rdx + NODE_INPUT_BUF]
     test r8, r8
-    jz .nav_keys
+    jz .chk_js_keydown
     cmp eax, UIKEY_BACKSPACE
     jne .in_char
     mov r9d, [rdx + NODE_INPUT_LEN]
@@ -2610,6 +2836,28 @@ gui_handle_event:
     mov byte [r8 + r9], 0
     mov rdi, r12
     call layout_build
+    mov dword [r12 + BS_NEEDS_REPAINT], 1
+    jmp .cont
+
+.chk_js_keydown:
+    ; Dispatch keydown to page JS listeners (e.g. 3D raycaster WASD / Arrows!)
+    push rax
+    lea rdi, [r12 + BS_DOC]
+    mov esi, eax
+    mov edx, 1
+    call js_dispatch_key
+    mov edx, eax
+    pop rax
+    test edx, edx
+    jz .nav_keys
+    cmp dword [r12 + BS_DOC + DOC_DIRTY], 0
+    je .kd_repaint
+    lea rdi, [r12 + BS_DOC]
+    call css_apply_document
+    mov dword [r12 + BS_DOC + DOC_DIRTY], 0
+    mov rdi, r12
+    call layout_build
+.kd_repaint:
     mov dword [r12 + BS_NEEDS_REPAINT], 1
     jmp .cont
 

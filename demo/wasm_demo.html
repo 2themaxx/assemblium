@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Assemblium WebAssembly (wasm32 MVP) Demo</title>
+  <style>
+    body {
+      background-color: #0d1117;
+      color: #e6edf3;
+      margin: 16px;
+      padding: 12px;
+    }
+    .hero {
+      background-color: #161b22;
+      color: #e6edf3;
+      padding: 16px;
+      margin-bottom: 14px;
+      border-color: #30363d;
+      border-radius: 12px;
+    }
+    .subtitle {
+      color: #8b949e;
+    }
+    .grid {
+      display: flex;
+      flex-direction: row;
+      gap: 14px;
+      margin-bottom: 14px;
+    }
+    .canvas-card {
+      background-color: #161b22;
+      color: #e6edf3;
+      padding: 14px;
+      border-color: #30363d;
+      border-radius: 10px;
+    }
+    .info-card {
+      background-color: #161b22;
+      color: #e6edf3;
+      padding: 14px;
+      border-color: #30363d;
+      border-radius: 10px;
+      flex-grow: 1;
+    }
+    .metric {
+      background-color: #0d1117;
+      color: #58a6ff;
+      padding: 8px;
+      margin-bottom: 8px;
+      border-color: #30363d;
+      border-radius: 6px;
+      font-weight: bold;
+    }
+    .ok-badge {
+      background-color: #0f2d1a;
+      color: #3fb950;
+      padding: 8px;
+      margin-bottom: 10px;
+      border-color: #238636;
+      border-radius: 6px;
+      font-weight: bold;
+    }
+    .controls {
+      margin-top: 10px;
+    }
+  </style>
+</head>
+<body>
+  <div class="hero">
+    <h1>Assemblium WebAssembly (wasm32 MVP) Demo</h1>
+    <p class="subtitle">Pure x86-64 Assembly wasm32 binary parser + stack VM + SSE2 f64 + 1 MB linear memory rendering directly to HTML5 Canvas.</p>
+  </div>
+
+  <div class="grid">
+    <div class="canvas-card">
+      <h2>Live Mandelbrot Fractal (480x300 RGBA)</h2>
+      <canvas id="wasm-canvas" width="480" height="300"></canvas>
+      <div class="controls">
+        <button id="btn-default" onclick="renderOverview()">Overview (48 iter)</button>
+        <button id="btn-zoom" onclick="renderZoom()">Zoom Seahorse Valley (96 iter)</button>
+        <button id="btn-deep" onclick="renderDeep()">Deep Zoom (128 iter)</button>
+      </div>
+    </div>
+
+    <div class="info-card">
+      <h2>Verified WASM Exports</h2>
+      <p id="wasm-status" class="ok-badge">Loading mandelbrot.wasm via fetch() + WebAssembly.instantiate()...</p>
+      <div class="metric" id="res-add">add(40, 2) = pending...</div>
+      <div class="metric" id="res-fib">fib(20) = pending...</div>
+      <div class="metric" id="res-iters">Mandelbrot iterations = pending...</div>
+      <div class="metric" id="res-view">View = [-2.30, 0.90] x [-1.15, 1.15] (max_iter=48)</div>
+      <div class="metric" id="res-time">Engine = Pure x86-64 ASM wasm32 MVP</div>
+      <p class="subtitle">Zero C, zero libc, zero V8/Wasmtime. Every pixel is computed by IEEE-754 f64 WASM bytecode and blitted from linear memory into Canvas 2D.</p>
+    </div>
+  </div>
+
+  <script>
+    let wasmExports = null;
+    let wasmCtx = null;
+
+    function getNowMs() {
+      if (typeof Date != "undefined") {
+        return Date.now();
+      }
+      return 0;
+    }
+
+    function blitFrame(iters, label, dtMs) {
+      wasmCtx.putImageData({width: 480, height: 300, data: wasmExports.memory}, 0, 0);
+      document.getElementById("res-iters").textContent = "Mandelbrot iterations = " + iters;
+      document.getElementById("res-view").textContent = "View = " + label;
+      if (dtMs > 0) {
+        document.getElementById("res-time").textContent = "Render time = " + dtMs + " ms (Pure x86-64 ASM WASM)";
+      } else {
+        document.getElementById("res-time").textContent = "Render complete (Pure x86-64 ASM WASM, 144000 px)";
+      }
+    }
+
+    function renderOverview() {
+      if (wasmExports == null) return;
+      let t0 = getNowMs();
+      let iters = wasmExports.render_mandelbrot(480, 300, 48);
+      let dt = getNowMs() - t0;
+      blitFrame(iters, "Overview [-2.30, 0.90] x [-1.15, 1.15] (48 iter)", dt);
+    }
+
+    function renderZoom() {
+      if (wasmExports == null) return;
+      let t0 = getNowMs();
+      let iters = wasmExports.render_mandelbrot_view(480, 300, 96, -7436, 1318, 1200);
+      let dt = getNowMs() - t0;
+      blitFrame(iters, "Seahorse Valley (-0.7436, 0.1318i) (96 iter)", dt);
+    }
+
+    function renderDeep() {
+      if (wasmExports == null) return;
+      let t0 = getNowMs();
+      let iters = wasmExports.render_mandelbrot_view(480, 300, 128, -7463, 1102, 500);
+      let dt = getNowMs() - t0;
+      blitFrame(iters, "Spiral Deep Zoom (-0.7463, 0.1102i) (128 iter)", dt);
+    }
+
+    let canvas = document.getElementById("wasm-canvas");
+    wasmCtx = canvas.getContext("2d");
+
+    fetch("mandelbrot.wasm")
+      .then(function(r) {
+        return r.arrayBuffer();
+      })
+      .then(function(b) {
+        return WebAssembly.instantiate(b);
+      })
+      .then(function(res) {
+        let exports = res.instance.exports;
+        wasmExports = exports;
+        let sumVal = exports.add(40, 2);
+        let fibVal = exports.fib(20);
+        document.getElementById("res-add").textContent = "add(40, 2) = " + sumVal;
+        document.getElementById("res-fib").textContent = "fib(20) = " + fibVal;
+        let t0 = getNowMs();
+        let iters = exports.render_mandelbrot(480, 300, 48);
+        let dt = getNowMs() - t0;
+        blitFrame(iters, "Overview [-2.30, 0.90] x [-1.15, 1.15] (48 iter)", dt);
+        document.getElementById("wasm-status").textContent = "WASM Active: mandelbrot.wasm verified (16 pages / 1 MB)";
+      });
+  </script>
+</body>
+</html>
