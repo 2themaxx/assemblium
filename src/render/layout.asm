@@ -14,7 +14,9 @@ extern fb_draw_text_styled, fb_measure_text_styled
 extern devtools_paint, devtools_paint_picker_overlay
 extern pdf_view_render_page
 extern mp4_video_get_state
+extern mse_find_by_node, mse_get_video_frame
 extern canvas_find_by_node, canvas_create, canvas_get_info
+extern dom_get_shadow_root, dom_get_shadow_host
 extern css_get_ext
 extern data_uri_decode, png_decode, gif_decode, inflate_zlib, svg_decode_xml
 
@@ -39,6 +41,7 @@ extern data_uri_decode, png_decode, gif_decode, inflate_zlib, svg_decode_xml
 %define LKIND_CLIP_POP      14              ; pop overflow clip rect
 %define LKIND_MASK_IMAGE    15              ; CSS mask-image alpha-tinted icon (FG=tint_argb, LEN=img_idx)
 %define LKIND_SLANT_LINE    16              ; Crisp 1px AA slanted "/" line (W=slant_dx, H=h, FG=col)
+%define LKIND_MSE_VIDEO     17              ; MSE decoded BGRA video frame (LEN=mse_id)
 %define COL_FIND_MATCH      0xFFFFEB3B
 %define COL_FIND_ACTIVE     0xFFFF9800
 
@@ -197,6 +200,8 @@ str_width:          db "width"
 str_height:         db "height"
 str_alt:            db "alt"
 str_colspan:        db "colspan"
+str_name:           db "name"
+str_slot:           db "slot"
 str_default_submit: db "Submit"
 str_default_btn:    db "Button"
 str_bullet:         db "* "
@@ -243,6 +248,7 @@ str_iso_tag:        db " | ISO"
 str_br_tag:         db " | br"
 str_cache_tag:      db " | cache"
 str_video_bar:      db "> VP8 WebM (ASM)"
+str_mse_bar:        db "> MSE H.264/AAC (ASM)"
 str_crash_banner:   db "Renderer Process Crashed (Isolated Tab) ", 0x97, " Press R or click Reload to recover"
 str_find_lbl:       db "Find: "
 str_find_zero:      db "0/0"
@@ -1270,6 +1276,8 @@ lay_node_should_skip:
     cmp ecx, TAG_TEMPLATE
     je .skip
     cmp ecx, TAG_SOURCE
+    je .skip
+    cmp ecx, TAG_NOSCRIPT
     je .skip
 
     ; Check CssExt: CEEF_SR_ONLY and offscreen / hidden fixed/absolute popovers & drawers
@@ -2432,6 +2440,16 @@ lay_cell_measure:
     mov [rsp + 8], esi
 
     mov r12, [rbx + LCTX_NODES]
+    ; Shadow DOM v1: if container hosts a ShadowRoot, collect shadow root's children!
+    push rdi
+    mov esi, edi
+    mov rdi, [rbx + LCTX_DOC]
+    call dom_get_shadow_root
+    pop rdi
+    test eax, eax
+    js .cf_use_self
+    mov edi, eax
+.cf_use_self:
     movsxd rax, edi
     shl rax, 7
     mov r13d, [r12 + rax + NODE_FIRST_CHILD]
@@ -3347,6 +3365,16 @@ lay_collect_flat:
     mov [rsp + 32], eax
 
     mov r12, [rbx + LCTX_NODES]
+    ; Shadow DOM v1: if container hosts a ShadowRoot, collect shadow root's children!
+    push rdi
+    mov esi, edi
+    mov rdi, [rbx + LCTX_DOC]
+    call dom_get_shadow_root
+    pop rdi
+    test eax, eax
+    js .cf_use_self
+    mov edi, eax
+.cf_use_self:
     movsxd rax, edi
     shl rax, 7
     mov r13d, [r12 + rax + NODE_FIRST_CHILD]
@@ -3395,7 +3423,9 @@ lay_collect_flat:
     test eax, eax
     jnz .next
 
-    ; Flatten DISPLAY_CONTENTS transparently!
+    ; Flatten DISPLAY_CONTENTS transparently (with Shadow DOM <slot> projection!)
+    cmp dword [r14 + NODE_TAG_ID], TAG_SLOT
+    je .cf_slot
     cmp byte [r14 + NODE_STYLE_DISPLAY], DISPLAY_CONTENTS
     jne .chk_oof
     mov edi, r13d
@@ -3405,6 +3435,17 @@ lay_collect_flat:
     mov r8, [rsp + 16]
     mov r9, [rsp + 24]
     call lay_collect_flat
+    mov [rsp + 8], eax
+    jmp .next
+
+.cf_slot:
+    mov edi, r13d
+    mov rsi, [rsp + 0]
+    mov edx, [rsp + 8]
+    mov ecx, [rsp + 12]
+    mov r8, [rsp + 16]
+    mov r9, [rsp + 24]
+    call lay_collect_slot
     mov [rsp + 8], eax
     jmp .next
 
@@ -7156,6 +7197,14 @@ lay_walk_node:
     mov dword [rsp + 68], 0     ; p_bot
     mov dword [rsp + 108], 0    ; inline_mr
     mov dword [rsp + 112], 0    ; is_tr_row
+    mov dword [rsp + 124], 0    ; pos_flags (must be 0 even for display:contents!)
+    mov dword [rsp + 128], 0    ; pos_istart
+    mov dword [rsp + 132], 0    ; pos_saved_y
+    mov rcx, [rbx + LCTX_LAY]
+    mov edx, [rcx + LAY_ITEM_COUNT]
+    mov [rsp + 168], edx        ; istart
+    mov edx, [rcx + LAY_HIT_COUNT]
+    mov [rsp + 164], edx        ; hstart
     mov dword [rsp + 152], 0    ; float_mode = 0
     mov dword [rsp + 240], 0    ; is_abs_pos = 0
     mov dword [rsp + 244], 0    ; is_inline_blk = 0
@@ -9074,11 +9123,43 @@ lay_walk_node:
     ; --- <video> (VP8 WebM player with play-bar overlay!) ---
 .tag_video:
     mov r15d, [r13 + NODE_IMG_INDEX]
-    ; Default video dimensions 320x200 (or from decoded ImageAsset / HTML attrs)
+    ; Default video dimensions 320x200 (or from decoded ImageAsset / MSE frame / HTML attrs)
     mov r8d, 320
     mov r9d, 200
     test r15d, r15d
+    jns .vid_img_dims
+    ; Check if attached MSE stream has a decoded video frame with known dimensions
+    push r8
+    push r9
+    mov edi, r12d
+    call mse_find_by_node
+    pop r9
+    pop r8
+    test eax, eax
     js .vid_attrs
+    sub rsp, 32
+    mov qword [rsp + 0], 0
+    mov dword [rsp + 8], 0
+    mov dword [rsp + 12], 0
+    mov edi, eax
+    lea rsi, [rsp + 0]
+    lea rdx, [rsp + 8]
+    lea rcx, [rsp + 12]
+    call mse_get_video_frame
+    test eax, eax
+    jz .vid_mse_d_end
+    mov eax, [rsp + 8]
+    mov ecx, [rsp + 12]
+    cmp eax, 16
+    jl .vid_mse_d_end
+    cmp ecx, 16
+    jl .vid_mse_d_end
+    mov r8d, eax
+    mov r9d, ecx
+.vid_mse_d_end:
+    add rsp, 32
+    jmp .vid_attrs
+.vid_img_dims:
     mov rax, [rbx + LCTX_DOC]
     cmp r15d, [rax + DOC_IMAGE_COUNT]
     jge .vid_attrs
@@ -9193,9 +9274,24 @@ lay_walk_node:
     mov [rax + LITEM_H], r9d
     mov [rax + LITEM_NODE_IDX], r12d
     test r15d, r15d
-    js .vid_placeholder
+    js .vid_chk_mse
     mov dword [rax + LITEM_KIND], LKIND_IMAGE
     mov [rax + LITEM_LEN], r15d
+    jmp .vid_playbar
+.vid_chk_mse:
+    push rax
+    push r8
+    push r9
+    mov edi, r12d
+    call mse_find_by_node
+    mov ecx, eax
+    pop r9
+    pop r8
+    pop rax
+    test ecx, ecx
+    js .vid_placeholder
+    mov dword [rax + LITEM_KIND], LKIND_MSE_VIDEO
+    mov [rax + LITEM_LEN], ecx
     jmp .vid_playbar
 .vid_placeholder:
     mov dword [rax + LITEM_KIND], LKIND_RECT
@@ -9353,9 +9449,26 @@ lay_walk_node:
     mov [rax + LITEM_W], ecx
     mov dword [rax + LITEM_H], 16
     mov dword [rax + LITEM_FG], COL_CHROME_GREEN
+    push rax
+    push r8
+    push r9
+    mov edi, r12d
+    call mse_find_by_node
+    mov edx, eax
+    pop r9
+    pop r8
+    pop rax
+    test edx, edx
+    js .vid_lbl_webm
+    lea rcx, [rel str_mse_bar]
+    mov [rax + LITEM_PTR], rcx
+    mov dword [rax + LITEM_LEN], 21
+    jmp .vid_lbl_done
+.vid_lbl_webm:
     lea rcx, [rel str_video_bar]
     mov [rax + LITEM_PTR], rcx
     mov dword [rax + LITEM_LEN], 16
+.vid_lbl_done:
     mov dword [rax + LITEM_FLAGS], LFLAG_BOLD
     mov [rax + LITEM_NODE_IDX], r12d
 
@@ -11754,6 +11867,25 @@ lay_walk_node:
     call lay_layout_grid
     jmp .wc_after_pseudo
 .wc_normal:
+    ; Shadow DOM v1: <slot> projects matching light-DOM children from enclosing shadow host!
+    cmp r14d, TAG_SLOT
+    jne .wc_chk_shadow
+    mov edi, r12d
+    call lay_walk_slot
+    jmp .wc_after_pseudo
+.wc_chk_shadow:
+    ; Shadow DOM v1: if this host has an attached ShadowRoot, traverse ShadowRoot's children!
+    mov rdi, [rbx + LCTX_DOC]
+    mov esi, r12d
+    call dom_get_shadow_root
+    test eax, eax
+    js .wc_light
+    movsxd rax, eax
+    shl rax, 7
+    add rax, [rbx + LCTX_NODES]
+    mov r15d, [rax + NODE_FIRST_CHILD]
+    jmp .ch_loop
+.wc_light:
     mov r15d, [r13 + NODE_FIRST_CHILD]
 .ch_loop:
     test r15d, r15d
@@ -13834,6 +13966,8 @@ layout_paint:
     je .paint_slant_line
     cmp eax, LKIND_CANVAS
     je .paint_canvas
+    cmp eax, LKIND_MSE_VIDEO
+    je .paint_mse_video
     cmp eax, LKIND_INPUT
     je .paint_input
     cmp eax, LKIND_BUTTON
@@ -14624,6 +14758,53 @@ layout_paint:
     call fb_blit_image_scaled
     add rsp, 16
 .pc_done:
+    add rsp, 32
+    jmp .next_item
+
+.paint_mse_video:
+    push rcx                    ; [rsp+24] = LayoutItem*
+    push rdx                    ; [rsp+16] = screen_y
+    sub rsp, 16                 ; [rsp+0]=pixels, [rsp+8]=vw, [rsp+12]=vh (16-byte aligned!)
+    mov qword [rsp + 0], 0
+    mov dword [rsp + 8], 0
+    mov dword [rsp + 12], 0
+    mov edi, [rcx + LITEM_LEN]  ; mse_id
+    lea rsi, [rsp + 0]
+    lea rdx, [rsp + 8]
+    lea rcx, [rsp + 12]
+    call mse_get_video_frame
+    test eax, eax
+    jz .pmse_fallback
+    mov r9, [rsp + 0]
+    test r9, r9
+    jz .pmse_fallback
+    mov r10d, [rsp + 8]
+    mov r11d, [rsp + 12]
+    test r10d, r10d
+    jle .pmse_fallback
+    test r11d, r11d
+    jle .pmse_fallback
+    mov rcx, [rsp + 24]
+    mov edx, [rsp + 16]
+    mov rdi, r12
+    mov esi, [rcx + LITEM_X]
+    mov r8d, [rcx + LITEM_H]
+    mov ecx, [rcx + LITEM_W]
+    push r11                    ; [rsp+16] = src_h
+    push r10                    ; [rsp+8]  = src_w
+    call fb_blit_image_scaled
+    add rsp, 16
+    jmp .pmse_done
+.pmse_fallback:
+    mov rcx, [rsp + 24]
+    mov edx, [rsp + 16]
+    mov rdi, r12
+    mov esi, [rcx + LITEM_X]
+    mov r8d, [rcx + LITEM_H]
+    mov ecx, [rcx + LITEM_W]
+    mov r9d, 0xFF111827
+    call fb_fill_rect
+.pmse_done:
     add rsp, 32
     jmp .next_item
 
@@ -16446,3 +16627,313 @@ layout_hit_test:
 .miss:
     xor eax, eax
     ret
+
+; ============================================================================
+; Shadow DOM v1 <slot> Projection Helpers
+; ============================================================================
+
+; lay_find_enclosing_shadow_host(rbx=ctx, edi=node_idx) -> eax = host_idx or -1
+lay_find_enclosing_shadow_host:
+    push r12
+    mov r12d, edi
+    mov ecx, 128
+.walk:
+    test r12d, r12d
+    js .none
+    test ecx, ecx
+    jz .none
+    push rcx
+    mov rdi, [rbx + LCTX_DOC]
+    mov esi, r12d
+    call dom_get_shadow_host
+    pop rcx
+    test eax, eax
+    jns .found
+    mov rax, [rbx + LCTX_NODES]
+    movsxd rdx, r12d
+    shl rdx, 7
+    mov r12d, [rax + rdx + NODE_PARENT]
+    dec ecx
+    jmp .walk
+.found:
+    pop r12
+    ret
+.none:
+    mov eax, -1
+    pop r12
+    ret
+
+; lay_slot_child_matches(rbx=ctx, edi=child_idx, rsi=sname_ptr, rdx=sname_len) -> eax = 1/0
+lay_slot_child_matches:
+    push r12
+    push r13
+    push r14
+    sub rsp, 16                 ; [rsp+0]=vp, [rsp+8]=vl
+    mov r12d, edi
+    mov r13, rsi
+    mov r14, rdx
+    mov rax, [rbx + LCTX_NODES]
+    movsxd rcx, r12d
+    shl rcx, 7
+    mov ecx, [rax + rcx + NODE_TYPE]
+    cmp ecx, NODE_TEXT
+    je .is_text
+    cmp ecx, NODE_ELEMENT
+    jne .no
+
+    ; Check child's slot="..." attribute
+    mov rdi, rbx
+    mov esi, r12d
+    lea rdx, [rel str_slot]
+    mov ecx, 4
+    lea r8, [rsp + 0]
+    lea r9, [rsp + 8]
+    call lay_get_attr
+    test r14, r14
+    jz .default_slot
+    ; Named slot: child must have slot == sname
+    test eax, eax
+    jz .no
+    mov rdi, [rsp + 0]
+    mov rsi, [rsp + 8]
+    mov rdx, r13
+    mov rcx, r14
+    call str_eq
+    jmp .ret
+.default_slot:
+    ; Unnamed default slot: child must have NO slot attr (or empty slot="")
+    test eax, eax
+    jz .yes
+    cmp qword [rsp + 8], 0
+    je .yes
+    jmp .no
+
+.is_text:
+    ; Text nodes match only default unnamed <slot>
+    test r14, r14
+    jnz .no
+    ; Check if text has at least one non-whitespace char (so pure whitespace doesn't override fallback)
+    mov rax, [rbx + LCTX_NODES]
+    movsxd rcx, r12d
+    shl rcx, 7
+    mov rdi, [rax + rcx + NODE_TEXT_PTR]
+    mov esi, [rax + rcx + NODE_TEXT_LEN]
+    test rdi, rdi
+    jz .no
+    xor ecx, ecx
+.tws:
+    cmp ecx, esi
+    jge .no
+    cmp byte [rdi + rcx], ' '
+    ja .yes
+    inc ecx
+    jmp .tws
+
+.yes:
+    mov eax, 1
+    jmp .ret
+.no:
+    xor eax, eax
+.ret:
+    add rsp, 16
+    pop r14
+    pop r13
+    pop r12
+    ret
+
+; lay_walk_slot(rbx=ctx, edi=slot_idx)
+; Projects matching light-DOM children from enclosing shadow host; falls back to <slot>'s own children.
+lay_walk_slot:
+    push rbp
+    mov rbp, rsp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 32                 ; [rsp+0]=sname_ptr, [rsp+8]=sname_len, [rsp+16]=projected_cnt
+    mov r12d, edi               ; slot_idx
+    mov qword [rsp + 0], 0
+    mov qword [rsp + 8], 0
+    mov dword [rsp + 16], 0
+
+    mov edi, r12d
+    call lay_find_enclosing_shadow_host
+    mov r13d, eax               ; host_idx
+    test r13d, r13d
+    js .fallback
+
+    ; Fetch optional name="..." attribute on <slot>
+    mov rdi, rbx
+    mov esi, r12d
+    lea rdx, [rel str_name]
+    mov ecx, 4
+    lea r8, [rsp + 0]
+    lea r9, [rsp + 8]
+    call lay_get_attr
+    test eax, eax
+    jnz .scan_host
+    mov qword [rsp + 0], 0
+    mov qword [rsp + 8], 0
+
+.scan_host:
+    mov rax, [rbx + LCTX_NODES]
+    movsxd rcx, r13d
+    shl rcx, 7
+    mov r15d, [rax + rcx + NODE_FIRST_CHILD]
+.hloop:
+    test r15d, r15d
+    js .after_host
+    mov edi, r15d
+    mov rsi, [rsp + 0]
+    mov rdx, [rsp + 8]
+    call lay_slot_child_matches
+    test eax, eax
+    jz .hnext
+    inc dword [rsp + 16]
+    mov edi, r15d
+    call lay_walk_node
+.hnext:
+    mov rax, [rbx + LCTX_NODES]
+    movsxd rcx, r15d
+    shl rcx, 7
+    mov r15d, [rax + rcx + NODE_NEXT_SIBLING]
+    jmp .hloop
+
+.after_host:
+    cmp dword [rsp + 16], 0
+    jg .done
+
+.fallback:
+    mov rax, [rbx + LCTX_NODES]
+    movsxd rcx, r12d
+    shl rcx, 7
+    mov r15d, [rax + rcx + NODE_FIRST_CHILD]
+.floop:
+    test r15d, r15d
+    js .done
+    mov edi, r15d
+    call lay_walk_node
+    mov rax, [rbx + LCTX_NODES]
+    movsxd rcx, r15d
+    shl rcx, 7
+    mov r15d, [rax + rcx + NODE_NEXT_SIBLING]
+    jmp .floop
+
+.done:
+    add rsp, 32
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    ret
+
+; lay_collect_slot(rbx=ctx, edi=slot_idx, rsi=out_arr, edx=cur_cnt, ecx=max_cnt, r8=abs_arr, r9=abs_cnt_ptr) -> eax=new_cnt
+lay_collect_slot:
+    push rbp
+    mov rbp, rsp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 64
+    ; [rsp+0]=out_arr, [rsp+8]=cur_cnt, [rsp+12]=max_cnt, [rsp+16]=abs_arr, [rsp+24]=abs_cnt_ptr
+    ; [rsp+32]=sname_ptr, [rsp+40]=sname_len, [rsp+48]=projected_cnt
+    mov r12d, edi
+    mov [rsp + 0], rsi
+    mov [rsp + 8], edx
+    mov [rsp + 12], ecx
+    mov [rsp + 16], r8
+    mov [rsp + 24], r9
+    mov qword [rsp + 32], 0
+    mov qword [rsp + 40], 0
+    mov dword [rsp + 48], 0
+
+    mov edi, r12d
+    call lay_find_enclosing_shadow_host
+    mov r13d, eax
+    test r13d, r13d
+    js .fb
+
+    mov rdi, rbx
+    mov esi, r12d
+    lea rdx, [rel str_name]
+    mov ecx, 4
+    lea r8, [rsp + 32]
+    lea r9, [rsp + 40]
+    call lay_get_attr
+    test eax, eax
+    jnz .scan_h
+    mov qword [rsp + 32], 0
+    mov qword [rsp + 40], 0
+
+.scan_h:
+    mov rax, [rbx + LCTX_NODES]
+    movsxd rcx, r13d
+    shl rcx, 7
+    mov r15d, [rax + rcx + NODE_FIRST_CHILD]
+.hl:
+    test r15d, r15d
+    js .chk_fb
+    mov eax, [rsp + 8]
+    cmp eax, [rsp + 12]
+    jge .done
+    mov edi, r15d
+    mov rsi, [rsp + 32]
+    mov rdx, [rsp + 40]
+    call lay_slot_child_matches
+    test eax, eax
+    jz .hn
+    inc dword [rsp + 48]
+    ; Skip hidden / display:none elements
+    mov rax, [rbx + LCTX_NODES]
+    movsxd rcx, r15d
+    shl rcx, 7
+    lea r14, [rax + rcx]
+    cmp dword [r14 + NODE_TYPE], NODE_ELEMENT
+    jne .hadd
+    mov edi, r15d
+    call css_get_ext
+    mov edi, r15d
+    mov rsi, r14
+    mov rdx, rax
+    call lay_node_should_skip
+    test eax, eax
+    jnz .hn
+.hadd:
+    mov eax, [rsp + 8]
+    mov rsi, [rsp + 0]
+    mov [rsi + rax * 4], r15d
+    inc dword [rsp + 8]
+.hn:
+    mov rax, [rbx + LCTX_NODES]
+    movsxd rcx, r15d
+    shl rcx, 7
+    mov r15d, [rax + rcx + NODE_NEXT_SIBLING]
+    jmp .hl
+
+.chk_fb:
+    cmp dword [rsp + 48], 0
+    jg .done
+.fb:
+    mov edi, r12d
+    mov rsi, [rsp + 0]
+    mov edx, [rsp + 8]
+    mov ecx, [rsp + 12]
+    mov r8, [rsp + 16]
+    mov r9, [rsp + 24]
+    call lay_collect_flat
+    mov [rsp + 8], eax
+.done:
+    mov eax, [rsp + 8]
+    add rsp, 64
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    ret
+
+%ifidn __OUTPUT_FORMAT__, elf64
+section .note.GNU-stack noalloc noexec nowrite progbits
+%endif

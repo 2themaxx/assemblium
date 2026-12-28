@@ -191,11 +191,12 @@ def run_mcp_test(binary: str = "./assemblium") -> None:
             "assemblium_screenshot",
             "assemblium_eval",
         }
-        assert set(tools.keys()) == expected_tools, tools.keys()
+        assert expected_tools.issubset(set(tools.keys())), tools.keys()
         for name in expected_tools:
             schema = tools[name]["inputSchema"]
             assert schema["type"] == "object", schema
-            assert "url" in schema["required"], schema
+            if name not in ("assemblium_screenshot", "assemblium_eval"):
+                assert "url" in schema["required"], schema
         assert "expression" in tools["assemblium_eval"]["inputSchema"]["required"]
 
         # 5. tools/call assemblium_fetch

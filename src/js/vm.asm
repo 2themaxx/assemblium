@@ -10,12 +10,13 @@ extern sys_write_all, sys_now_us
 extern sys_socket, sys_connect, sys_close, sys_poll, sys_read, sys_getrandom
 extern str_len, str_eq, str_eq_ci, str_casecmp, str_find_substr
 extern i64_to_dec, u64_to_hex, dec_to_i64, hex_to_u64, url_resolve
-extern http_fetch, http_response_free, http_cookie_get, http_cookie_set
+extern http_fetch, http_response_free, http_cookie_get, http_cookie_get_path, http_cookie_set
 extern dns_resolve, tls_connect, tls_write, tls_read, tls_close, base64_encode
 extern dom_create_node, dom_append_child, dom_remove_child, dom_tag_from_name
 extern dom_get_attr, dom_set_attr, dom_get_by_id, dom_query_selector, dom_query_selector_all
 extern dom_get_text_content, dom_set_text_content
 extern dom_set_inner_html, dom_get_outer_html
+extern dom_attach_shadow, dom_get_shadow_root, dom_get_shadow_host
 extern css_parse_inline_prop, css_parse_color
 extern canvas_create, canvas_find_by_node, canvas_get_info, canvas_set_fill_style
 extern canvas_fill_rect, canvas_clear_rect, canvas_fill_text, canvas_put_rgba
@@ -35,6 +36,7 @@ extern g_proto_prom, es_rtc_poll_all, g_rtc_peer_count
 extern g_proto_map, g_proto_set, g_proto_regexp, es_throw_err, es_nfn_length
 extern g_math_hobj, g_json_hobj
 extern es_webgpu_make_ctx
+extern es_ce_on_connect, es_ce_on_disconnect, es_ce_on_attr, es_ce_upgrade_if_defined, es_mse_on_video_src
 extern js_run_module, js_module_reset
 
 ; ============================================================================
@@ -146,7 +148,7 @@ extern js_run_module, js_module_reset
 %define VAR_SCOPE       36      ; dword
 %define VAR_VAL         40      ; JsVal (24 bytes)
 %define VAR_SIZE        64
-%define VM_MAX_VARS     4096
+%define VM_MAX_VARS     8192
 
 ; JsFunc (384 bytes, max 2048) — first 184 bytes locked to jit.asm FnInfo!
 %define FN_NAME         0       ; 32 bytes
@@ -172,7 +174,7 @@ extern js_run_module, js_module_reset
 %define FN_FLAG_REST    4
 %define FN_FLAG_PSRC    8
 %define FN_FLAG_BOUND   16
-%define VM_MAX_FUNCS    2048
+%define VM_MAX_FUNCS    8192
 %define FN_MAX_PARAMS   16
 
 ; JsListener (8 bytes, max 64)
@@ -197,23 +199,23 @@ extern js_run_module, js_module_reset
 %define TMR_SIZE        32
 %define VM_MAX_TIMERS   64
 
-; Tracked mmap block (16 bytes, max 256)
+; Tracked mmap block (16 bytes, max 1024)
 %define MMAP_PTR        0       ; qword
 %define MMAP_LEN        8       ; qword
 %define MMAP_SIZE       16
-%define VM_MAX_MMAPS    256
+%define VM_MAX_MMAPS    1024
 
 ; Tracked WasmInstance* (8 bytes, max 16)
 %define VM_MAX_WASMS    16
 
-; Shared Lexical Scope Frame JsScope (32 bytes, max 2048)
+; Shared Lexical Scope Frame JsScope (32 bytes, max 65536)
 %define SCP_PARENT      0       ; dword (-1 for global scope 0)
 %define SCP_COUNT       4       ; dword
 %define SCP_CAP         8       ; dword
 %define SCP_FLAGS       12      ; dword (bit0=active, bit1=fn_scope)
 %define SCP_VARS_PTR    16      ; qword (JsVar* array in arena/mmap)
 %define SCP_SIZE        32
-%define VM_MAX_SCOPES   32768
+%define VM_MAX_SCOPES   65536
 
 ; Heap Object JsHeapObj (3872 bytes, max 4096)
 %define OBJF_ACTIVE         0x01
@@ -273,16 +275,16 @@ extern js_run_module, js_module_reset
 %define HOBJ_EXTRA2     16      ; qword (resp body_len / proxy handler_id)
 %define HOBJ_PROPS      24      ; 96 * 40 = 3840 bytes -> 3864 -> align 3872
 %define HOBJ_SIZE       3872
-%define VM_MAX_OBJS     4096
+%define VM_MAX_OBJS     16384
 
-; Heap Array JsHeapArr (32 bytes, max 4096)
+; Heap Array JsHeapArr (32 bytes, max 16384)
 %define HARR_LEN        0       ; dword
 %define HARR_CAP        4       ; dword
 %define HARR_DATA       8       ; qword (JsVal* array)
 %define HARR_FLAGS      16      ; dword (bit0=active, bit1=mmap_backed)
 %define HARR_ALLOC_SZ   20      ; dword
 %define HARR_SIZE       32
-%define VM_MAX_ARRS     4096
+%define VM_MAX_ARRS     16384
 
 ; JsVm Struct (17,174,528 bytes demand-paged) + separate 8 MB arena
 %define VM_DOC          0
@@ -350,43 +352,43 @@ extern js_run_module, js_module_reset
 %define VM_NEXT_TMR_ID  460     ; dword
 %define VM_DOC_OBJ      464     ; dword
 %define VM_HISTORY_IDX  468     ; dword
-; Scaled Demand-Paged Tables (exact match with es_std.asm!)
-%define VM_VARS_OFF     512     ; 4096 * 64 = 262144 -> 262656
-%define VM_FUNCS_OFF    262656  ; 2048 * 384 = 786432 -> 1049088
-%define VM_LSTS_OFF     1049088 ; 64 * 8 = 512 -> 1049600
-%define VM_KEY_LSTS_OFF 1049600 ; 16 * 8 = 128 -> 1049728
-%define VM_TIMERS_OFF   1049728 ; 64 * 32 = 2048 -> 1051776
-%define VM_MMAPS_OFF    1051776 ; 256 * 16 = 4096 -> 1055872
-%define VM_WASMS_OFF    1055872 ; 16 * 8 = 128 -> 1056000
-%define VM_SCOPES_OFF   17174528 ; 32768 * 32 = 1048576 -> 18223104 (placed after VM_OBJS_OFF so all other offsets stay identical!)
-%define VM_ARRS_OFF     1121536 ; 4096 * 32 = 131072 -> 1252608
-%define VM_MT_OFF       1252608 ; 256 * 64 = 16384 -> 1268992
+; Scaled Demand-Paged Tables (exact match with es_std.asm! 0 KB RSS until touched!)
+%define VM_VARS_OFF     512     ; 8192 * 64 = 524288 -> 524800
+%define VM_FUNCS_OFF    524800  ; 8192 * 384 = 3145728 -> 3670528
+%define VM_LSTS_OFF     3670528 ; 64 * 8 = 512 -> 3671040
+%define VM_KEY_LSTS_OFF 3671040 ; 16 * 8 = 128 -> 3671168
+%define VM_TIMERS_OFF   3671168 ; 64 * 32 = 2048 -> 3673216
+%define VM_MMAPS_OFF    3673216 ; 1024 * 16 = 16384 -> 3689600
+%define VM_WASMS_OFF    3689600 ; 16 * 8 = 128 -> 3689728
+%define VM_ARRS_OFF     3689728 ; 16384 * 32 = 524288 -> 4214016
+%define VM_MT_OFF       4214016 ; 256 * 64 = 16384 -> 4230400
 %define VM_MT_CAP       256
 %define MT_FN_IDX       0       ; dword
 %define MT_PROMISE_ID   4       ; dword (-1 if none)
 %define MT_ARG          8       ; 24 bytes (JsVal)
 %define MT_IS_CATCH     32      ; dword
 %define MT_SIZE         64
-%define VM_OBS_OFF      1268992 ; 32 * 16 = 512 -> 1269504
+%define VM_OBS_OFF      4230400 ; 32 * 16 = 512 -> 4230912
 %define VM_OBS_CAP      32
 %define OBS_ACTIVE      0       ; dword
 %define OBS_TARGET      4       ; dword (node_idx)
 %define OBS_CB_FN       8       ; dword (fn_idx)
 %define OBS_OBJ_ID      12      ; dword (observer HOBJ id)
 %define OBS_SIZE        16
-%define VM_SHADOW_OFF   1269504 ; 64 * 8 = 512 -> 1270016
+%define VM_SHADOW_OFF   4230912 ; 64 * 8 = 512 -> 4231424
 %define VM_SHADOW_CAP   64
 %define SHD_HOST        0       ; dword
 %define SHD_ROOT        4       ; dword
 %define SHD_SIZE        8
-%define VM_EV_LSTS_OFF  1270016 ; 512 * 32 = 16384 -> 1286400
-%define VM_EXPANDOS_OFF 1286400 ; 2048 * 8 = 16384 -> 1302784
-%define VM_MAX_EXPANDOS 2048
-%define VM_SYMS_OFF     1302784 ; 256 * 24 = 6144 -> 1308928
-%define VM_OBJS_OFF     1310720 ; 4096 * 3872 = 15859712 -> 17170432
-%define VM_TOTAL_SIZE   18227200
-%define VM_ARENA_CAP    16777216 ; 16 MB demand-paged arena
-%define VM_MAX_STEPS    20000000
+%define VM_EV_LSTS_OFF  4231424 ; 512 * 32 = 16384 -> 4247808
+%define VM_EXPANDOS_OFF 4247808 ; 4096 * 8 = 32768 -> 4280576
+%define VM_MAX_EXPANDOS 4096
+%define VM_SYMS_OFF     4280576 ; 256 * 24 = 6144 -> 4286720
+%define VM_OBJS_OFF     4288512 ; 16384 * 3872 = 63438848 -> 67727360
+%define VM_SCOPES_OFF   67727360 ; 65536 * 32 = 2097152 -> 69824512
+%define VM_TOTAL_SIZE   69828608
+%define VM_ARENA_CAP    67108864 ; 64 MB demand-paged arena (0 KB RSS until touched!)
+%define VM_MAX_STEPS    50000000
 %define VM_MAX_DEPTH    256
 
 ; Token Kinds
@@ -931,8 +933,13 @@ f64_2p52_vm:        dq 0x4330000000000000
 s_append:           db "append", 0
 s_observe:          db "observe", 0
 s_disconnect:       db "disconnect", 0
+s_takeRecords:      db "takeRecords", 0
 s_attachShadow:     db "attachShadow", 0
 s_shadowRoot:       db "shadowRoot", 0
+s_mode:             db "mode", 0
+s_closed:           db "closed", 0
+s_method:           db "method", 0
+s_POST:             db "POST", 0
 s_target:           db "target", 0
 s_childList:        db "childList", 0
 s_attributes:       db "attributes", 0
@@ -5955,6 +5962,9 @@ js_lval_store:
     call dom_set_inner_html
     mov rdi, rbx
     mov esi, r15d
+    call es_ce_on_connect
+    mov rdi, rbx
+    mov esi, r15d
     lea rdx, [rel s_childList]
     mov ecx, 9
     call vm_notify_mutation
@@ -9143,8 +9153,9 @@ vm_exec_fetch:
     push r14
     push r15
     ; Stack: [rsp..1343]=HttpResponse, [rsp+1344..2367]=resolved_url(1024),
-    ;        [rsp+2368]=uptr, [rsp+2376]=ulen, [rsp+2384..2407]=tmp_val
-    sub rsp, 2416
+    ;        [rsp+2368]=uptr, [rsp+2376]=ulen, [rsp+2384..2407]=tmp_val,
+    ;        [rsp+2408]=http_method, [rsp+2416]=post_ptr, [rsp+2424]=post_len
+    sub rsp, 2448
     mov rbx, rdi
     mov r12, rsi
     mov r13, rdx
@@ -9157,9 +9168,68 @@ vm_exec_fetch:
     xor r14d, r14d              ; status = 0
     xor r15, r15                ; body_ptr = 0
     mov qword [rsp + 2376], 0   ; body_len = 0
+    mov qword [rsp + 2408], HTTP_GET
+    mov qword [rsp + 2416], 0
+    mov qword [rsp + 2424], 0
 
     cmp qword [r12 + PF_ARGC], 1
     jb .mk_resp
+    ; Parse optional 2nd argument opts = { method, headers, body }
+    cmp qword [r12 + PF_ARGC], 2
+    jb .f_url
+    cmp dword [r12 + PF_ARGS + VAL_SIZE + VAL_TYPE], JVT_HOBJ
+    jne .f_url
+    mov esi, [r12 + PF_ARGS + VAL_SIZE + VAL_DATA]
+    push rsi
+    mov rdi, rbx
+    lea rdx, [rel s_method]
+    mov ecx, 6
+    lea r8, [rsp + 8 + 2384]
+    call vm_hobj_get
+    test eax, eax
+    jz .f_opt_body
+    mov rdi, rbx
+    lea rsi, [rsp + 8 + 2384]
+    lea rdx, [rsp + 8 + 2368]
+    lea rcx, [rsp + 8 + 2376]
+    call val_to_str
+    mov rdi, [rsp + 8 + 2368]
+    mov rsi, [rsp + 8 + 2376]
+    lea rdx, [rel s_POST]
+    mov ecx, 4
+    call str_eq_ci
+    test eax, eax
+    jz .f_opt_body
+    mov qword [rsp + 8 + 2408], HTTP_POST
+.f_opt_body:
+    pop rsi
+    mov rdi, rbx
+    lea rdx, [rel s_body]
+    mov ecx, 4
+    lea r8, [rsp + 2384]
+    call vm_hobj_get
+    test eax, eax
+    jz .f_url
+    mov eax, [rsp + 2384 + VAL_TYPE]
+    cmp eax, JVT_NULL
+    je .f_url
+    cmp eax, JVT_BYTES
+    je .f_body_raw
+    cmp eax, JVT_STR
+    je .f_body_raw
+    mov rdi, rbx
+    lea rsi, [rsp + 2384]
+    lea rdx, [rsp + 2416]
+    lea rcx, [rsp + 2424]
+    call val_to_str
+    jmp .f_url
+.f_body_raw:
+    mov rax, [rsp + 2384 + VAL_DATA]
+    mov [rsp + 2416], rax
+    mov rax, [rsp + 2384 + VAL_LEN]
+    mov [rsp + 2424], rax
+
+.f_url:
     mov rdi, rbx
     lea rsi, [r12 + PF_ARGS]
     lea rdx, [rsp + 2368]
@@ -9183,9 +9253,9 @@ vm_exec_fetch:
     mov rdi, [rsp + 2368]
     mov rsi, [rsp + 2376]
 .do_http:
-    mov edx, HTTP_GET
-    xor ecx, ecx
-    xor r8d, r8d
+    mov rdx, [rsp + 2408]
+    mov rcx, [rsp + 2416]
+    mov r8, [rsp + 2424]
     mov r9, rsp
     call http_fetch
     mov r14d, [rsp + RESP_STATUS]
@@ -9263,7 +9333,7 @@ vm_exec_fetch:
     mov [r13 + VAL_DATA], rax
 
 .done:
-    add rsp, 2416
+    add rsp, 2448
     pop r15
     pop r14
     pop r13
@@ -11915,9 +11985,20 @@ js_parse_postfix:
     call vm_get_cookie_host
     mov rdi, [rsp + PF_P1]
     mov rsi, [rsp + PF_L1]
-    lea rdx, [rsp + PF_SCRATCH]
-    mov ecx, 1023
-    call http_cookie_get
+    xor edx, edx
+    xor ecx, ecx
+    mov rax, [rbx + VM_DOC]
+    test rax, rax
+    jz .gd_ck_call
+    mov rax, [rax + DOC_BASE_URL_PTR]
+    test rax, rax
+    jz .gd_ck_call
+    lea rdx, [rax + URL_PATH]
+    mov ecx, [rax + URL_PATH_LEN]
+.gd_ck_call:
+    lea r8, [rsp + PF_SCRATCH]
+    mov r9d, 1023
+    call http_cookie_get_path
     test rax, rax
     js .gd_ck_empty
     mov r15, rax
@@ -12407,7 +12488,29 @@ js_parse_postfix:
     mov ecx, 8
     call str_eq
     test eax, eax
+    jnz .bs_sub
+    ; Allow .then(fn) directly on JVT_BYTES (e.g. resp.arrayBuffer().then(buf => ...))!
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_then]
+    mov ecx, 4
+    call str_eq
+    test eax, eax
     jz .loop
+    sub rsp, 32
+    mov rdi, rbx
+    lea rsi, [rsp + 32 + PF_OBJ]
+    mov rdx, rsp
+    call vm_promise_wrap
+    mov esi, [rsp + VAL_DATA]
+    add rsp, 32
+    mov rdi, rbx
+    mov rdx, rsp
+    mov rcx, r12
+    xor r8d, r8d
+    call vm_promise_then_catch
+    jmp .loop
+.bs_sub:
     mov r8, [rsp + PF_OBJ + VAL_LEN]
     xor r9, r9
     mov r10, r8
@@ -12846,14 +12949,52 @@ js_parse_postfix:
     mov rdi, [rsp + PF_P1]
     mov rsi, [rsp + PF_L1]
     call dom_tag_from_name
-    mov edx, eax
+    mov r14d, eax               ; tag_id
     mov rdi, [rbx + VM_DOC]
     mov esi, NODE_ELEMENT
+    mov edx, r14d
     call dom_create_node
     test rax, rax
     js .loop
+    mov r15, rax                ; new node_idx
+    ; If TAG_UNKNOWN (e.g. custom element <my-player>), store lowercase tag name in NODE_TEXT_PTR/LEN
+    cmp r14d, TAG_UNKNOWN
+    jne .ce_el_done
+    mov rdi, [rbx + VM_DOC]
+    lea rdi, [rdi + DOC_ARENA]
+    mov rsi, [rsp + PF_P1]
+    mov rdx, [rsp + PF_L1]
+    call arena_strdup
+    test rax, rax
+    jz .ce_el_done
+    mov rcx, [rsp + PF_L1]
+    xor r8d, r8d
+.ce_el_lc:
+    cmp r8, rcx
+    jae .ce_el_st
+    movzx edx, byte [rax + r8]
+    cmp dl, 'A'
+    jb .ce_el_lcn
+    cmp dl, 'Z'
+    ja .ce_el_lcn
+    or dl, 32
+    mov [rax + r8], dl
+.ce_el_lcn:
+    inc r8
+    jmp .ce_el_lc
+.ce_el_st:
+    mov rdi, [rbx + VM_DOC]
+    mov rdx, [rdi + DOC_NODES_PTR]
+    mov r8, r15
+    shl r8, 7
+    mov [rdx + r8 + NODE_TEXT_PTR], rax
+    mov [rdx + r8 + NODE_TEXT_LEN], ecx
+    mov rdi, rbx
+    mov esi, r15d
+    call es_ce_upgrade_if_defined
+.ce_el_done:
     mov dword [r12 + VAL_TYPE], JVT_NODE
-    mov [r12 + VAL_DATA], rax
+    mov [r12 + VAL_DATA], r15
     jmp .loop
 
 .mc_node:
@@ -12876,6 +13017,9 @@ js_parse_postfix:
     call dom_append_child
     mov rax, [rbx + VM_DOC]
     mov dword [rax + DOC_DIRTY], 1
+    mov rdi, rbx
+    mov esi, [rsp + PF_ARGS + VAL_DATA]
+    call es_ce_on_connect
     mov rdi, rbx
     mov esi, r15d
     lea rdx, [rel s_childList]
@@ -12904,6 +13048,9 @@ js_parse_postfix:
     call dom_remove_child
     mov rax, [rbx + VM_DOC]
     mov dword [rax + DOC_DIRTY], 1
+    mov rdi, rbx
+    mov esi, [rsp + PF_ARGS + VAL_DATA]
+    call es_ce_on_disconnect
     mov rdi, rbx
     mov esi, r15d
     lea rdx, [rel s_childList]
@@ -13066,15 +13213,58 @@ js_parse_postfix:
     lea rdx, [rsp + PF_P2]
     lea rcx, [rsp + PF_L2]
     call val_to_str
+    ; Capture previous attribute value for Custom Elements attributeChangedCallback
+    sub rsp, 32
+    mov qword [rsp + 0], 0
+    mov qword [rsp + 8], 0
     mov rdi, [rbx + VM_DOC]
     mov esi, r15d
-    mov rdx, [rsp + PF_P1]
-    mov rcx, [rsp + PF_L1]
-    mov r8, [rsp + PF_P2]
-    mov r9, [rsp + PF_L2]
+    mov rdx, [rsp + 32 + PF_P1]
+    mov rcx, [rsp + 32 + PF_L1]
+    lea r8, [rsp + 0]
+    lea r9, [rsp + 8]
+    call dom_get_attr
+    mov [rsp + 16], eax         ; had_old
+    mov rdi, [rbx + VM_DOC]
+    mov esi, r15d
+    mov rdx, [rsp + 32 + PF_P1]
+    mov rcx, [rsp + 32 + PF_L1]
+    mov r8, [rsp + 32 + PF_P2]
+    mov r9, [rsp + 32 + PF_L2]
     call dom_set_attr
     mov rax, [rbx + VM_DOC]
     mov dword [rax + DOC_DIRTY], 1
+    ; Fire Custom Element attributeChangedCallback if registered
+    mov rdi, rbx
+    mov esi, r15d
+    mov rdx, [rsp + 32 + PF_P1]
+    mov rcx, [rsp + 32 + PF_L1]
+    mov r8, [rsp + 0]
+    mov r9, [rsp + 8]
+    cmp dword [rsp + 16], 0
+    jne .sa_old_ok
+    xor r8d, r8d
+    xor r9d, r9d
+.sa_old_ok:
+    push qword [rsp + 32 + PF_L2]
+    push qword [rsp + 40 + PF_P2]
+    call es_ce_on_attr
+    add rsp, 16
+    ; If setting "src" on <video>/<audio>, check MSE blob:assemblium/<id> binding!
+    mov rdi, [rsp + 32 + PF_P1]
+    mov rsi, [rsp + 32 + PF_L1]
+    lea rdx, [rel s_src]
+    mov ecx, 3
+    call str_eq_ci
+    test eax, eax
+    jz .sa_mut
+    mov rdi, rbx
+    mov esi, r15d
+    mov rdx, [rsp + 32 + PF_P2]
+    mov rcx, [rsp + 32 + PF_L2]
+    call es_mse_on_video_src
+.sa_mut:
+    add rsp, 32
     mov rdi, rbx
     mov esi, r15d
     lea rdx, [rel s_attributes]
@@ -13147,6 +13337,7 @@ js_parse_postfix:
     mov rdi, rbx
     mov esi, r15d
     mov rdx, r12
+    mov rcx, rsp
     call vm_attach_shadow
     jmp .loop
 .mc_node_qs:
@@ -17776,7 +17967,7 @@ js_run_scripts:
     js .next
     cmp qword [rsp + 560 + RESP_BODY_PTR], 0
     je .src_free
-    cmp qword [rsp + 560 + RESP_BODY_LEN], 2097152
+    cmp qword [rsp + 560 + RESP_BODY_LEN], 8388608
     ja .src_free
     cmp dword [rsp + 32], 0
     jne .src_run_mod
@@ -17817,7 +18008,7 @@ js_run_scripts:
     mov edx, [rax + rcx + NODE_TEXT_LEN]
     test edx, edx
     jz .cnext
-    cmp edx, 2097152
+    cmp edx, 8388608
     ja .cnext
     cmp dword [rsp + 32], 0
     jne .run_inline_mod
@@ -24298,7 +24489,7 @@ vm_exec_mutobs_method:
     mov ecx, 10
     call str_eq
     test eax, eax
-    jz .done
+    jz .mo_tr
     mov edx, [r12 + PF_OBJ + VAL_DATA]
     xor ecx, ecx
 .disc_l:
@@ -24312,6 +24503,20 @@ vm_exec_mutobs_method:
 .disc_n:
     inc ecx
     jmp .disc_l
+
+.mo_tr:
+    mov rdi, [r12 + PF_MPTR]
+    mov rsi, [r12 + PF_MLEN]
+    lea rdx, [rel s_takeRecords]
+    mov ecx, 11
+    call str_eq
+    test eax, eax
+    jz .done
+    mov rdi, rbx
+    mov esi, 4
+    call vm_harr_new
+    mov dword [r13 + VAL_TYPE], JVT_ARR
+    mov [r13 + VAL_DATA], rax
 
 .done:
     pop r14
@@ -24423,70 +24628,87 @@ vm_notify_mutation:
     pop rbx
     ret
 
-; vm_attach_shadow(rdi=vm, esi=host_node_idx, rdx=out_val)
+; vm_attach_shadow(rdi=vm, esi=host_node_idx, rdx=out_val, rcx=pf)
 vm_attach_shadow:
     push rbx
     push r12
     push r13
+    push r14
+    sub rsp, 40                 ; [rsp..23]=tmp_val, [rsp+24]=p, [rsp+32]=l
     mov rbx, rdi
     mov r12d, esi
     mov r13, rdx
+    mov r14, rcx
 
     ; Return existing shadowRoot if already attached
-    mov rdi, rbx
+    mov rdi, [rbx + VM_DOC]
     mov esi, r12d
-    call vm_get_shadow_root
+    call dom_get_shadow_root
     test eax, eax
     jns .ret_sr
 
-    mov rdi, [rbx + VM_DOC]
-    mov esi, NODE_ELEMENT
-    mov edx, TAG_DIV
-    call dom_create_node
-    test rax, rax
-    js .done
-    push rax
+    ; Parse optional { mode: "closed" | "open" }
+    xor edx, edx                ; mode = 0 ("open")
+    test r14, r14
+    jz .do_attach
+    cmp qword [r14 + PF_ARGC], 1
+    jb .do_attach
+    cmp dword [r14 + PF_ARGS + VAL_TYPE], JVT_HOBJ
+    jne .do_attach
+    mov rdi, rbx
+    mov esi, [r14 + PF_ARGS + VAL_DATA]
+    lea rdx, [rel s_mode]
+    mov ecx, 4
+    mov r8, rsp
+    call vm_hobj_get
+    xor edx, edx
+    test eax, eax
+    jz .do_attach
+    mov rdi, rbx
+    mov rsi, rsp
+    lea rdx, [rsp + 24]
+    lea rcx, [rsp + 32]
+    call val_to_str
+    mov rdi, [rsp + 24]
+    mov rsi, [rsp + 32]
+    lea rdx, [rel s_closed]
+    mov ecx, 6
+    call str_eq
+    mov edx, eax                ; 1 if "closed", 0 otherwise
+
+.do_attach:
     mov rdi, [rbx + VM_DOC]
     mov esi, r12d
-    mov edx, eax
-    call dom_append_child
-    pop rax
-    ; Mark host node with NFLAG_HAS_SHADOW
-    mov r8, [rbx + VM_DOC]
-    mov r9, [r8 + DOC_NODES_PTR]
-    movsxd rcx, r12d
-    shl rcx, 7
-    or dword [r9 + rcx + NODE_FLAGS], NFLAG_HAS_SHADOW
-    mov dword [r8 + DOC_DIRTY], 1
-    ; Record binding in VM_SHADOW_OFF
-    mov ecx, [rbx + VM_SHADOW_CNT]
-    cmp ecx, VM_SHADOW_CAP
-    jae .ret_sr
-    inc dword [rbx + VM_SHADOW_CNT]
-    mov [rbx + VM_SHADOW_OFF + rcx*8 + SHD_HOST], r12d
-    mov [rbx + VM_SHADOW_OFF + rcx*8 + SHD_ROOT], eax
+    call dom_attach_shadow
+    test eax, eax
+    js .done
 .ret_sr:
     mov dword [r13 + VAL_TYPE], JVT_NODE
     mov [r13 + VAL_DATA], rax
     mov qword [r13 + VAL_LEN], 0
 .done:
+    add rsp, 40
+    pop r14
     pop r13
     pop r12
     pop rbx
     ret
 
-; vm_get_shadow_root(rdi=vm, esi=host_node_idx) -> eax = shadow_node_idx or -1
+; vm_get_shadow_root(rdi=vm, esi=host_node_idx) -> eax = shadow_node_idx or -1 (null if closed)
 vm_get_shadow_root:
-    xor ecx, ecx
-.l:
-    cmp ecx, [rdi + VM_SHADOW_CNT]
-    jae .miss
-    cmp [rdi + VM_SHADOW_OFF + rcx*8 + SHD_HOST], esi
-    je .hit
-    inc ecx
-    jmp .l
-.hit:
-    mov eax, [rdi + VM_SHADOW_OFF + rcx*8 + SHD_ROOT]
+    mov r8, [rdi + VM_DOC]
+    mov rdi, r8
+    push r8
+    call dom_get_shadow_root
+    pop r8
+    test eax, eax
+    js .miss
+    ; Per Shadow DOM v1 spec, element.shadowRoot returns null for closed shadow roots (flag 0x100)
+    mov r9, [r8 + DOC_NODES_PTR]
+    movsxd rcx, eax
+    shl rcx, 7
+    test dword [r9 + rcx + NODE_FLAGS], 0x100
+    jnz .miss
     ret
 .miss:
     mov eax, -1

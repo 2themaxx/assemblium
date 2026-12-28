@@ -33,6 +33,7 @@ SRCS_COMMON := \
 	src/net/webrtc.asm \
 	src/net/cdp.asm \
 	src/net/mcp.asm \
+	src/net/serve.asm \
 	src/dom/html.asm \
 	src/dom/css.asm \
 	src/js/regex.asm \
@@ -50,6 +51,7 @@ SRCS_COMMON := \
 	src/render/svg.asm \
 	src/render/vp8.asm \
 	src/render/h264.asm \
+	src/render/aac.asm \
 	src/render/audio_dec.asm \
 	src/render/mp4.asm \
 	src/render/woff.asm \
@@ -63,6 +65,7 @@ SRCS_COMMON := \
 	src/render/pdf.asm \
 	src/render/pdf_view.asm \
 	src/render/layout.asm \
+	src/render/a11y.asm \
 	src/render/devtools.asm \
 	src/media/audio.asm \
 	src/cli/markdown.asm
@@ -163,11 +166,11 @@ bench-chromium: assemblium
 	@python3 benchmarks/run_chromium_bench.py
 
 release: assemblium
-	@mkdir -p build/release/assemblium-v0.9.1-linux-x86_64
-	@cp assemblium LICENSE README.md Dockerfile build/release/assemblium-v0.9.1-linux-x86_64/
-	@tar -czf build/release/assemblium-v0.9.1-linux-x86_64.tar.gz -C build/release assemblium-v0.9.1-linux-x86_64
-	@(cd build/release && sha256sum assemblium-v0.9.1-linux-x86_64.tar.gz > SHA256SUMS)
-	@ls -lh build/release/assemblium-v0.9.1-linux-x86_64.tar.gz
+	@mkdir -p build/release/assemblium-v0.10.0-linux-x86_64
+	@cp assemblium LICENSE README.md BENCHMARKS.md Dockerfile build/release/assemblium-v0.10.0-linux-x86_64/
+	@tar -czf build/release/assemblium-v0.10.0-linux-x86_64.tar.gz -C build/release assemblium-v0.10.0-linux-x86_64
+	@(cd build/release && sha256sum assemblium-v0.10.0-linux-x86_64.tar.gz > SHA256SUMS)
+	@ls -lh build/release/assemblium-v0.10.0-linux-x86_64.tar.gz
 	@cat build/release/SHA256SUMS
 
 clean:

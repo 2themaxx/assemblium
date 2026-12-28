@@ -26,17 +26,30 @@
 ; Syscall, memory, and string helpers
 extern sys_socket, sys_setsockopt, sys_bind, sys_listen, sys_accept
 extern sys_close, sys_poll, sys_read, sys_sendto, sys_read_full
-extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero
-extern str_len, str_eq, str_casecmp, str_find_substr, str_find_substr_ci
+extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero, arena_alloc
+extern str_len, str_eq, str_eq_ci, str_casecmp, str_find_substr, str_find_substr_ci
 extern u64_to_dec, i64_to_dec, dec_to_i64, hex_to_u64
+extern url_parse, url_resolve
 
-; Browser / DOM / JS / Render externs
-extern browser_navigate
+; Browser / DOM / JS / Render / A11y / Cookie externs
+extern browser_navigate, browser_submit_form
 extern dom_query_selector, dom_query_selector_all, dom_get_outer_html
-extern js_eval
-extern css_apply_document, layout_build, layout_paint
+extern dom_get_attr, dom_set_attr, dom_get_text_content
+extern js_eval, js_trigger_click, js_dispatch_key
+extern css_apply_document, css_set_viewport, layout_build, layout_paint, layout_hit_test
+extern fb_resize
 extern devtools_apply_style_edit
 extern png_encode
+extern a11y_build, a11y_format_cdp_json
+extern http_cookie_get_all_json, http_cookie_set_cdp, http_cookie_delete_cdp
+
+; Multi-tab target table slot (256 bytes x MAX_TABS=8 in .bss)
+%define CTGT_USED           0       ; dword (1 if active)
+%define CTGT_ID_NUM         4       ; dword (1, 2, 3, ...)
+%define CTGT_TID            8       ; 24 bytes ("PAGE1", "page-2", ...)
+%define CTGT_SID            32      ; 24 bytes ("S1", "S2", ...)
+%define CTGT_URL            56      ; 200 bytes (NUL-terminated)
+%define CTGT_SIZE           256
 
 section .rodata
 
@@ -76,17 +89,19 @@ http_404_resp:  db "HTTP/1.1 404 Not Found", 13, 10
 http_404_len    equ $ - http_404_resp
 
 ; /json/version fragments
-j_ver_pre:      db '{"Browser":"Assemblium/0.9.1","Protocol-Version":"1.3",'
-                db '"User-Agent":"Assemblium/0.9 (x86_64; Pure ASM)",'
-                db '"V8-Version":"0.9.1-asm",'
+j_ver_pre:      db '{"Browser":"Assemblium/0.10.0","Protocol-Version":"1.3",'
+                db '"User-Agent":"Assemblium/0.10.0 (x86_64; Pure ASM)",'
+                db '"V8-Version":"0.10.0-asm",'
                 db '"webSocketDebuggerUrl":"ws://127.0.0.1:', 0
 j_ver_ws_suf:   db '/devtools/browser/1"}', 0
 
 ; /json/list fragments
-j_list_pre:     db '[{"description":"","devtoolsFrontendUrl":"","id":"PAGE1","title":"', 0
+j_list_item_p1: db '{"description":"","devtoolsFrontendUrl":"","id":"', 0
+j_list_item_p2: db '","title":"', 0
 j_list_mid1:    db '","type":"page","url":"', 0
 j_list_mid2:    db '","webSocketDebuggerUrl":"ws://127.0.0.1:', 0
-j_list_suf:     db '/devtools/page/1"}]', 0
+j_list_item_p3: db '/devtools/page/', 0
+j_list_item_p4: db '"}', 0
 
 s_dev_browser:  db "/devtools/browser"
 s_dev_browser_l equ $ - s_dev_browser
@@ -94,6 +109,10 @@ s_def_title:    db "Assemblium"
 s_def_title_l   equ $ - s_def_title
 s_about_blank:  db "about:blank"
 s_about_blank_l equ $ - s_about_blank
+s_page1:        db "PAGE1", 0
+s_s1:           db "S1", 0
+s_page_pre:     db "page-", 0
+s_slash:        db "/", 0
 
 ; JSON-RPC keys
 k_id:           db "id"
@@ -103,12 +122,46 @@ k_sessionId:    db "sessionId"
 k_url:          db "url"
 k_selector:     db "selector"
 k_nodeId:       db "nodeId"
+k_backendId:    db "backendNodeId"
+k_objectId:     db "objectId"
 k_expression:   db "expression"
 k_fn_decl:      db "functionDeclaration"
 k_ret_by_val:   db "returnByValue"
 k_world_name:   db "worldName"
 k_edits:        db "edits"
 k_text:         db "text"
+k_type:         db "type"
+k_x:            db "x"
+k_y:            db "y"
+k_deltaY:       db "deltaY"
+k_key:          db "key"
+k_width:        db "width"
+k_height:       db "height"
+k_name:         db "name"
+k_value:        db "value"
+k_domain:       db "domain"
+k_path:         db "path"
+k_secure:       db "secure"
+k_httpOnly:     db "httpOnly"
+k_cookies:      db "cookies"
+k_targetId:     db "targetId"
+
+; Attribute / input / event keyword literals
+ca_href:        db "href"
+ca_type:        db "type"
+ca_value:       db "value"
+ca_checked:     db "checked"
+cv_checkbox:    db "checkbox"
+cv_radio:       db "radio"
+cv_submit:      db "submit"
+cv_button:      db "button"
+cv_mouseMoved:  db "mouseMoved"
+cv_mousePress:  db "mousePressed"
+cv_mouseRel:    db "mouseReleased"
+cv_mouseWheel:  db "mouseWheel"
+cv_keyUp:       db "keyUp"
+cv_Backspace:   db "Backspace"
+cv_Enter:       db "Enter"
 
 ; CDP method names
 m_browser_ver:  db "Browser.getVersion"
@@ -125,6 +178,10 @@ m_get_tgt_info: db "Target.getTargetInfo"
 m_get_tgt_info_l equ $ - m_get_tgt_info
 m_attach_tgt:   db "Target.attachToTarget"
 m_attach_tgt_l  equ $ - m_attach_tgt
+m_create_tgt:   db "Target.createTarget"
+m_create_tgt_l  equ $ - m_create_tgt
+m_close_tgt:    db "Target.closeTarget"
+m_close_tgt_l   equ $ - m_close_tgt
 m_page_enable:  db "Page.enable"
 m_page_enable_l equ $ - m_page_enable
 m_page_ftree:   db "Page.getFrameTree"
@@ -155,8 +212,38 @@ m_dom_qsa:      db "DOM.querySelectorAll"
 m_dom_qsa_l     equ $ - m_dom_qsa
 m_dom_outer:    db "DOM.getOuterHTML"
 m_dom_outer_l   equ $ - m_dom_outer
+m_dom_box:      db "DOM.getBoxModel"
+m_dom_box_l     equ $ - m_dom_box
+m_dom_quads:    db "DOM.getContentQuads"
+m_dom_quads_l   equ $ - m_dom_quads
+m_dom_desc:     db "DOM.describeNode"
+m_dom_desc_l    equ $ - m_dom_desc
+m_dom_resolve:  db "DOM.resolveNode"
+m_dom_resolve_l equ $ - m_dom_resolve
 m_css_set_txt:  db "CSS.setStyleTexts"
 m_css_set_txt_l equ $ - m_css_set_txt
+m_a11y_tree:    db "Accessibility.getFullAXTree"
+m_a11y_tree_l   equ $ - m_a11y_tree
+m_inp_mouse:    db "Input.dispatchMouseEvent"
+m_inp_mouse_l   equ $ - m_inp_mouse
+m_inp_key:      db "Input.dispatchKeyEvent"
+m_inp_key_l     equ $ - m_inp_key
+m_inp_text:     db "Input.insertText"
+m_inp_text_l    equ $ - m_inp_text
+m_emu_metrics:  db "Emulation.setDeviceMetricsOverride"
+m_emu_metrics_l equ $ - m_emu_metrics
+m_net_getck:    db "Network.getCookies"
+m_net_getck_l   equ $ - m_net_getck
+m_sto_getck:    db "Storage.getCookies"
+m_sto_getck_l   equ $ - m_sto_getck
+m_net_setck:    db "Network.setCookie"
+m_net_setck_l   equ $ - m_net_setck
+m_net_setcks:   db "Network.setCookies"
+m_net_setcks_l  equ $ - m_net_setcks
+m_sto_setcks:   db "Storage.setCookies"
+m_sto_setcks_l  equ $ - m_sto_setcks
+m_net_delck:    db "Network.deleteCookies"
+m_net_delck_l   equ $ - m_net_delck
 
 ; Playwright expression pattern detectors
 p_commonjs:     db "__commonJS"
@@ -175,6 +262,49 @@ p_cleanup_shot: db "__pwCleanupScreenshot"
 p_cleanup_shot_l equ $ - p_cleanup_shot
 p_doc_title:    db "document.title"
 p_doc_title_l   equ $ - p_doc_title
+p_pw_qsa:       db "injected2.querySelectorAll("
+p_pw_qsa_l      equ $ - p_pw_qsa
+p_pw_r_box:     db "r.box"
+p_pw_r_box_l    equ $ - p_pw_r_box
+p_pw_r_att:     db "r.attached"
+p_pw_r_att_l    equ $ - p_pw_r_att
+p_pw_r_elem:    db "r.element"
+p_pw_r_elem_l   equ $ - p_pw_r_elem
+p_pw_fill:      db "injected.fill("
+p_pw_fill_l     equ $ - p_pw_fill
+p_pw_chk_st:    db "checkElementStates"
+p_pw_chk_st_l   equ $ - p_pw_chk_st
+p_pw_hit_int:   db "setupHitTargetInterceptor"
+p_pw_hit_int_l  equ $ - p_pw_hit_int
+p_pw_h_stop:    db "h.stop()"
+p_pw_h_stop_l   equ $ - p_pw_h_stop
+p_pw_scroll:    db "scrollIntoView"
+p_pw_scroll_l   equ $ - p_pw_scroll
+p_pw_vp_wh:     db "width: innerWidth"
+p_pw_vp_wh_l    equ $ - p_pw_vp_wh
+p_pw_bdr_w:     db "getElementBorderWidth"
+p_pw_bdr_w_l    equ $ - p_pw_bdr_w
+p_pw_exp_hit:   db "expectHitTarget"
+p_pw_exp_hit_l  equ $ - p_pw_exp_hit
+p_pw_is_conn:   db "isConnected"
+p_pw_is_conn_l  equ $ - p_pw_is_conn
+p_pw_focus_n:   db "focusNode"
+p_pw_focus_n_l  equ $ - p_pw_focus_n
+p_pw_preview:   db "previewNode"
+p_pw_preview_l  equ $ - p_pw_preview
+p_pw_bcr:       db "getBoundingClientRect"
+p_pw_bcr_l      equ $ - p_pw_bcr
+p_pw_txt_cnt:   db "textContent"
+p_pw_txt_cnt_l  equ $ - p_pw_txt_cnt
+p_pw_inp_val:   db ".value"
+p_pw_inp_val_l  equ $ - p_pw_inp_val
+p_pw_el_len:    db "=> elements.length"
+p_pw_el_len_l   equ $ - p_pw_el_len
+p_node_pre:     db '"node-'
+p_res_pre:      db '"res-'
+p_res_none:     db '"res-none"'
+p_src_comma:    db '"source","'
+p_src_colon:    db '"source":"'
 p_arrow:        db "=>"
 p_function:     db "function"
 p_return:       db "return"
@@ -187,16 +317,71 @@ p_undefined:    db "undefined"
 r_id_pre:       db '{"id":', 0
 r_sid_mid:      db ',"sessionId":"', 0
 r_quote:        db '"', 0
-r_browser_ver:  db ',"result":{"protocolVersion":"1.3","product":"Assemblium/0.9.1",'
-                db '"revision":"v0.9.1","userAgent":"Assemblium/0.9 (x86_64; Pure ASM)",'
-                db '"jsVersion":"0.9.1-asm"}}', 0
+r_browser_ver:  db ',"result":{"protocolVersion":"1.3","product":"Assemblium/0.10.0",'
+                db '"revision":"v0.10.0","userAgent":"Assemblium/0.10.0 (x86_64; Pure ASM)",'
+                db '"jsVersion":"0.10.0-asm"}}', 0
 r_browser_ctxs: db ',"result":{"browserContextIds":[]}}', 0
-r_targets_pre:  db ',"result":{"targetInfos":[{"targetId":"PAGE1","type":"page","title":"', 0
-r_tgt_info_pre: db ',"result":{"targetInfo":{"targetId":"PAGE1","type":"page","title":"', 0
+r_targets_open: db ',"result":{"targetInfos":[', 0
+r_tgt_item_p1:  db '{"targetId":"', 0
+r_tgt_item_p2:  db '","type":"page","title":"', 0
 r_targets_mid:  db '","url":"', 0
-r_targets_suf:  db '","attached":true,"canAccessOpener":false,"browserContextId":"DEFAULT"}]}}', 0
+r_tgt_item_p3:  db '","attached":true,"canAccessOpener":false,"browserContextId":"DEFAULT"}', 0
+r_targets_close: db ']}}', 0
+r_tgt_info_pre: db ',"result":{"targetInfo":{"targetId":"PAGE1","type":"page","title":"', 0
 r_tgt_info_suf: db '","attached":true,"canAccessOpener":false,"browserContextId":"DEFAULT"}}}', 0
-r_attach_tgt:   db ',"result":{"sessionId":"S1"}}', 0
+r_attach_pre:   db ',"result":{"sessionId":"', 0
+r_attach_suf:   db '"}}', 0
+r_createtgt_pre: db ',"result":{"targetId":"', 0
+r_createtgt_suf: db '"}}', 0
+r_success_true: db ',"result":{"success":true}}', 0
+r_res_colon:    db ',"result":', 0
+r_close_brace:  db '}', 0
+r_cookies_pre:  db ',"result":{"cookies":', 0
+r_cookies_exp:  db ',"expires":-1'
+r_cookies_suf:  db '}}', 0
+r_box_p1:       db ',"result":{"model":{"content":[', 0
+r_box_p2:       db '],"padding":[', 0
+r_box_p3:       db '],"border":[', 0
+r_box_p4:       db '],"margin":[', 0
+r_box_p5:       db '],"width":', 0
+r_box_p6:       db ',"height":', 0
+r_box_p7:       db '}}}', 0
+r_quads_pre:    db ',"result":{"quads":[[', 0
+r_quads_suf:    db ']]}}', 0
+r_desc_pre:     db ',"result":{"node":{"nodeId":', 0
+r_desc_mid:     db ',"backendNodeId":', 0
+r_desc_suf:     db ',"nodeType":1,"nodeName":"DIV","localName":"div","nodeValue":"","frameId":"1"}}}', 0
+r_resnode_pre:  db ',"result":{"object":{"type":"object","subtype":"node","objectId":"node-', 0
+r_resnode_suf:  db '"}}}', 0
+r_node_err:     db ',"error":{"code":-32000,"message":"Could not find node with given id"}}', 0
+r_pw_res_pre:   db ',"result":{"result":{"type":"object","objectId":"res-', 0
+r_pw_node_pre:  db ',"result":{"result":{"type":"object","subtype":"node","objectId":"node-', 0
+r_pw_id_suf:    db '"}}}', 0
+r_pw_hit_obj:   db ',"result":{"result":{"type":"object","objectId":"hit-1"}}}', 0
+r_pw_att_true:  db ',"result":{"result":{"type":"object","value":["o","log","","visible",true,"attached",true]}}}', 0
+r_pw_att_false: db ',"result":{"result":{"type":"object","value":["o","log","","visible",false,"attached",false]}}}', 0
+r_pw_needsinp:  db ',"result":{"result":{"type":"string","value":"needsinput"}}}', 0
+r_pw_done_str:  db ',"result":{"result":{"type":"string","value":"done"}}}', 0
+r_pw_bdr_zero:  db ',"result":{"result":{"type":"object","value":["o","left",0,"top",0]}}}', 0
+r_pw_bool_true: db ',"result":{"result":{"type":"boolean","value":true}}}', 0
+r_pw_prev_str:  db ',"result":{"result":{"type":"string","value":"JSHandle@node"}}}', 0
+r_pw_no_res:    db ',"result":{"result":{"type":"string","value":"--playwright--no--result--value--"}}}', 0
+r_pw_vp_p1:     db ',"result":{"result":{"type":"object","value":["o","width",', 0
+r_pw_vp_p2:     db ',"height",', 0
+r_pw_vp_p3:     db ']}}}', 0
+r_pw_box_p1:    db ',"result":{"result":{"type":"object","value":["o","log","","success",true,"box",["o","x",', 0
+r_pw_box_p2:    db ',"y",', 0
+r_pw_box_p3:    db ',"width",', 0
+r_pw_box_p4:    db ',"height",', 0
+r_pw_box_p5:    db ']]}}}', 0
+r_pw_wf_pre:    db ',"result":{"result":{"type":"object","value":["o","log","","success",true,"value",["o","result","', 0
+r_pw_wf_suf:    db '"]]}}}', 0
+r_pw_wf_fail:   db ',"result":{"result":{"type":"object","value":["o","success",false]}}}', 0
+r_pw_bcr_p1:    db ',"result":{"result":{"type":"object","value":{"x":', 0
+r_pw_bcr_p2:    db ',"y":', 0
+r_pw_bcr_p3:    db ',"width":', 0
+r_pw_bcr_p4:    db ',"height":', 0
+r_pw_bcr_p5:    db '}}}', 0
 r_empty_res:    db ',"result":{}}', 0
 r_addscr_res:   db ',"result":{"identifier":"1"}}', 0
 r_isow_pre:     db ',"result":{"executionContextId":', 0
@@ -267,7 +452,9 @@ e_params_sid:   db ',"params":', 0
 e_close_obj:    db '}', 0
 
 ev_attached:    db "Target.attachedToTarget", 0
+ev_detached:    db "Target.detachedFromTarget", 0
 ev_tgt_created: db "Target.targetCreated", 0
+ev_tgt_destr:   db "Target.targetDestroyed", 0
 ev_exec_ctx:    db "Runtime.executionContextCreated", 0
 ev_f_start:     db "Page.frameStartedLoading", 0
 ev_f_nav:       db "Page.frameNavigated", 0
@@ -276,9 +463,17 @@ ev_load:        db "Page.loadEventFired", 0
 ev_lifecycle:   db "Page.lifecycleEvent", 0
 ev_f_stop:      db "Page.frameStoppedLoading", 0
 
+ep_att_s0:      db '{"sessionId":"', 0
+ep_att_s1:      db '","targetInfo":{"targetId":"', 0
+ep_att_s2:      db '","type":"page","title":"', 0
 ep_att_p1:      db '{"sessionId":"S1","targetInfo":{"targetId":"PAGE1","type":"page","title":"', 0
 ep_att_p2:      db '","url":"', 0
 ep_att_p3:      db '","attached":true,"canAccessOpener":false,"browserContextId":"DEFAULT"},"waitingForDebugger":false}', 0
+ep_det_p1:      db '{"sessionId":"', 0
+ep_det_p2:      db '","targetId":"', 0
+ep_det_p3:      db '"}', 0
+ep_td_p1:       db '{"targetId":"', 0
+ep_td_p2:       db '"}', 0
 ep_tc_p1:       db '{"targetInfo":{"targetId":"PAGE1","type":"page","title":"', 0
 ep_tc_p3:       db '","attached":true,"canAccessOpener":false,"browserContextId":"DEFAULT"}}', 0
 
@@ -297,6 +492,13 @@ ep_ts_load:     db '{"timestamp":1.1}', 0
 ep_lc_dcl_p1:   db '{"frameId":"1","loaderId":"L', 0
 ep_lc_dcl_p2:   db '","name":"DOMContentLoaded","timestamp":1.0}', 0
 ep_lc_load_p2:  db '","name":"load","timestamp":1.1}', 0
+
+section .bss
+alignb 8
+g_cdp_next_tgt: resd 1
+g_cdp_act_tgt:  resd 1
+alignb 16
+g_cdp_targets:  resb (MAX_TABS * CTGT_SIZE)
 
 section .text
 
@@ -1351,6 +1553,24 @@ cdp_init:
     mov dword [rbx + CDP_CLIENT_FD], -1
     mov [rbx + CDP_PORT], r12d
 
+    ; Initialize multi-tab target table with default slot 0 ("PAGE1", "S1")
+    lea rdi, [rel g_cdp_targets]
+    mov esi, MAX_TABS * CTGT_SIZE
+    call mem_zero
+    lea rdi, [rel g_cdp_targets]
+    mov dword [rdi + CTGT_USED], 1
+    mov dword [rdi + CTGT_ID_NUM], 1
+    lea rsi, [rel s_page1]
+    lea rdi, [rel g_cdp_targets + CTGT_TID]
+    mov edx, 6
+    call mem_copy
+    lea rsi, [rel s_s1]
+    lea rdi, [rel g_cdp_targets + CTGT_SID]
+    mov edx, 3
+    call mem_copy
+    mov dword [rel g_cdp_next_tgt], 2
+    mov dword [rel g_cdp_act_tgt], 0
+
     ; Allocate 256 KB IO buffer
     mov edi, CDP_IO_SIZE
     call mem_alloc_pages
@@ -1795,59 +2015,116 @@ cdp_handle_new_conn:
     jmp .close_temp
 
 .serve_list:
-    ; Build /json/list in TX_BUF
+    ; Build /json/list in TX_BUF for all active targets
     mov r14, [rbx + CDP_IO_BUF]
     add r14, CDP_TX_OFF
+    mov byte [r14], '['
+    mov r15, 1                  ; tx_pos
+    xor ecx, ecx                ; slot idx
+    xor edx, edx                ; emitted count
+.sl_loop:
+    cmp ecx, MAX_TABS
+    jae .sl_done
+    lea rax, [rel g_cdp_targets]
+    mov rsi, rcx
+    shl rsi, 8                  ; * CTGT_SIZE (256)
+    add rax, rsi
+    cmp dword [rax + CTGT_USED], 0
+    je .sl_next
+    push rcx
+    push rdx
+    push rax
+    test edx, edx
+    jz .sl_no_c
+    mov byte [r14 + r15], ','
+    inc r15
+.sl_no_c:
     mov rdi, r14
-    xor esi, esi
+    mov rsi, r15
     mov edx, CDP_TX_CAP
-    lea rcx, [rel j_list_pre]
+    lea rcx, [rel j_list_item_p1]
     call buf_append_cstr
-
-    ; Escaped title
+    mov rcx, [rsp]
+    lea rcx, [rcx + CTGT_TID]
+    mov rdi, r14
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    call buf_append_cstr
+    mov rdi, r14
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel j_list_item_p2]
+    call buf_append_cstr
     mov rdi, r14
     mov rsi, rax
     mov edx, CDP_TX_CAP
     mov rcx, [r12 + BS_DOC + DOC_TITLE_PTR]
     mov r8d, [r12 + BS_DOC + DOC_TITLE_LEN]
     call json_escape_append
-
     mov rdi, r14
     mov rsi, rax
     mov edx, CDP_TX_CAP
     lea rcx, [rel j_list_mid1]
     call buf_append_cstr
-
-    ; Escaped URL
-    mov rdi, r14
-    mov rsi, rax
-    mov edx, CDP_TX_CAP
+    mov r15, rax
+    mov rax, [rsp]
+    cmp byte [rax + CTGT_URL], 0
+    je .sl_cur_url
+    lea rdi, [rax + CTGT_URL]
+    push rdi
+    call str_len
+    pop rcx
+    mov r8, rax
+    jmp .sl_esc_url
+.sl_cur_url:
     lea rcx, [r12 + BS_URL_BUF]
     mov r8d, [r12 + BS_URL_LEN]
+.sl_esc_url:
+    mov rdi, r14
+    mov rsi, r15
+    mov edx, CDP_TX_CAP
     call json_escape_append
-
     mov rdi, r14
     mov rsi, rax
     mov edx, CDP_TX_CAP
     lea rcx, [rel j_list_mid2]
     call buf_append_cstr
-
     mov rdi, r14
     mov rsi, rax
     mov edx, CDP_TX_CAP
     mov ecx, [rbx + CDP_PORT]
     call buf_append_u64
-
     mov rdi, r14
     mov rsi, rax
     mov edx, CDP_TX_CAP
-    lea rcx, [rel j_list_suf]
+    lea rcx, [rel j_list_item_p3]
     call buf_append_cstr
-
+    mov rcx, [rsp]
+    mov ecx, [rcx + CTGT_ID_NUM]
+    mov rdi, r14
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    call buf_append_u64
+    mov rdi, r14
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel j_list_item_p4]
+    call buf_append_cstr
+    mov r15, rax
+    pop rax
+    pop rdx
+    pop rcx
+    inc edx
+.sl_next:
+    inc ecx
+    jmp .sl_loop
+.sl_done:
+    mov byte [r14 + r15], ']'
+    inc r15
     mov edi, r13d
     mov rsi, r14
     mov rdx, r14
-    mov rcx, rax
+    mov rcx, r15
     call cdp_send_http_json
     jmp .close_temp
 
@@ -2854,6 +3131,24 @@ cdp_dispatch_json:
     test rax, rax
     jnz .h_attach_tgt
 
+    ; 7b) Target.createTarget
+    lea rdi, [rsp + 160]
+    mov rsi, [rsp + 24]
+    lea rdx, [rel m_create_tgt]
+    mov ecx, m_create_tgt_l
+    call str_eq
+    test rax, rax
+    jnz .h_create_tgt
+
+    ; 7c) Target.closeTarget
+    lea rdi, [rsp + 160]
+    mov rsi, [rsp + 24]
+    lea rdx, [rel m_close_tgt]
+    mov ecx, m_close_tgt_l
+    call str_eq
+    test rax, rax
+    jnz .h_close_tgt
+
     ; 8) Page.enable
     lea rdi, [rsp + 160]
     mov rsi, [rsp + 24]
@@ -2989,16 +3284,36 @@ cdp_dispatch_json:
     test rax, rax
     jnz .h_dom_outer
 
-    ; 22b) CSS.setStyleTexts
-    lea rdi, [rsp + 160]
-    mov rsi, [rsp + 24]
-    lea rdx, [rel m_css_set_txt]
-    mov ecx, m_css_set_txt_l
+    ; 22b) CSS.setStyleTexts .. 35) Network.deleteCookies via compact matcher
+    lea r13, [rsp + 160]        ; method_buf
+    mov r14, [rsp + 24]         ; method_len
+    %macro CDP_M 3
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel %1]
+    mov ecx, %2
     call str_eq
-    test rax, rax
-    jnz .h_css_set_txt
+    test eax, eax
+    jnz %3
+    %endmacro
+    CDP_M m_css_set_txt, m_css_set_txt_l, .h_css_set_txt
+    CDP_M m_a11y_tree,   m_a11y_tree_l,   .h_a11y_tree
+    CDP_M m_dom_box,     m_dom_box_l,     .h_dom_box
+    CDP_M m_dom_quads,   m_dom_quads_l,   .h_dom_quads
+    CDP_M m_dom_desc,    m_dom_desc_l,    .h_dom_desc
+    CDP_M m_dom_resolve, m_dom_resolve_l, .h_dom_resolve
+    CDP_M m_inp_mouse,   m_inp_mouse_l,   .h_inp_mouse
+    CDP_M m_inp_key,     m_inp_key_l,     .h_inp_key
+    CDP_M m_inp_text,    m_inp_text_l,    .h_inp_text
+    CDP_M m_emu_metrics, m_emu_metrics_l, .h_emu_metrics
+    CDP_M m_net_getck,   m_net_getck_l,   .h_get_cookies
+    CDP_M m_sto_getck,   m_sto_getck_l,   .h_get_cookies
+    CDP_M m_net_setck,   m_net_setck_l,   .h_set_cookie
+    CDP_M m_net_setcks,  m_net_setcks_l,  .h_set_cookies
+    CDP_M m_sto_setcks,  m_sto_setcks_l,  .h_set_cookies
+    CDP_M m_net_delck,   m_net_delck_l,   .h_del_cookies
 
-    ; 23) Graceful fallback for Playwright setup/teardown commands -> {"result":{}}
+    ; Graceful fallback for Playwright setup/teardown commands -> {"result":{}}
 .h_empty_ok:
     mov rdi, [rsp + 72]
     mov rsi, r15
@@ -3146,7 +3461,46 @@ cdp_dispatch_json:
     mov rdi, [rsp + 72]
     mov rsi, r15
     mov edx, CDP_TX_CAP
-    lea rcx, [rel r_targets_pre]
+    lea rcx, [rel r_targets_open]
+    call buf_append_cstr
+    mov r15, rax
+
+    xor r13d, r13d              ; slot idx
+    xor r14d, r14d              ; emitted count
+.gt_loop:
+    cmp r13d, MAX_TABS
+    jae .gt_close
+    lea rax, [rel g_cdp_targets]
+    mov rcx, r13
+    shl rcx, 8
+    add rax, rcx
+    cmp dword [rax + CTGT_USED], 0
+    je .gt_next
+    mov [rsp + 32], rax         ; slot_ptr
+
+    test r14d, r14d
+    jz .gt_no_c
+    mov rdi, [rsp + 72]
+    mov byte [rdi + r15], ','
+    inc r15
+.gt_no_c:
+    inc r14d
+
+    mov rdi, [rsp + 72]
+    mov rsi, r15
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_tgt_item_p1]
+    call buf_append_cstr
+    mov rcx, [rsp + 32]
+    lea rcx, [rcx + CTGT_TID]
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    call buf_append_cstr
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_tgt_item_p2]
     call buf_append_cstr
     mov r15, rax
 
@@ -3167,20 +3521,45 @@ cdp_dispatch_json:
     call buf_append_cstr
     mov r15, rax
 
+    mov rax, [rsp + 32]
+    cmp byte [rax + CTGT_URL], 0
+    je .gt_cur_u
+    lea rdi, [rax + CTGT_URL]
+    push rdi
+    sub rsp, 8
+    call str_len
+    add rsp, 8
+    pop rcx
+    mov r8, rax
+    jmp .gt_esc_u
+.gt_cur_u:
     mov rdi, r12
     lea rsi, [rsp + 88]
     call cdp_get_cur_url
+    mov rcx, rax
+    mov r8, [rsp + 88]
+.gt_esc_u:
     mov rdi, [rsp + 72]
     mov rsi, r15
     mov edx, CDP_TX_CAP
-    mov rcx, rax
-    mov r8, [rsp + 88]
     call json_escape_append
 
     mov rdi, [rsp + 72]
     mov rsi, rax
     mov edx, CDP_TX_CAP
-    lea rcx, [rel r_targets_suf]
+    lea rcx, [rel r_tgt_item_p3]
+    call buf_append_cstr
+    mov r15, rax
+
+.gt_next:
+    inc r13d
+    jmp .gt_loop
+
+.gt_close:
+    mov rdi, [rsp + 72]
+    mov rsi, r15
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_targets_close]
     call buf_append_cstr
     mov r15, rax
     jmp .send_tx
@@ -3231,10 +3610,336 @@ cdp_dispatch_json:
 
 ; --- Target.attachToTarget ---
 .h_attach_tgt:
+    lea r13, [rel s_s1]
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    lea rdx, [rel k_targetId]
+    mov ecx, 8
+    lea r8, [rsp + 256]
+    mov r9d, 32
+    call cdp_param_str
+    test rax, rax
+    jle .att_emit
+    mov r14, rax
+    xor ecx, ecx
+.att_find:
+    cmp ecx, MAX_TABS
+    jae .att_emit
+    lea rax, [rel g_cdp_targets]
+    mov rdx, rcx
+    shl rdx, 8
+    add rax, rdx
+    cmp dword [rax + CTGT_USED], 0
+    je .att_fnxt
+    push rcx
+    push rax
+    lea rdi, [rax + CTGT_TID]
+    call str_len
+    mov rsi, rax
+    mov rax, [rsp]
+    lea rdi, [rax + CTGT_TID]
+    lea rdx, [rsp + 256 + 16]
+    mov rcx, r14
+    call str_eq
+    pop rdx
+    pop rcx
+    test rax, rax
+    jz .att_fnxt
+    mov [rel g_cdp_act_tgt], ecx
+    lea r13, [rdx + CTGT_SID]
+    jmp .att_emit
+.att_fnxt:
+    inc ecx
+    jmp .att_find
+.att_emit:
     mov rdi, [rsp + 72]
     mov rsi, r15
     mov edx, CDP_TX_CAP
-    lea rcx, [rel r_attach_tgt]
+    lea rcx, [rel r_attach_pre]
+    call buf_append_cstr
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    mov rcx, r13
+    call buf_append_cstr
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_attach_suf]
+    call buf_append_cstr
+    mov r15, rax
+    jmp .send_tx
+
+; --- Target.createTarget ---
+.h_create_tgt:
+    ; Find free slot in g_cdp_targets[0..MAX_TABS-1]
+    xor ecx, ecx
+.ct_find:
+    cmp ecx, MAX_TABS
+    jae .ct_reuse
+    lea rax, [rel g_cdp_targets]
+    mov rdx, rcx
+    shl rdx, 8
+    add rax, rdx
+    cmp dword [rax + CTGT_USED], 0
+    je .ct_got
+    inc ecx
+    jmp .ct_find
+.ct_reuse:
+    mov ecx, MAX_TABS - 1
+    lea rax, [rel g_cdp_targets + (MAX_TABS - 1) * CTGT_SIZE]
+.ct_got:
+    mov r13, rax                ; slot_ptr
+    mov [rel g_cdp_act_tgt], ecx
+    mov dword [r13 + CTGT_USED], 1
+    mov edx, [rel g_cdp_next_tgt]
+    inc dword [rel g_cdp_next_tgt]
+    mov [r13 + CTGT_ID_NUM], edx
+    mov [rsp + 32], rdx         ; id_num
+
+    ; Format tid = "page-<N>", sid = "S<N>"
+    lea rdi, [r13 + CTGT_TID]
+    lea rsi, [rel s_page_pre]
+    mov edx, 5
+    call mem_copy
+    mov rdi, [rsp + 32]
+    lea rsi, [r13 + CTGT_TID + 5]
+    call u64_to_dec
+    mov byte [r13 + CTGT_TID + 5 + rax], 0
+
+    mov byte [r13 + CTGT_SID], 'S'
+    mov rdi, [rsp + 32]
+    lea rsi, [r13 + CTGT_SID + 1]
+    call u64_to_dec
+    mov byte [r13 + CTGT_SID + 1 + rax], 0
+
+    ; Parse optional url (default "about:blank")
+    lea rdi, [r13 + CTGT_URL]
+    lea rsi, [rel s_about_blank]
+    mov edx, s_about_blank_l + 1
+    call mem_copy
+
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    lea rdx, [rel k_url]
+    mov ecx, 3
+    call json_find_key_in_obj
+    test rax, rax
+    js .ct_emit_evt
+    mov rdi, [rsp + 8]
+    add rdi, rax
+    mov rsi, [rsp + 16]
+    sub rsi, rax
+    lea rdx, [r13 + CTGT_URL]
+    mov ecx, 199
+    call json_parse_string
+    test rax, rax
+    jle .ct_emit_evt
+    mov r14, rax                ; url_len
+    ; Navigate if url != "about:blank"
+    lea rdi, [r13 + CTGT_URL]
+    mov rsi, r14
+    lea rdx, [rel s_about_blank]
+    mov ecx, s_about_blank_l
+    call str_eq
+    test rax, rax
+    jnz .ct_emit_evt
+    mov rdi, r12
+    lea rsi, [r13 + CTGT_URL]
+    mov rdx, r14
+    call browser_navigate
+
+.ct_emit_evt:
+    ; Emit Target.attachedToTarget BEFORE replying (Playwright registers crPage from event!)
+    cmp dword [rbx + CDP_EVENTS_ENABLED], 0
+    je .ct_reply
+    mov r14, [rbx + CDP_IO_BUF]
+    add r14, CDP_TMP_OFF
+    mov rdi, r14
+    xor esi, esi
+    mov edx, 4096
+    lea rcx, [rel ep_att_s0]
+    call buf_append_cstr
+    mov rdi, r14
+    mov rsi, rax
+    mov edx, 4096
+    lea rcx, [r13 + CTGT_SID]
+    call buf_append_cstr
+    mov rdi, r14
+    mov rsi, rax
+    mov edx, 4096
+    lea rcx, [rel ep_att_s1]
+    call buf_append_cstr
+    mov rdi, r14
+    mov rsi, rax
+    mov edx, 4096
+    lea rcx, [r13 + CTGT_TID]
+    call buf_append_cstr
+    mov rdi, r14
+    mov rsi, rax
+    mov edx, 4096
+    lea rcx, [rel ep_att_s2]
+    call buf_append_cstr
+    mov rdi, r14
+    mov rsi, rax
+    mov edx, 4096
+    lea rcx, [rel ep_att_p2]
+    call buf_append_cstr
+    mov [rsp + 40], rax
+    lea rdi, [r13 + CTGT_URL]
+    call str_len
+    mov r8, rax
+    mov rdi, r14
+    mov rsi, [rsp + 40]
+    mov edx, 4096
+    lea rcx, [r13 + CTGT_URL]
+    call json_escape_append
+    mov rdi, r14
+    mov rsi, rax
+    mov edx, 4096
+    lea rcx, [rel ep_att_p3]
+    call buf_append_cstr
+
+    mov rdi, rbx
+    lea rsi, [rel ev_attached]
+    mov rdx, r14
+    mov rcx, rax
+    xor r8d, r8d
+    xor r9d, r9d
+    call cdp_send_event_raw
+
+.ct_reply:
+    mov rdi, [rsp + 72]
+    mov rsi, r15
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_createtgt_pre]
+    call buf_append_cstr
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    lea rcx, [r13 + CTGT_TID]
+    call buf_append_cstr
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_createtgt_suf]
+    call buf_append_cstr
+    mov r15, rax
+    jmp .send_tx
+
+; --- Target.closeTarget ---
+.h_close_tgt:
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    lea rdx, [rel k_targetId]
+    mov ecx, 8
+    lea r8, [rsp + 256]
+    mov r9d, 32
+    call cdp_param_str
+    test rax, rax
+    jle .clt_reply
+    mov r14, rax                ; tid_len
+
+    xor ecx, ecx
+.clt_find:
+    cmp ecx, MAX_TABS
+    jae .clt_reply
+    lea rax, [rel g_cdp_targets]
+    mov rdx, rcx
+    shl rdx, 8
+    add rax, rdx
+    cmp dword [rax + CTGT_USED], 0
+    je .clt_fnxt
+    push rcx
+    push rax
+    lea rdi, [rax + CTGT_TID]
+    call str_len
+    mov rsi, rax
+    mov rax, [rsp]
+    lea rdi, [rax + CTGT_TID]
+    lea rdx, [rsp + 256 + 16]
+    mov rcx, r14
+    call str_eq
+    pop r13
+    pop rcx
+    test rax, rax
+    jnz .clt_found
+.clt_fnxt:
+    inc ecx
+    jmp .clt_find
+
+.clt_found:
+    mov dword [r13 + CTGT_USED], 0
+    ; Switch active target to slot 0 if needed
+    mov dword [rel g_cdp_act_tgt], 0
+    cmp dword [rbx + CDP_EVENTS_ENABLED], 0
+    je .clt_reply
+
+    ; Emit Target.detachedFromTarget
+    mov r14, [rbx + CDP_IO_BUF]
+    add r14, CDP_TMP_OFF
+    mov rdi, r14
+    xor esi, esi
+    mov edx, 512
+    lea rcx, [rel ep_det_p1]
+    call buf_append_cstr
+    mov rdi, r14
+    mov rsi, rax
+    mov edx, 512
+    lea rcx, [r13 + CTGT_SID]
+    call buf_append_cstr
+    mov rdi, r14
+    mov rsi, rax
+    mov edx, 512
+    lea rcx, [rel ep_det_p2]
+    call buf_append_cstr
+    mov rdi, r14
+    mov rsi, rax
+    mov edx, 512
+    lea rcx, [r13 + CTGT_TID]
+    call buf_append_cstr
+    mov rdi, r14
+    mov rsi, rax
+    mov edx, 512
+    lea rcx, [rel ep_det_p3]
+    call buf_append_cstr
+    mov rdi, rbx
+    lea rsi, [rel ev_detached]
+    mov rdx, r14
+    mov rcx, rax
+    xor r8d, r8d
+    xor r9d, r9d
+    call cdp_send_event_raw
+
+    ; Emit Target.targetDestroyed
+    mov rdi, r14
+    xor esi, esi
+    mov edx, 512
+    lea rcx, [rel ep_td_p1]
+    call buf_append_cstr
+    mov rdi, r14
+    mov rsi, rax
+    mov edx, 512
+    lea rcx, [r13 + CTGT_TID]
+    call buf_append_cstr
+    mov rdi, r14
+    mov rsi, rax
+    mov edx, 512
+    lea rcx, [rel ep_td_p2]
+    call buf_append_cstr
+    mov rdi, rbx
+    lea rsi, [rel ev_tgt_destr]
+    mov rdx, r14
+    mov rcx, rax
+    xor r8d, r8d
+    xor r9d, r9d
+    call cdp_send_event_raw
+
+.clt_reply:
+    mov rdi, [rsp + 72]
+    mov rsi, r15
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_success_true]
     call buf_append_cstr
     mov r15, rax
     jmp .send_tx
@@ -3352,128 +4057,9 @@ cdp_dispatch_json:
     mov rdi, [rsp + 72]
     mov rsi, r15
     mov edx, CDP_TX_CAP
-    lea rcx, [rel r_met_p1]
-    call buf_append_cstr
-    mov rdi, [rsp + 72]
-    mov rsi, rax
-    mov edx, CDP_TX_CAP
     mov ecx, r13d
-    call buf_append_u64
-    mov rdi, [rsp + 72]
-    mov rsi, rax
-    mov edx, CDP_TX_CAP
-    lea rcx, [rel r_met_p2]
-    call buf_append_cstr
-    mov rdi, [rsp + 72]
-    mov rsi, rax
-    mov edx, CDP_TX_CAP
-    mov ecx, r14d
-    call buf_append_u64
-    mov rdi, [rsp + 72]
-    mov rsi, rax
-    mov edx, CDP_TX_CAP
-    lea rcx, [rel r_met_p3]
-    call buf_append_cstr
-    mov rdi, [rsp + 72]
-    mov rsi, rax
-    mov edx, CDP_TX_CAP
-    mov ecx, r13d
-    call buf_append_u64
-    mov rdi, [rsp + 72]
-    mov rsi, rax
-    mov edx, CDP_TX_CAP
-    lea rcx, [rel r_met_p4]
-    call buf_append_cstr
-    mov rdi, [rsp + 72]
-    mov rsi, rax
-    mov edx, CDP_TX_CAP
-    mov ecx, r14d
-    call buf_append_u64
-    mov rdi, [rsp + 72]
-    mov rsi, rax
-    mov edx, CDP_TX_CAP
-    lea rcx, [rel r_met_p5]
-    call buf_append_cstr
-    mov rdi, [rsp + 72]
-    mov rsi, rax
-    mov edx, CDP_TX_CAP
-    mov ecx, r13d
-    call buf_append_u64
-    mov rdi, [rsp + 72]
-    mov rsi, rax
-    mov edx, CDP_TX_CAP
-    lea rcx, [rel r_met_p6]
-    call buf_append_cstr
-    mov rdi, [rsp + 72]
-    mov rsi, rax
-    mov edx, CDP_TX_CAP
-    mov ecx, r14d
-    call buf_append_u64
-    mov rdi, [rsp + 72]
-    mov rsi, rax
-    mov edx, CDP_TX_CAP
-    lea rcx, [rel r_met_p7]
-    call buf_append_cstr
-    mov rdi, [rsp + 72]
-    mov rsi, rax
-    mov edx, CDP_TX_CAP
-    mov ecx, r13d
-    call buf_append_u64
-    mov rdi, [rsp + 72]
-    mov rsi, rax
-    mov edx, CDP_TX_CAP
-    lea rcx, [rel r_met_p8]
-    call buf_append_cstr
-    mov rdi, [rsp + 72]
-    mov rsi, rax
-    mov edx, CDP_TX_CAP
-    mov ecx, r14d
-    call buf_append_u64
-    mov rdi, [rsp + 72]
-    mov rsi, rax
-    mov edx, CDP_TX_CAP
-    lea rcx, [rel r_met_p9]
-    call buf_append_cstr
-    mov rdi, [rsp + 72]
-    mov rsi, rax
-    mov edx, CDP_TX_CAP
-    mov ecx, r13d
-    call buf_append_u64
-    mov rdi, [rsp + 72]
-    mov rsi, rax
-    mov edx, CDP_TX_CAP
-    lea rcx, [rel r_met_p10]
-    call buf_append_cstr
-    mov rdi, [rsp + 72]
-    mov rsi, rax
-    mov edx, CDP_TX_CAP
-    mov ecx, r14d
-    call buf_append_u64
-    mov rdi, [rsp + 72]
-    mov rsi, rax
-    mov edx, CDP_TX_CAP
-    lea rcx, [rel r_met_p11]
-    call buf_append_cstr
-    mov rdi, [rsp + 72]
-    mov rsi, rax
-    mov edx, CDP_TX_CAP
-    mov ecx, r13d
-    call buf_append_u64
-    mov rdi, [rsp + 72]
-    mov rsi, rax
-    mov edx, CDP_TX_CAP
-    lea rcx, [rel r_met_p12]
-    call buf_append_cstr
-    mov rdi, [rsp + 72]
-    mov rsi, rax
-    mov edx, CDP_TX_CAP
-    mov ecx, r14d
-    call buf_append_u64
-    mov rdi, [rsp + 72]
-    mov rsi, rax
-    mov edx, CDP_TX_CAP
-    lea rcx, [rel r_met_p13]
-    call buf_append_cstr
+    mov r8d, r14d
+    call cdp_emit_metrics
     mov r15, rax
     jmp .send_tx
 
@@ -4170,6 +4756,676 @@ cdp_dispatch_json:
     mov r15, rax
     jmp .send_tx
 
+; --- Method 23: Accessibility.getFullAXTree ---
+.h_a11y_tree:
+    cmp dword [r12 + BS_DOC + DOC_NODE_COUNT], 0
+    je .ax_fmt
+    cmp dword [r12 + BS_LAYOUT + LAY_ITEM_COUNT], 0
+    jne .ax_fmt
+    mov rdi, r12
+    call layout_build
+.ax_fmt:
+    lea rdi, [r12 + BS_DOC]
+    lea rsi, [r12 + BS_LAYOUT]
+    call a11y_build
+    mov r13, [rbx + CDP_IO_BUF]
+    add r13, CDP_TMP_OFF
+    mov rdi, r13
+    mov esi, 131072
+    call a11y_format_cdp_json
+    mov r14d, eax
+
+    mov rdi, [rsp + 72]
+    mov rsi, r15
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_res_colon]
+    call buf_append_cstr
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    mov rcx, r13
+    mov r8, r14
+    call buf_append
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_close_brace]
+    call buf_append_cstr
+    mov r15, rax
+    jmp .send_tx
+
+; --- Method 24: DOM.getBoxModel ---
+.h_dom_box:
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    call cdp_resolve_dom_param
+    test eax, eax
+    js .dom_node_err
+    lea rdx, [rsp + 256]        ; rect4 (16 bytes)
+    mov rdi, r12
+    mov esi, eax
+    call cdp_find_node_rect
+    mov r13, [rbx + CDP_IO_BUF]
+    add r13, CDP_TMP_OFF
+    lea rdi, [rsp + 256]
+    mov rsi, r13
+    mov edx, 256
+    call cdp_fmt_quad
+    mov r14, rax                ; quad_len
+
+    ; Emit content/padding/border/margin quads + width/height via helper
+    mov rdi, [rsp + 72]
+    mov rsi, r15
+    mov edx, CDP_TX_CAP
+    mov rcx, r13
+    mov r8, r14
+    lea r9, [rsp + 256]
+    call cdp_emit_box_model
+    mov r15, rax
+    jmp .send_tx
+
+.dom_node_err:
+    mov rdi, [rsp + 72]
+    mov rsi, r15
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_node_err]
+    call buf_append_cstr
+    mov r15, rax
+    jmp .send_tx
+
+; --- Method 25: DOM.getContentQuads ---
+.h_dom_quads:
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    call cdp_resolve_dom_param
+    test eax, eax
+    js .dom_node_err
+    lea rdx, [rsp + 256]
+    mov rdi, r12
+    mov esi, eax
+    call cdp_find_node_rect
+    mov r13, [rbx + CDP_IO_BUF]
+    add r13, CDP_TMP_OFF
+    lea rdi, [rsp + 256]
+    mov rsi, r13
+    mov edx, 256
+    call cdp_fmt_quad
+    mov r14, rax
+    mov rdi, [rsp + 72]
+    mov rsi, r15
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_quads_pre]
+    call buf_append_cstr
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    mov rcx, r13
+    mov r8, r14
+    call buf_append
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_quads_suf]
+    call buf_append_cstr
+    mov r15, rax
+    jmp .send_tx
+
+; --- Method 26: DOM.describeNode ---
+.h_dom_desc:
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    call cdp_resolve_dom_param
+    test eax, eax
+    jns .desc_ok
+    xor eax, eax
+.desc_ok:
+    inc eax                     ; 1-based nodeId
+    mov r13d, eax
+    mov rdi, [rsp + 72]
+    mov rsi, r15
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_desc_pre]
+    call buf_append_cstr
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    mov ecx, r13d
+    call buf_append_u64
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_desc_mid]
+    call buf_append_cstr
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    mov ecx, r13d
+    call buf_append_u64
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_desc_suf]
+    call buf_append_cstr
+    mov r15, rax
+    jmp .send_tx
+
+; --- Method 27: DOM.resolveNode ---
+.h_dom_resolve:
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    call cdp_resolve_dom_param
+    test eax, eax
+    jns .resn_ok
+    xor eax, eax
+.resn_ok:
+    mov r13d, eax
+    mov rdi, [rsp + 72]
+    mov rsi, r15
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_resnode_pre]
+    call buf_append_cstr
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    mov ecx, r13d
+    call buf_append_u64
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_resnode_suf]
+    call buf_append_cstr
+    mov r15, rax
+    jmp .send_tx
+
+; --- Method 28: Input.dispatchMouseEvent ---
+.h_inp_mouse:
+    mov qword [rsp + 32], 0
+    mov qword [rsp + 40], 0
+    mov qword [rsp + 48], 0
+    mov byte [rsp + 256], 0
+
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    lea rdx, [rel k_x]
+    mov ecx, 1
+    lea r8, [rsp + 32]
+    call cdp_param_i64
+
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    lea rdx, [rel k_y]
+    mov ecx, 1
+    lea r8, [rsp + 40]
+    call cdp_param_i64
+
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    lea rdx, [rel k_type]
+    mov ecx, 4
+    lea r8, [rsp + 256]
+    mov r9d, 32
+    call cdp_param_str
+    test rax, rax
+    jle .h_empty_ok
+    mov r14, rax                ; type_len
+
+    mov eax, [rsp + 32]
+    mov [r12 + BS_MOUSE_X], eax
+    mov eax, [rsp + 40]
+    mov [r12 + BS_MOUSE_Y], eax
+
+    lea rdi, [rsp + 256]
+    mov rsi, r14
+    lea rdx, [rel cv_mouseWheel]
+    mov ecx, 10
+    call str_eq
+    test rax, rax
+    jnz .im_wheel
+
+    lea rdi, [rsp + 256]
+    mov rsi, r14
+    lea rdx, [rel cv_mousePress]
+    mov ecx, 12
+    call str_eq
+    test rax, rax
+    jz .h_empty_ok
+
+    cmp dword [r12 + BS_LAYOUT + LAY_ITEM_COUNT], 0
+    jne .im_hit
+    mov rdi, r12
+    call layout_build
+.im_hit:
+    mov dword [rsp + 56], HKIND_NONE
+    mov dword [rsp + 60], -1
+    mov rdi, r12
+    mov esi, [rsp + 32]
+    mov edx, [rsp + 40]
+    lea rcx, [rsp + 56]
+    lea r8, [rsp + 60]
+    call layout_hit_test
+    mov r13d, [rsp + 60]
+    test r13d, r13d
+    jns .im_click_node
+    mov rdi, r12
+    mov esi, [rsp + 32]
+    mov edx, [rsp + 40]
+    call cdp_item_hit_fallback
+    mov r13d, eax
+    test r13d, r13d
+    js .h_empty_ok
+
+.im_click_node:
+    mov rdi, r12
+    mov esi, r13d
+    mov rdx, [rbx + CDP_IO_BUF]
+    add rdx, CDP_TMP_OFF
+    call cdp_perform_click
+    jmp .h_empty_ok
+
+.im_wheel:
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    lea rdx, [rel k_deltaY]
+    mov ecx, 6
+    lea r8, [rsp + 48]
+    call cdp_param_i64
+    test rax, rax
+    jz .h_empty_ok
+    mov eax, [r12 + BS_SCROLL_Y]
+    add eax, [rsp + 48]
+    test eax, eax
+    jns .im_w_lo
+    xor eax, eax
+.im_w_lo:
+    mov ecx, [r12 + BS_LAYOUT + LAY_CONTENT_H]
+    sub ecx, [r12 + BS_FB + FB_HEIGHT]
+    test ecx, ecx
+    jns .im_w_max
+    xor ecx, ecx
+.im_w_max:
+    cmp eax, ecx
+    jle .im_w_set
+    mov eax, ecx
+.im_w_set:
+    mov [r12 + BS_SCROLL_Y], eax
+    mov dword [r12 + BS_NEEDS_REPAINT], 1
+    jmp .h_empty_ok
+
+; --- Method 29: Input.dispatchKeyEvent ---
+.h_inp_key:
+    mov r13, [rbx + CDP_IO_BUF]
+    add r13, CDP_TMP_OFF
+    mov byte [rsp + 256], 0
+    mov byte [r13], 0
+    mov byte [r13 + 256], 0
+    mov qword [rsp + 32], 0     ; key_len
+    mov qword [rsp + 40], 0     ; text_len
+
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    lea rdx, [rel k_type]
+    mov ecx, 4
+    lea r8, [rsp + 256]
+    mov r9d, 32
+    call cdp_param_str
+    xor r14, r14
+    test rax, rax
+    js .ik_k
+    mov r14, rax
+.ik_k:
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    lea rdx, [rel k_key]
+    mov ecx, 3
+    mov r8, r13
+    mov r9d, 64
+    call cdp_param_str
+    test rax, rax
+    js .ik_t
+    mov [rsp + 32], rax
+.ik_t:
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    lea rdx, [rel k_text]
+    mov ecx, 4
+    lea r8, [r13 + 256]
+    mov r9d, 250
+    call cdp_param_str
+    test rax, rax
+    js .ik_dispatch
+    mov [rsp + 40], rax
+
+.ik_dispatch:
+    lea rdi, [rsp + 256]
+    mov rsi, r14
+    lea rdx, [rel cv_keyUp]
+    mov ecx, 5
+    call str_eq
+    test rax, rax
+    jz .ik_down
+    mov rdi, r13
+    mov rsi, [rsp + 32]
+    call cdp_map_key_code
+    test eax, eax
+    jz .h_empty_ok
+    lea rdi, [r12 + BS_DOC]
+    mov esi, eax
+    xor edx, edx
+    call js_dispatch_key
+    jmp .h_empty_ok
+
+.ik_down:
+    mov rdi, r13
+    mov rsi, [rsp + 32]
+    lea rdx, [rel cv_Backspace]
+    mov ecx, 9
+    call str_eq
+    test rax, rax
+    jz .ik_chk_enter
+    mov rdi, r12
+    call cdp_input_backspace
+    lea rdi, [r12 + BS_DOC]
+    mov esi, UIKEY_BACKSPACE
+    mov edx, 1
+    call js_dispatch_key
+    jmp .ik_relayout
+
+.ik_chk_enter:
+    mov rdi, r13
+    mov rsi, [rsp + 32]
+    lea rdx, [rel cv_Enter]
+    mov ecx, 5
+    call str_eq
+    test rax, rax
+    jz .ik_chk_text
+    lea rdi, [r12 + BS_DOC]
+    mov esi, UIKEY_ENTER
+    mov edx, 1
+    call js_dispatch_key
+    mov esi, [r12 + BS_FOCUSED_NODE]
+    test esi, esi
+    js .ik_relayout
+    mov rdi, r12
+    call browser_submit_form
+    jmp .ik_relayout
+
+.ik_chk_text:
+    cmp qword [rsp + 40], 0
+    jle .ik_single_key
+    mov rdi, r12
+    lea rsi, [r13 + 256]
+    mov rdx, [rsp + 40]
+    call cdp_append_input_text
+    jmp .ik_relayout
+
+.ik_single_key:
+    mov rdi, r13
+    mov rsi, [rsp + 32]
+    call cdp_map_key_code
+    test eax, eax
+    jz .h_empty_ok
+    cmp eax, 32
+    jl .ik_disp_only
+    cmp eax, 126
+    jg .ik_disp_only
+    mov byte [rsp + 256], al
+    mov rdi, r12
+    lea rsi, [rsp + 256]
+    mov edx, 1
+    call cdp_append_input_text
+    jmp .ik_relayout
+.ik_disp_only:
+    lea rdi, [r12 + BS_DOC]
+    mov esi, eax
+    mov edx, 1
+    call js_dispatch_key
+
+.ik_relayout:
+    cmp dword [r12 + BS_DOC + DOC_DIRTY], 0
+    je .ik_lay
+    lea rdi, [r12 + BS_DOC]
+    call css_apply_document
+    mov dword [r12 + BS_DOC + DOC_DIRTY], 0
+.ik_lay:
+    mov rdi, r12
+    call layout_build
+    mov dword [r12 + BS_NEEDS_REPAINT], 1
+    jmp .h_empty_ok
+
+; --- Method 30: Input.insertText ---
+.h_inp_text:
+    mov r13, [rbx + CDP_IO_BUF]
+    add r13, CDP_TMP_OFF
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    lea rdx, [rel k_text]
+    mov ecx, 4
+    mov r8, r13
+    mov r9d, 250
+    call cdp_param_str
+    test rax, rax
+    jle .h_empty_ok
+    mov rdi, r12
+    mov rsi, r13
+    mov rdx, rax
+    call cdp_append_input_text
+    jmp .ik_relayout
+
+; --- Method 31: Emulation.setDeviceMetricsOverride ---
+.h_emu_metrics:
+    mov qword [rsp + 32], 0
+    mov qword [rsp + 40], 0
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    lea rdx, [rel k_width]
+    mov ecx, 5
+    lea r8, [rsp + 32]
+    call cdp_param_i64
+    test rax, rax
+    jz .h_empty_ok
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    lea rdx, [rel k_height]
+    mov ecx, 6
+    lea r8, [rsp + 40]
+    call cdp_param_i64
+    test rax, rax
+    jz .h_empty_ok
+
+    mov r13, [rsp + 32]
+    mov r14, [rsp + 40]
+    cmp r13, 1
+    jl .h_empty_ok
+    cmp r13, 4096
+    jg .h_empty_ok
+    cmp r14, 1
+    jl .h_empty_ok
+    cmp r14, 4096
+    jg .h_empty_ok
+
+    lea rdi, [r12 + BS_FB]
+    mov esi, r13d
+    mov edx, r14d
+    call fb_resize
+    mov edi, r13d
+    mov esi, r14d
+    call css_set_viewport
+    lea rdi, [r12 + BS_DOC]
+    call css_apply_document
+    mov rdi, r12
+    call layout_build
+    mov dword [r12 + BS_NEEDS_REPAINT], 1
+    jmp .h_empty_ok
+
+; --- Method 32: Network.getCookies / Storage.getCookies ---
+.h_get_cookies:
+    mov r13, [rbx + CDP_IO_BUF]
+    add r13, CDP_TMP_OFF
+    mov rdi, r13
+    mov esi, 131072
+    call http_cookie_get_all_json
+    mov r14d, eax
+    mov rdi, [rsp + 72]
+    mov rsi, r15
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_cookies_pre]
+    call buf_append_cstr
+    mov r15, rax
+    ; Copy JSON array, injecting ,"expires":-1 before each '}' for Playwright schema compliance
+    xor r8, r8                  ; i = 0
+    xor r9d, r9d                ; in_str = 0
+.gck_lp:
+    cmp r8, r14
+    jae .gck_done
+    movzx eax, byte [r13 + r8]
+    cmp al, '\'
+    jne .gck_chk_q
+    test r9d, r9d
+    jz .gck_put
+    ; Escaped char inside string: copy both bytes
+    mov rdi, [rsp + 72]
+    mov [rdi + r15], al
+    inc r15
+    inc r8
+    cmp r8, r14
+    jae .gck_done
+    mov al, [r13 + r8]
+    mov [rdi + r15], al
+    inc r15
+    inc r8
+    jmp .gck_lp
+.gck_chk_q:
+    cmp al, '"'
+    jne .gck_chk_r
+    xor r9d, 1
+    jmp .gck_put
+.gck_chk_r:
+    test r9d, r9d
+    jnz .gck_put
+    cmp al, '}'
+    jne .gck_put
+    push r8
+    push r9
+    mov rdi, [rsp + 72 + 16]
+    mov rsi, r15
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_cookies_exp]
+    mov r8d, 13
+    call buf_append
+    mov r15, rax
+    pop r9
+    pop r8
+    mov al, '}'
+.gck_put:
+    cmp r15, CDP_TX_CAP - 16
+    jae .gck_done
+    mov rdi, [rsp + 72]
+    mov [rdi + r15], al
+    inc r15
+    inc r8
+    jmp .gck_lp
+.gck_done:
+    mov rdi, [rsp + 72]
+    mov rsi, r15
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_cookies_suf]
+    call buf_append_cstr
+    mov r15, rax
+    jmp .send_tx
+
+; --- Method 33: Network.setCookie ---
+.h_set_cookie:
+    mov rdi, r12
+    mov rsi, [rsp + 8]
+    mov rdx, [rsp + 16]
+    mov rcx, [rbx + CDP_IO_BUF]
+    add rcx, CDP_TMP_OFF
+    call cdp_set_one_cookie
+    mov rdi, [rsp + 72]
+    mov rsi, r15
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_success_true]
+    call buf_append_cstr
+    mov r15, rax
+    jmp .send_tx
+
+; --- Method 34: Network.setCookies / Storage.setCookies ---
+.h_set_cookies:
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    lea rdx, [rel k_cookies]
+    mov ecx, 7
+    call json_find_key_in_obj
+    test rax, rax
+    js .h_empty_ok
+    mov r13, [rsp + 8]
+    add r13, rax
+    mov r14, [rsp + 16]
+    sub r14, rax
+    test r14, r14
+    jz .h_empty_ok
+    cmp byte [r13], '['
+    jne .h_empty_ok
+    inc r13
+    dec r14
+.scks_loop:
+    test r14, r14
+    jz .h_empty_ok
+    movzx eax, byte [r13]
+    cmp al, ']'
+    je .h_empty_ok
+    cmp al, '{'
+    je .scks_obj
+    inc r13
+    dec r14
+    jmp .scks_loop
+.scks_obj:
+    ; Set cookie from object starting at r13 (len r14)
+    mov rdi, r12
+    mov rsi, r13
+    mov rdx, r14
+    mov rcx, [rbx + CDP_IO_BUF]
+    add rcx, CDP_TMP_OFF
+    call cdp_set_one_cookie
+    ; Advance past this JSON object
+    mov rdi, r13
+    mov rsi, r14
+    xor edx, edx
+    call json_skip_value
+    add r13, rax
+    sub r14, rax
+    jmp .scks_loop
+
+; --- Method 35: Network.deleteCookies ---
+.h_del_cookies:
+    mov r13, [rbx + CDP_IO_BUF]
+    add r13, CDP_TMP_OFF        ; name at +0 (256B), domain at +256 (256B)
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    lea rdx, [rel k_name]
+    mov ecx, 4
+    mov r8, r13
+    mov r9d, 255
+    call cdp_param_str
+    test rax, rax
+    jle .h_empty_ok
+    xor r14, r14                ; domain_ptr = NULL
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    lea rdx, [rel k_domain]
+    mov ecx, 6
+    lea r8, [r13 + 256]
+    mov r9d, 255
+    call cdp_param_str
+    test rax, rax
+    jle .dc_call
+    lea r14, [r13 + 256]
+.dc_call:
+    mov rdi, r13
+    mov rsi, r14
+    call http_cookie_delete_cdp
+    jmp .h_empty_ok
+
 ; --- Runtime.evaluate ---
 .h_rt_eval:
     mov r13, [rbx + CDP_IO_BUF]
@@ -4288,8 +5544,9 @@ cdp_dispatch_json:
     mov [rsp + 40], rax         ; raw_len
 
     ; 1. Check Playwright screenshot viewport probe (window.innerWidth in raw functionDeclaration)
+    mov [rsp + 64], rax         ; save raw_len in [rsp+64] for Playwright arg inspection
     mov rdi, r13
-    mov rsi, [rsp + 40]
+    mov rsi, rax
     lea rdx, [rel p_inner_width]
     mov ecx, p_inner_width_l
     call str_find_substr
@@ -4411,6 +5668,34 @@ cdp_dispatch_json:
     call str_find_substr
     test rax, rax
     jns .cfn_undef
+
+    ; 4b. Interactive Playwright callFunctionOn handlers via compact sub-matcher
+    %macro CFN_HAS 3
+    mov rdi, r13
+    mov rsi, [rsp + 40]
+    lea rdx, [rel %1]
+    mov ecx, %2
+    call str_find_substr
+    test rax, rax
+    jns %3
+    %endmacro
+    CFN_HAS p_pw_qsa,      p_pw_qsa_l,      .cfn_pw_qsa
+    CFN_HAS p_pw_r_box,    p_pw_r_box_l,    .cfn_pw_r_box
+    CFN_HAS p_pw_r_att,    p_pw_r_att_l,    .cfn_pw_r_att
+    CFN_HAS p_pw_r_elem,   p_pw_r_elem_l,   .cfn_pw_r_elem
+    CFN_HAS p_pw_fill,     p_pw_fill_l,     .cfn_pw_fill
+    CFN_HAS p_pw_hit_int,  p_pw_hit_int_l,  .cfn_pw_hit_int
+    CFN_HAS p_pw_h_stop,   p_pw_h_stop_l,   .cfn_pw_done
+    CFN_HAS p_pw_scroll,   p_pw_scroll_l,   .cfn_pw_done
+    CFN_HAS p_pw_vp_wh,    p_pw_vp_wh_l,    .cfn_pw_vp_wh
+    CFN_HAS p_pw_chk_st,   p_pw_chk_st_l,   .cfn_undef
+    CFN_HAS p_pw_exp_hit,  p_pw_exp_hit_l,  .cfn_undef
+    CFN_HAS p_pw_bdr_w,    p_pw_bdr_w_l,    .cfn_pw_bdr_w
+    CFN_HAS p_pw_is_conn,  p_pw_is_conn_l,  .cfn_pw_true
+    CFN_HAS p_pw_focus_n,  p_pw_focus_n_l,  .cfn_pw_focus
+    CFN_HAS p_pw_preview,  p_pw_preview_l,  .cfn_pw_preview
+    CFN_HAS p_pw_bcr,      p_pw_bcr_l,      .cfn_pw_bcr
+    CFN_HAS p_pw_txt_cnt,  p_pw_txt_cnt_l,  .cfn_pw_direct_txt
 
     ; 5. Strip outer whitespace, arrow "() => ", "function() ", "{ return ...; }"
     mov rcx, [rsp + 40]
@@ -4618,6 +5903,466 @@ cdp_dispatch_json:
     mov r15, rax
     jmp .send_tx
 
+.cfn_pw_qsa:
+    ; Playwright unified injected2.querySelectorAll wrapper (handles fill/click/locator/textContent/count)
+    ; Raw functionDeclaration (with serialized args) is at CDP_TMP_OFF, len in [rsp+64]
+    mov r13, [rbx + CDP_IO_BUF]
+    add r13, CDP_TMP_OFF        ; raw_buf
+    mov rdi, r13
+    mov rsi, [rsp + 64]
+    mov rdx, r14                ; res_buf as selector scratch
+    mov ecx, 1024
+    call cdp_extract_pw_selector
+    test rax, rax
+    jle .cfn_pw_no_res
+    mov [rsp + 88], rax         ; sel_len
+
+    ; Check if queryCount ("=> elements.length") vs textContent/inputValue
+    cmp qword [rsp + 48], 0     ; returnByValue?
+    je .cfn_pw_qsa_handle
+    mov rdi, r13
+    mov rsi, [rsp + 64]
+    lea rdx, [rel p_pw_el_len]
+    mov ecx, p_pw_el_len_l
+    call str_find_substr
+    test rax, rax
+    jns .cfn_pw_count
+
+    ; returnByValue=true: locator.textContent() / innerText() / inputValue()
+    lea rdi, [r12 + BS_DOC]
+    mov rsi, r14
+    mov rdx, [rsp + 88]
+    call dom_query_selector
+    test rax, rax
+    js .cfn_pw_no_res
+    mov r13d, eax               ; node_idx
+    ; Check if callback asks for .value (inputValue)
+    mov rdi, [rbx + CDP_IO_BUF]
+    add rdi, CDP_TMP_OFF
+    mov rsi, [rsp + 64]
+    lea rdx, [rel p_pw_inp_val]
+    mov ecx, p_pw_inp_val_l
+    call str_find_substr
+    test rax, rax
+    js .wf_get_txt
+    mov rax, [r12 + BS_DOC + DOC_NODES_PTR]
+    movsxd rcx, r13d
+    shl rcx, 7
+    mov r8, [rax + rcx + NODE_INPUT_BUF]
+    test r8, r8
+    jz .wf_val_attr
+    mov r9d, [rax + rcx + NODE_INPUT_LEN]
+    jmp .wf_emit_str
+.wf_val_attr:
+    lea rdi, [r12 + BS_DOC]
+    mov esi, r13d
+    lea rdx, [rel ca_value]
+    mov ecx, 5
+    lea r8, [rsp + 32]
+    lea r9, [rsp + 40]
+    call dom_get_attr
+    mov r8, [rsp + 32]
+    mov r9, [rsp + 40]
+    test eax, eax
+    jnz .wf_emit_str
+    xor r9d, r9d
+    jmp .wf_emit_str
+.wf_get_txt:
+    lea rdi, [r12 + BS_DOC]
+    mov esi, r13d
+    mov rdx, r14
+    mov ecx, 32767
+    call dom_get_text_content
+    mov r8, r14
+    mov r9, rax
+.wf_emit_str:
+    mov [rsp + 32], r8
+    mov [rsp + 40], r9
+    mov rdi, [rsp + 72]
+    mov rsi, r15
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_pw_wf_pre]
+    call buf_append_cstr
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    mov rcx, [rsp + 32]
+    mov r8, [rsp + 40]
+    call json_escape_append
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_pw_wf_suf]
+    call buf_append_cstr
+    mov r15, rax
+    jmp .send_tx
+
+.cfn_pw_qsa_handle:
+    ; returnByValue=false: return objectId "res-<node_idx>" or "--playwright--no--result--value--"
+    lea rdi, [r12 + BS_DOC]
+    mov rsi, r14
+    mov rdx, [rsp + 88]
+    call dom_query_selector
+    test rax, rax
+    js .cfn_pw_no_res
+    mov r13, rax
+    mov rdi, [rsp + 72]
+    mov rsi, r15
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_pw_res_pre]
+    call buf_append_cstr
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    mov rcx, r13
+    call buf_append_u64
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_pw_id_suf]
+    call buf_append_cstr
+    mov r15, rax
+    jmp .send_tx
+
+.cfn_pw_no_res:
+    lea rcx, [rel r_pw_no_res]
+    jmp .cfn_pw_emit_cstr
+
+.cfn_pw_r_box:
+    ; (r) => ({ log: r.log, success: r.success, box: r.box })
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    call cdp_parse_any_obj_id
+    test eax, eax
+    js .wf_not_found
+    lea rdx, [rsp + 256]
+    mov rdi, r12
+    mov esi, eax
+    call cdp_find_node_rect
+    mov rdi, [rsp + 72]
+    mov rsi, r15
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_pw_box_p1]
+    call buf_append_cstr
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    movsxd rcx, dword [rsp + 256 + 0]
+    call buf_append_i64
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_pw_box_p2]
+    call buf_append_cstr
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    movsxd rcx, dword [rsp + 256 + 4]
+    call buf_append_i64
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_pw_box_p3]
+    call buf_append_cstr
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    movsxd rcx, dword [rsp + 256 + 8]
+    call buf_append_i64
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_pw_box_p4]
+    call buf_append_cstr
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    movsxd rcx, dword [rsp + 256 + 12]
+    call buf_append_i64
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_pw_box_p5]
+    call buf_append_cstr
+    mov r15, rax
+    jmp .send_tx
+
+.wf_not_found:
+    lea rcx, [rel r_pw_wf_fail]
+    jmp .cfn_pw_emit_cstr
+
+.cfn_pw_r_att:
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    call cdp_parse_any_obj_id
+    lea rcx, [rel r_pw_att_true]
+    test eax, eax
+    jns .cfn_pw_emit_cstr
+    lea rcx, [rel r_pw_att_false]
+    jmp .cfn_pw_emit_cstr
+
+.cfn_pw_r_elem:
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    call cdp_parse_any_obj_id
+    test eax, eax
+    js .cfn_undef
+    mov r13d, eax
+    mov rdi, [rsp + 72]
+    mov rsi, r15
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_pw_node_pre]
+    call buf_append_cstr
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    mov ecx, r13d
+    call buf_append_u64
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_pw_id_suf]
+    call buf_append_cstr
+    mov r15, rax
+    jmp .send_tx
+
+.cfn_pw_fill:
+    ; Focus target node, clear its input buffer, and return "needsinput" so Playwright calls Input.insertText!
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    call cdp_parse_any_obj_id
+    test eax, eax
+    js .cfn_pw_fill_ret
+    mov [r12 + BS_FOCUSED_NODE], eax
+    mov rcx, [r12 + BS_DOC + DOC_NODES_PTR]
+    movsxd rdx, eax
+    shl rdx, 7
+    mov dword [rcx + rdx + NODE_INPUT_LEN], 0
+    mov r8, [rcx + rdx + NODE_INPUT_BUF]
+    test r8, r8
+    jz .cfn_pw_fill_attr
+    mov byte [r8], 0
+.cfn_pw_fill_attr:
+    lea rdi, [r12 + BS_DOC]
+    mov esi, eax
+    lea rdx, [rel ca_value]
+    mov ecx, 5
+    lea r8, [rel s_slash + 1]   ; ""
+    xor r9d, r9d
+    call dom_set_attr
+.cfn_pw_fill_ret:
+    lea rcx, [rel r_pw_needsinp]
+    jmp .cfn_pw_emit_cstr
+
+.cfn_pw_hit_int:
+    lea rcx, [rel r_pw_hit_obj]
+    jmp .cfn_pw_emit_cstr
+
+.cfn_pw_done:
+    lea rcx, [rel r_pw_done_str]
+    jmp .cfn_pw_emit_cstr
+
+.cfn_pw_vp_wh:
+    mov eax, [r12 + BS_FB + FB_WIDTH]
+    test eax, eax
+    jg .pw_vp_w
+    mov eax, 800
+.pw_vp_w:
+    mov [rsp + 88], rax
+    mov eax, [r12 + BS_FB + FB_HEIGHT]
+    test eax, eax
+    jg .pw_vp_h
+    mov eax, 600
+.pw_vp_h:
+    mov [rsp + 64], rax
+    mov rdi, [rsp + 72]
+    mov rsi, r15
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_pw_vp_p1]
+    call buf_append_cstr
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    mov rcx, [rsp + 88]
+    call buf_append_u64
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_pw_vp_p2]
+    call buf_append_cstr
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    mov rcx, [rsp + 64]
+    call buf_append_u64
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_pw_vp_p3]
+    call buf_append_cstr
+    mov r15, rax
+    jmp .send_tx
+
+.cfn_pw_bdr_w:
+    lea rcx, [rel r_pw_bdr_zero]
+    jmp .cfn_pw_emit_cstr
+
+.cfn_pw_true:
+    lea rcx, [rel r_pw_bool_true]
+    jmp .cfn_pw_emit_cstr
+
+.cfn_pw_preview:
+    lea rcx, [rel r_pw_prev_str]
+    jmp .cfn_pw_emit_cstr
+
+.cfn_pw_focus:
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    call cdp_parse_any_obj_id
+    test eax, eax
+    js .cfn_undef
+    mov [r12 + BS_FOCUSED_NODE], eax
+    jmp .cfn_undef
+
+.cfn_pw_bcr:
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    call cdp_parse_any_obj_id
+    test eax, eax
+    js .cfn_undef
+    lea rdx, [rsp + 256]
+    mov rdi, r12
+    mov esi, eax
+    call cdp_find_node_rect
+    mov rdi, [rsp + 72]
+    mov rsi, r15
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_pw_bcr_p1]
+    call buf_append_cstr
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    movsxd rcx, dword [rsp + 256 + 0]
+    call buf_append_i64
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_pw_bcr_p2]
+    call buf_append_cstr
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    movsxd rcx, dword [rsp + 256 + 4]
+    call buf_append_i64
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_pw_bcr_p3]
+    call buf_append_cstr
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    movsxd rcx, dword [rsp + 256 + 8]
+    call buf_append_i64
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_pw_bcr_p4]
+    call buf_append_cstr
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    movsxd rcx, dword [rsp + 256 + 12]
+    call buf_append_i64
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_pw_bcr_p5]
+    call buf_append_cstr
+    mov r15, rax
+    jmp .send_tx
+
+.cfn_pw_direct_txt:
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    call cdp_parse_any_obj_id
+    test eax, eax
+    js .cfn_undef
+    lea rdi, [r12 + BS_DOC]
+    mov esi, eax
+    mov rdx, r14
+    mov ecx, 32767
+    call dom_get_text_content
+    mov [rsp + 32], rax
+    mov qword [rsp + 56], 1     ; force string
+    jmp .eval_reply_ok
+
+.cfn_pw_count:
+    lea rdi, [r12 + BS_DOC]
+    mov rsi, r14
+    mov rdx, [rsp + 88]
+    lea rcx, [r14 + 2048]
+    mov r8d, 1024
+    call dom_query_selector_all
+    mov r13d, eax
+.cfn_pw_cnt_emit:
+    mov rdi, [rsp + 72]
+    mov rsi, r15
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_res_wrap_pre]
+    call buf_append_cstr
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_val_num_pre]
+    call buf_append_cstr
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    mov ecx, r13d
+    call buf_append_u64
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_val_num_suf]
+    call buf_append_cstr
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_res_wrap_suf]
+    call buf_append_cstr
+    mov r15, rax
+    jmp .send_tx
+
+.cfn_pw_emit_cstr:
+    mov rdi, [rsp + 72]
+    mov rsi, r15
+    mov edx, CDP_TX_CAP
+    call buf_append_cstr
+    mov r15, rax
+    jmp .send_tx
+
+.eval_reply_ok:
+    mov rdi, [rsp + 72]
+    mov rsi, r15
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_res_wrap_pre]
+    call buf_append_cstr
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    mov rcx, r14
+    mov r8, [rsp + 32]
+    mov r9d, [rsp + 56]
+    call cdp_append_typed_result
+    mov rdi, [rsp + 72]
+    mov rsi, rax
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_res_wrap_suf]
+    call buf_append_cstr
+    mov r15, rax
+    jmp .send_tx
+
 .eval_emit_doc_title:
     mov rdi, [rsp + 72]
     mov rsi, r15
@@ -4747,3 +6492,995 @@ cdp_dispatch_json:
     pop r12
     pop rbx
     ret
+
+; ============================================================================
+; 7. Interactive CDP Helpers (box model, mouse/key input, cookies, Playwright)
+; ============================================================================
+
+; cdp_parse_any_obj_id(rdi=params, rsi=len) -> eax = node_idx or -1
+; Finds '"node-<N>' or '"res-<N>' anywhere inside params JSON.
+cdp_parse_any_obj_id:
+    push rbx
+    push r12
+    sub rsp, 24
+    mov rbx, rdi
+    mov r12, rsi
+    test rbx, rbx
+    jz .nf
+    test r12, r12
+    jz .nf
+    lea rdx, [rel p_node_pre]
+    mov ecx, 6
+    call str_find_substr
+    test rax, rax
+    jns .parse_at_6
+    mov rdi, rbx
+    mov rsi, r12
+    lea rdx, [rel p_res_pre]
+    mov ecx, 5
+    call str_find_substr
+    test rax, rax
+    js .nf
+    add rax, 5
+    jmp .do_dec
+.parse_at_6:
+    add rax, 6
+.do_dec:
+    lea rdi, [rbx + rax]
+    mov rsi, r12
+    sub rsi, rax
+    mov rdx, rsp
+    call dec_to_i64
+    test rax, rax
+    jz .nf
+    mov eax, [rsp]
+    jmp .ret
+.nf:
+    mov eax, -1
+.ret:
+    add rsp, 24
+    pop r12
+    pop rbx
+    ret
+
+; cdp_resolve_dom_param(rdi=params, rsi=len) -> eax = 0-based node_idx or -1
+; Accepts nodeId (1-based), backendNodeId (1-based), or objectId ("node-<idx>").
+cdp_resolve_dom_param:
+    push rbx
+    push r12
+    sub rsp, 24
+    mov rbx, rdi
+    mov r12, rsi
+    test rbx, rbx
+    jz .nf
+    lea rdx, [rel k_nodeId]
+    mov ecx, 6
+    call json_find_key_in_obj
+    test rax, rax
+    jns .from_id
+    mov rdi, rbx
+    mov rsi, r12
+    lea rdx, [rel k_backendId]
+    mov ecx, 13
+    call json_find_key_in_obj
+    test rax, rax
+    jns .from_id
+    mov rdi, rbx
+    mov rsi, r12
+    call cdp_parse_any_obj_id
+    jmp .ret
+.from_id:
+    lea rdi, [rbx + rax]
+    mov rsi, r12
+    sub rsi, rax
+    mov rdx, rsp
+    call dec_to_i64
+    test rax, rax
+    jz .nf
+    mov eax, [rsp]
+    dec eax                     ; 1-based -> 0-based
+    jmp .ret
+.nf:
+    mov eax, -1
+.ret:
+    add rsp, 24
+    pop r12
+    pop rbx
+    ret
+
+; cdp_find_node_rect(rdi=state_ptr, esi=node_idx, rdx=out_rect4) -> eax=1/0
+cdp_find_node_rect:
+    mov dword [rdx + 0], 0
+    mov dword [rdx + 4], 0
+    mov dword [rdx + 8], 0
+    mov dword [rdx + 12], 0
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rbx, rdi                ; state_ptr
+    mov r12d, esi               ; node_idx
+    mov r13, rdx                ; out_rect4
+
+    cmp dword [rbx + BS_LAYOUT + LAY_ITEM_COUNT], 0
+    jne .scan_hits
+    cmp dword [rbx + BS_DOC + DOC_NODE_COUNT], 0
+    je .not_found
+    mov rdi, rbx
+    call layout_build
+
+.scan_hits:
+    mov r8, [rbx + BS_LAYOUT + LAY_HITS_PTR]
+    mov r9d, [rbx + BS_LAYOUT + LAY_HIT_COUNT]
+    test r8, r8
+    jz .scan_items
+    xor ecx, ecx
+.hlp:
+    cmp ecx, r9d
+    jae .scan_items
+    mov rax, rcx
+    shl rax, 5
+    cmp [r8 + rax + HIT_NODE_IDX], r12d
+    jne .hnxt
+    mov r10d, [r8 + rax + HIT_W]
+    test r10d, r10d
+    jle .hnxt
+    mov r11d, [r8 + rax + HIT_H]
+    test r11d, r11d
+    jle .hnxt
+    mov edx, [r8 + rax + HIT_X]
+    mov [r13 + 0], edx
+    mov edx, [r8 + rax + HIT_Y]
+    mov [r13 + 4], edx
+    mov [r13 + 8], r10d
+    mov [r13 + 12], r11d
+    mov eax, 1
+    jmp .ret
+.hnxt:
+    inc ecx
+    jmp .hlp
+
+.scan_items:
+    mov r8, [rbx + BS_LAYOUT + LAY_ITEMS_PTR]
+    mov r9d, [rbx + BS_LAYOUT + LAY_ITEM_COUNT]
+    test r8, r8
+    jz .not_found
+    xor r14d, r14d              ; found = 0
+    xor ecx, ecx
+    ; Store min_x, min_y, max_x2, max_y2 directly in [r13 + 0..12]
+.ilp:
+    cmp ecx, r9d
+    jae .idone
+    mov rax, rcx
+    shl rax, 6
+    cmp [r8 + rax + LITEM_NODE_IDX], r12d
+    jne .inxt
+    mov r10d, [r8 + rax + LITEM_W]
+    test r10d, r10d
+    jle .inxt
+    mov r11d, [r8 + rax + LITEM_H]
+    test r11d, r11d
+    jle .inxt
+    mov edx, [r8 + rax + LITEM_X]
+    mov r15d, [r8 + rax + LITEM_Y]
+    add r10d, edx
+    add r11d, r15d
+    test r14d, r14d
+    jnz .imerge
+    mov [r13 + 0], edx
+    mov [r13 + 4], r15d
+    mov [r13 + 8], r10d
+    mov [r13 + 12], r11d
+    mov r14d, 1
+    jmp .inxt
+.imerge:
+    cmp edx, [r13 + 0]
+    jge .im2
+    mov [r13 + 0], edx
+.im2:
+    cmp r15d, [r13 + 4]
+    jge .im3
+    mov [r13 + 4], r15d
+.im3:
+    cmp r10d, [r13 + 8]
+    jle .im4
+    mov [r13 + 8], r10d
+.im4:
+    cmp r11d, [r13 + 12]
+    jle .inxt
+    mov [r13 + 12], r11d
+.inxt:
+    inc ecx
+    jmp .ilp
+
+.idone:
+    test r14d, r14d
+    jz .not_found
+    mov eax, [r13 + 0]
+    sub [r13 + 8], eax
+    mov eax, [r13 + 4]
+    sub [r13 + 12], eax
+    mov eax, 1
+    jmp .ret
+.not_found:
+    xor eax, eax
+.ret:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; cdp_emit_metrics(rdi=tx, rsi=pos, rdx=cap, ecx=w, r8d=h) -> rax=new_pos
+; Compact loop over r_met_p1..r_met_p13 (zero relocations, NUL-separated sequence!)
+cdp_emit_metrics:
+    push rbp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 8
+    mov rbx, rdi                ; tx
+    mov rbp, rsi                ; pos
+    mov r12, rdx                ; cap
+    mov r13d, ecx               ; w
+    mov r14d, r8d               ; h
+    lea r15, [rel r_met_p1]
+    xor ecx, ecx                ; step 0..12
+.lp:
+    push rcx
+    sub rsp, 8
+    mov rdi, rbx
+    mov rsi, rbp
+    mov rdx, r12
+    mov rcx, r15
+    call buf_append_cstr
+    mov rbp, rax
+    ; Advance r15 past NUL to next contiguous string in r_met_p1..r_met_p13
+    mov rdi, r15
+    call str_len
+    lea r15, [r15 + rax + 1]
+    add rsp, 8
+    pop rcx
+    cmp ecx, 12
+    jae .done
+    push rcx
+    sub rsp, 8
+    mov eax, r13d               ; even step -> w
+    test ecx, 1
+    jz .put_n
+    mov eax, r14d               ; odd step -> h
+.put_n:
+    mov rdi, rbx
+    mov rsi, rbp
+    mov rdx, r12
+    mov ecx, eax
+    call buf_append_u64
+    mov rbp, rax
+    add rsp, 8
+    pop rcx
+    inc ecx
+    jmp .lp
+.done:
+    mov rax, rbp
+    add rsp, 8
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; cdp_emit_box_model(rdi=tx, rsi=pos, rdx=cap, rcx=quad, r8=qlen, r9=rect4) -> rax=new_pos
+cdp_emit_box_model:
+    push rbp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 8
+    mov rbx, rdi                ; tx
+    mov r12, rdx                ; cap
+    mov r13, rcx                ; quad
+    mov r14, r8                 ; qlen
+    mov r15, r9                 ; rect4
+    mov rbp, rsi                ; pos
+
+    lea rcx, [rel r_box_p1]
+    mov rdi, rbx
+    mov rsi, rbp
+    mov rdx, r12
+    call buf_append_cstr
+    mov rdi, rbx
+    mov rsi, rax
+    mov rdx, r12
+    mov rcx, r13
+    mov r8, r14
+    call buf_append
+    lea rcx, [rel r_box_p2]
+    mov rdi, rbx
+    mov rsi, rax
+    mov rdx, r12
+    call buf_append_cstr
+    mov rdi, rbx
+    mov rsi, rax
+    mov rdx, r12
+    mov rcx, r13
+    mov r8, r14
+    call buf_append
+    lea rcx, [rel r_box_p3]
+    mov rdi, rbx
+    mov rsi, rax
+    mov rdx, r12
+    call buf_append_cstr
+    mov rdi, rbx
+    mov rsi, rax
+    mov rdx, r12
+    mov rcx, r13
+    mov r8, r14
+    call buf_append
+    lea rcx, [rel r_box_p4]
+    mov rdi, rbx
+    mov rsi, rax
+    mov rdx, r12
+    call buf_append_cstr
+    mov rdi, rbx
+    mov rsi, rax
+    mov rdx, r12
+    mov rcx, r13
+    mov r8, r14
+    call buf_append
+    lea rcx, [rel r_box_p5]
+    mov rdi, rbx
+    mov rsi, rax
+    mov rdx, r12
+    call buf_append_cstr
+    movsxd rcx, dword [r15 + 8]
+    mov rdi, rbx
+    mov rsi, rax
+    mov rdx, r12
+    call buf_append_i64
+    lea rcx, [rel r_box_p6]
+    mov rdi, rbx
+    mov rsi, rax
+    mov rdx, r12
+    call buf_append_cstr
+    movsxd rcx, dword [r15 + 12]
+    mov rdi, rbx
+    mov rsi, rax
+    mov rdx, r12
+    call buf_append_i64
+    lea rcx, [rel r_box_p7]
+    mov rdi, rbx
+    mov rsi, rax
+    mov rdx, r12
+    call buf_append_cstr
+
+    add rsp, 8
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; cdp_param_str(rdi=obj, rsi=len, rdx=key, ecx=klen, r8=dst, r9d=cap) -> rax=len or -1
+cdp_param_str:
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub rsp, 8
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, r8
+    mov r14d, r9d
+    call json_find_key_in_obj
+    test rax, rax
+    js .fail
+    lea rdi, [rbx + rax]
+    mov rsi, r12
+    sub rsi, rax
+    mov rdx, r13
+    mov ecx, r14d
+    call json_parse_string
+    jmp .ret
+.fail:
+    mov rax, -1
+.ret:
+    add rsp, 8
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; cdp_param_i64(rdi=obj, rsi=len, rdx=key, ecx=klen, r8=out_i64) -> rax=1/0
+cdp_param_i64:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, r8
+    call json_find_key_in_obj
+    test rax, rax
+    js .zero
+    lea rdi, [rbx + rax]
+    mov rsi, r12
+    sub rsi, rax
+    mov rdx, r13
+    call dec_to_i64
+    jmp .ret
+.zero:
+    xor eax, eax
+.ret:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; cdp_fmt_quad(rdi=rect4_ptr, rsi=dst, rdx=cap) -> rax = len
+; Emits "x,y,x2,y,x2,y2,x,y2"
+cdp_fmt_quad:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 32                 ; 8 dwords: [x,y, x2,y, x2,y2, x,y2]
+    mov rbx, rsi                ; dst
+    mov r12, rdx                ; cap
+    mov eax, [rdi + 0]          ; x
+    mov ecx, [rdi + 4]          ; y
+    mov edx, [rdi + 8]
+    add edx, eax                ; x2
+    mov r8d, [rdi + 12]
+    add r8d, ecx                ; y2
+    mov [rsp + 0],  eax
+    mov [rsp + 4],  ecx
+    mov [rsp + 8],  edx
+    mov [rsp + 12], ecx
+    mov [rsp + 16], edx
+    mov [rsp + 20], r8d
+    mov [rsp + 24], eax
+    mov [rsp + 28], r8d
+    xor r13, r13                ; pos = 0
+    xor r14d, r14d              ; i = 0
+.lp:
+    cmp r14d, 8
+    jae .done
+    test r14d, r14d
+    jz .no_c
+    mov byte [rbx + r13], ','
+    inc r13
+.no_c:
+    movsxd rcx, dword [rsp + r14*4]
+    mov rdi, rbx
+    mov rsi, r13
+    mov rdx, r12
+    call buf_append_i64
+    mov r13, rax
+    inc r14d
+    jmp .lp
+.done:
+    mov rax, r13
+    add rsp, 32
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; cdp_item_hit_fallback(rdi=state_ptr, esi=x, edx=y) -> eax = node_idx or -1
+cdp_item_hit_fallback:
+    mov r8, [rdi + BS_LAYOUT + LAY_ITEMS_PTR]
+    mov ecx, [rdi + BS_LAYOUT + LAY_ITEM_COUNT]
+    test r8, r8
+    jz .miss
+    add edx, [rdi + BS_SCROLL_Y]
+.lp:
+    dec ecx
+    js .miss
+    mov rax, rcx
+    shl rax, 6
+    mov r9d, [r8 + rax + LITEM_X]
+    cmp esi, r9d
+    jl .lp
+    add r9d, [r8 + rax + LITEM_W]
+    cmp esi, r9d
+    jge .lp
+    mov r9d, [r8 + rax + LITEM_Y]
+    cmp edx, r9d
+    jl .lp
+    add r9d, [r8 + rax + LITEM_H]
+    cmp edx, r9d
+    jge .lp
+    mov eax, [r8 + rax + LITEM_NODE_IDX]
+    test eax, eax
+    js .lp
+    ret
+.miss:
+    mov eax, -1
+    ret
+
+; cdp_perform_click(rdi=state_ptr, esi=node_idx, rdx=url_tmp_buf)
+cdp_perform_click:
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub rsp, 24                 ; [0]=vp, [8]=vl
+    mov rbx, rdi                ; state
+    mov r12d, esi               ; node_idx
+    mov r13, rdx                ; url_tmp_buf
+
+    mov [rbx + BS_FOCUSED_NODE], r12d
+    mov rax, [rbx + BS_DOC + DOC_NODES_PTR]
+    movsxd rcx, r12d
+    shl rcx, 7
+    mov r14d, [rax + rcx + NODE_TAG_ID]
+
+    cmp r14d, TAG_A
+    je .link
+    cmp r14d, TAG_BUTTON
+    je .btn
+    cmp r14d, TAG_INPUT
+    je .inp
+    ; Generic click
+    lea rdi, [rbx + BS_DOC]
+    mov esi, r12d
+    call js_trigger_click
+    jmp .finish
+
+.inp:
+    lea rdi, [rbx + BS_DOC]
+    mov esi, r12d
+    lea rdx, [rel ca_type]
+    mov ecx, 4
+    lea r8, [rsp]
+    lea r9, [rsp + 8]
+    call dom_get_attr
+    test eax, eax
+    jz .inp_text
+    mov rdi, [rsp]
+    mov rsi, [rsp + 8]
+    lea rdx, [rel cv_submit]
+    mov ecx, 6
+    call str_eq_ci
+    test eax, eax
+    jnz .btn
+    mov rdi, [rsp]
+    mov rsi, [rsp + 8]
+    lea rdx, [rel cv_button]
+    mov ecx, 6
+    call str_eq_ci
+    test eax, eax
+    jnz .btn
+.inp_text:
+    lea rdi, [rbx + BS_DOC]
+    mov esi, r12d
+    call js_trigger_click
+    jmp .finish
+
+.btn:
+    lea rdi, [rbx + BS_DOC]
+    mov esi, r12d
+    call js_trigger_click
+    cmp dword [rbx + BS_DOC + DOC_DIRTY], 0
+    jne .finish
+    mov rdi, rbx
+    mov esi, r12d
+    call browser_submit_form
+    jmp .finish
+
+.link:
+    lea rdi, [rbx + BS_DOC]
+    mov esi, r12d
+    call js_trigger_click
+    cmp dword [rbx + BS_DOC + DOC_DIRTY], 0
+    jne .finish
+    lea rdi, [rbx + BS_DOC]
+    mov esi, r12d
+    lea rdx, [rel ca_href]
+    mov ecx, 4
+    lea r8, [rsp]
+    lea r9, [rsp + 8]
+    call dom_get_attr
+    test eax, eax
+    jz .finish
+    cmp qword [rsp + 8], 0
+    je .finish
+    mov rax, [rsp]
+    cmp byte [rax], '#'
+    je .finish
+    lea rdi, [rbx + BS_CUR_URL]
+    mov rsi, [rsp]
+    mov rdx, [rsp + 8]
+    mov rcx, r13
+    mov r8d, URL_MAX_LEN
+    call url_resolve
+    test rax, rax
+    jle .finish
+    mov rdi, rbx
+    mov rsi, r13
+    mov rdx, rax
+    call browser_navigate
+
+.finish:
+    cmp dword [rbx + BS_DOC + DOC_DIRTY], 0
+    je .relayout
+    lea rdi, [rbx + BS_DOC]
+    call css_apply_document
+    mov dword [rbx + BS_DOC + DOC_DIRTY], 0
+.relayout:
+    mov rdi, rbx
+    call layout_build
+    mov rdi, rbx
+    xor esi, esi
+    call layout_paint
+    mov dword [rbx + BS_NEEDS_REPAINT], 1
+    add rsp, 24
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; cdp_append_input_text(rdi=state_ptr, rsi=str_ptr, rdx=str_len)
+cdp_append_input_text:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rbx, rdi                ; state
+    mov r12, rsi                ; str
+    mov r13, rdx                ; len
+    mov r14d, [rbx + BS_FOCUSED_NODE]
+    test r14d, r14d
+    js .disp_keys
+    cmp r14d, [rbx + BS_DOC + DOC_NODE_COUNT]
+    jae .disp_keys
+
+    mov rax, [rbx + BS_DOC + DOC_NODES_PTR]
+    movsxd rcx, r14d
+    shl rcx, 7
+    lea r15, [rax + rcx]        ; node_ptr
+    mov rdi, [r15 + NODE_INPUT_BUF]
+    test rdi, rdi
+    jnz .have_buf
+    lea rdi, [rbx + BS_DOC + DOC_ARENA]
+    mov esi, 256
+    call arena_alloc
+    test rax, rax
+    jz .disp_keys
+    mov [r15 + NODE_INPUT_BUF], rax
+    mov dword [r15 + NODE_INPUT_LEN], 0
+    mov rdi, rax
+.have_buf:
+    mov ecx, [r15 + NODE_INPUT_LEN]
+    xor r8, r8
+.clp:
+    cmp r8, r13
+    jae .cdone
+    cmp ecx, 250
+    jae .cdone
+    mov al, [r12 + r8]
+    mov [rdi + rcx], al
+    inc ecx
+    inc r8
+    jmp .clp
+.cdone:
+    mov byte [rdi + rcx], 0
+    mov [r15 + NODE_INPUT_LEN], ecx
+    ; Sync "value" attribute
+    lea rdi, [rbx + BS_DOC]
+    mov esi, r14d
+    lea rdx, [rel ca_value]
+    mov ecx, 5
+    mov r8, [r15 + NODE_INPUT_BUF]
+    mov r9d, [r15 + NODE_INPUT_LEN]
+    call dom_set_attr
+
+.disp_keys:
+    xor r14, r14
+.klp:
+    cmp r14, r13
+    jae .ret
+    movzx esi, byte [r12 + r14]
+    lea rdi, [rbx + BS_DOC]
+    mov edx, 1
+    call js_dispatch_key
+    inc r14
+    jmp .klp
+.ret:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; cdp_input_backspace(rdi=state_ptr)
+cdp_input_backspace:
+    push rbx
+    mov rbx, rdi
+    mov eax, [rbx + BS_FOCUSED_NODE]
+    test eax, eax
+    js .ret
+    cmp eax, [rbx + BS_DOC + DOC_NODE_COUNT]
+    jae .ret
+    mov rcx, [rbx + BS_DOC + DOC_NODES_PTR]
+    movsxd rdx, eax
+    shl rdx, 7
+    lea rdx, [rcx + rdx]
+    mov r8, [rdx + NODE_INPUT_BUF]
+    test r8, r8
+    jz .ret
+    mov r9d, [rdx + NODE_INPUT_LEN]
+    test r9d, r9d
+    jle .ret
+    dec r9d
+    mov [rdx + NODE_INPUT_LEN], r9d
+    mov byte [r8 + r9], 0
+    lea rdi, [rbx + BS_DOC]
+    mov esi, eax
+    lea rdx, [rel ca_value]
+    mov ecx, 5
+    call dom_set_attr
+.ret:
+    pop rbx
+    ret
+
+; cdp_map_key_code(rdi=key_str, rsi=key_len) -> eax = uikey / ASCII or 0
+cdp_map_key_code:
+    test rsi, rsi
+    jz .zero
+    cmp rsi, 1
+    jne .special
+    movzx eax, byte [rdi]
+    ret
+.special:
+    cmp rsi, 3
+    jne .k_esc
+    cmp byte [rdi], 'T'
+    jne .zero
+    mov eax, UIKEY_TAB
+    ret
+.k_esc:
+    cmp rsi, 6
+    jne .k_arr
+    cmp byte [rdi], 'E'
+    jne .zero
+    mov eax, UIKEY_ESCAPE
+    ret
+.k_arr:
+    cmp rsi, 7
+    jb .zero
+    cmp byte [rdi], 'A'
+    jne .zero
+    movzx eax, byte [rdi + 5]
+    cmp al, 'U'
+    je .ku
+    cmp al, 'D'
+    je .kd
+    cmp al, 'L'
+    je .kl
+    cmp al, 'R'
+    je .kr
+.zero:
+    xor eax, eax
+    ret
+.ku:
+    mov eax, UIKEY_UP
+    ret
+.kd:
+    mov eax, UIKEY_DOWN
+    ret
+.kl:
+    mov eax, UIKEY_LEFT
+    ret
+.kr:
+    mov eax, UIKEY_RIGHT
+    ret
+
+; cdp_set_one_cookie(rdi=state_ptr, rsi=obj_ptr, rdx=obj_len, rcx=scratch_4kb)
+; Parses {name, value, domain, url, path, secure, httpOnly} -> http_cookie_set_cdp
+cdp_set_one_cookie:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, URL_SIZE + 16      ; parsed URL scratch
+    mov rbx, rdi                ; state
+    mov r12, rsi                ; obj
+    mov r13, rdx                ; obj_len
+    mov r14, rcx                ; scratch: +0=name(256), +256=val(512), +768=dom(256), +1024=path(256), +1280=url(1024)
+    mov byte [r14 + 0], 0
+    mov byte [r14 + 256], 0
+    mov byte [r14 + 768], 0
+    mov word [r14 + 1024], '/'  ; "/" + NUL
+    xor r15d, r15d              ; flags = 0
+
+    ; name
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel k_name]
+    mov ecx, 4
+    mov r8, r14
+    mov r9d, 255
+    call cdp_param_str
+    test rax, rax
+    jle .done
+
+    ; value
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel k_value]
+    mov ecx, 5
+    lea r8, [r14 + 256]
+    mov r9d, 511
+    call cdp_param_str
+
+.chk_dom:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel k_domain]
+    mov ecx, 6
+    lea r8, [r14 + 768]
+    mov r9d, 255
+    call cdp_param_str
+    test rax, rax
+    jg .chk_path
+
+.chk_url:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel k_url]
+    mov ecx, 3
+    lea r8, [r14 + 1280]
+    mov r9d, 1023
+    call cdp_param_str
+    test rax, rax
+    jle .def_host
+    lea rdi, [r14 + 1280]
+    mov rsi, rax
+    mov rdx, rsp
+    call url_parse
+    test rax, rax
+    js .def_host
+    cmp dword [rsp + URL_HOST_LEN], 0
+    jle .def_host
+    lea rdi, [r14 + 768]
+    lea rsi, [rsp + URL_HOST]
+    mov edx, [rsp + URL_HOST_LEN]
+    cmp edx, 255
+    jbe .cp_uh
+    mov edx, 255
+.cp_uh:
+    push rdx
+    call mem_copy
+    pop rdx
+    mov byte [r14 + 768 + rdx], 0
+    jmp .chk_path
+
+.def_host:
+    mov edx, [rbx + BS_CUR_URL + URL_HOST_LEN]
+    test edx, edx
+    jle .done
+    cmp edx, 255
+    jbe .cp_ch
+    mov edx, 255
+.cp_ch:
+    push rdx
+    lea rdi, [r14 + 768]
+    lea rsi, [rbx + BS_CUR_URL + URL_HOST]
+    call mem_copy
+    pop rdx
+    mov byte [r14 + 768 + rdx], 0
+
+.chk_path:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel k_path]
+    mov ecx, 4
+    lea r8, [r14 + 1024]
+    mov r9d, 255
+    call cdp_param_str
+
+.chk_flags:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel k_secure]
+    mov ecx, 6
+    call cdp_json_bool_true
+    test eax, eax
+    jz .chk_ho
+    or r15d, 1
+.chk_ho:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel k_httpOnly]
+    mov ecx, 8
+    call cdp_json_bool_true
+    test eax, eax
+    jz .call_set
+    or r15d, 2
+
+.call_set:
+    lea rdi, [r14 + 768]        ; domain
+    lea rsi, [r14 + 1024]       ; path
+    mov rdx, r14                ; name
+    lea rcx, [r14 + 256]        ; val
+    mov r8d, r15d               ; flags
+    call http_cookie_set_cdp
+
+.done:
+    add rsp, URL_SIZE + 16
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; cdp_extract_pw_selector(rdi=buf, rsi=len, rdx=dst, ecx=cap) -> rax = len
+; Extracts Playwright serialized CSS selector ("source","..." or "source":"...") from raw fn decl.
+cdp_extract_pw_selector:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14d, ecx
+    test rbx, rbx
+    jz .zero
+    test r12, r12
+    jz .zero
+
+    lea rdx, [rel p_src_comma]
+    mov ecx, 10                 ; '"source","'
+    call str_find_substr
+    test rax, rax
+    jns .at_9
+    mov rdi, rbx
+    mov rsi, r12
+    lea rdx, [rel p_src_colon]
+    mov ecx, 10                 ; '"source":"'
+    call str_find_substr
+    test rax, rax
+    js .zero
+.at_9:
+    add rax, 9                  ; point at opening '"'
+    lea rdi, [rbx + rax]
+    mov rsi, r12
+    sub rsi, rax
+    mov rdx, r13
+    mov ecx, r14d
+    call json_parse_string
+    test rax, rax
+    js .zero
+    jmp .ret
+.zero:
+    xor eax, eax
+.ret:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+%ifidn __OUTPUT_FORMAT__, elf64
+section .note.GNU-stack noalloc noexec nowrite progbits
+%endif

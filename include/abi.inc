@@ -201,6 +201,9 @@
 %define TAG_SOURCE              55
 %define TAG_UNKNOWN             56
 %define TAG_AUDIO               57
+%define TAG_SLOT                58
+%define TAG_ASIDE               59
+%define TAG_NOSCRIPT            60
 
 ; CSS Display & Alignment
 %define DISPLAY_NONE            0
@@ -469,6 +472,8 @@
 %define DOC_RAW_HTML_PTR        120     ; qword
 %define DOC_RAW_HTML_LEN        128     ; dword
 %define DOC_DIRTY               132     ; dword (1 if JS mutated DOM/style)
+%define DOC_SHADOW_MAP_PTR      136     ; qword (int32[DOM_MAX_NODES] host -> shadow_root, -1=none)
+%define DOC_SHADOW_HOST_PTR     144     ; qword (int32[DOM_MAX_NODES] shadow_root -> host, -1=none)
 %define DOC_SIZE                256
 
 ; ============================================================================
@@ -786,7 +791,23 @@
 %define BS_STYLE_EDIT_BUF       4128    ; 256 bytes: live CSS declaration edit line (4128..4383)
 %define BS_MOUSE_X              4384    ; dword (last mouse X in window coords)
 %define BS_MOUSE_Y              4388    ; dword (last mouse Y in window coords)
+; Phase 10 (v0.10.0) Agent, Scraping & Sandbox Extensions (4392..4607)
+%define BS_BLOCK_FLAGS          4392    ; dword (BS_BLOCK_* bitmask)
+%define BS_MAIN_ONLY            4396    ; dword (1 for --main-only Readability mode)
+%define BS_SOM_ACTIVE           4400    ; dword (1 to paint Set-of-Mark badges)
+%define BS_NO_SANDBOX           4404    ; dword (1 for --no-sandbox explicit opt-out)
+%define BS_WAIT_IDLE_MS         4408    ; dword (--wait-network-idle ms)
+%define BS_TIMEOUT_MS           4412    ; dword (--timeout ms, 0=default)
+%define BS_SELECT_PTR           4416    ; qword (--select CSS selector cstr)
+%define BS_WAIT_SEL_PTR         4424    ; qword (--wait-for CSS selector cstr)
+%define BS_A11Y_PTR             4432    ; qword (optional A11y state ptr)
 %define BS_SIZE                 4608
+
+%define BS_BLOCK_IMG            0x01
+%define BS_BLOCK_FONT           0x02
+%define BS_BLOCK_MEDIA          0x04
+%define BS_BLOCK_CSS            0x08
+%define BS_BLOCK_ALL            0x0F
 
 ; Per-Tab Snapshot Struct (stored in main.asm, 1536 bytes per tab)
 %define TAB_ACTIVE              0       ; dword (1 if slot used)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assemblium v0.9.1 Comprehensive Automated Test Suite (`make test`)."""
+"""Assemblium v0.10.0 Comprehensive Automated Test Suite (`make test`)."""
 
 import base64
 import gzip
@@ -44,7 +44,7 @@ def test_authenticity():
         t0 = time.perf_counter()
         r = subprocess.run([BIN, "--version"], stdout=subprocess.PIPE, check=True)
         times.append((time.perf_counter() - t0) * 1000.0)
-        assert b"Assemblium 0.9.1" in r.stdout
+        assert b"Assemblium 0.10.0" in r.stdout
     p50 = statistics.median(times)
     assert p50 < 2.0, f"Cold launch too slow: {p50:.3f} ms"
     print(f"[PASS] Authenticity: {size:,} B ({size/1024:.1f} KB) static ELF, 0 dynamic libs, --version p50={p50:.3f} ms")
@@ -67,16 +67,16 @@ def test_crypto_vectors():
             "build/rel/net/x509.o", "build/rel/net/mlkem768.o", "build/rel/net/tls13.o",
             "build/rel/net/quic.o", "build/rel/net/h3.o", "build/rel/net/h2.o",
             "build/rel/net/inflate.o", "build/rel/net/brotli.o", "build/rel/net/vp8_enc.o", "build/rel/net/webrtc.o",
-            "build/rel/net/cdp.o", "build/rel/net/mcp.o",
+            "build/rel/net/cdp.o", "build/rel/net/mcp.o", "build/rel/net/serve.o",
             "build/rel/dom/html.o", "build/rel/dom/css.o",
             "build/rel/js/regex.o", "build/rel/js/es_std.o", "build/rel/js/modules.o", "build/rel/js/sw.o",
             "build/rel/js/vm.o", "build/rel/js/jit.o", "build/rel/js/wasm.o", "build/rel/js/wasm_jit.o", "build/rel/js/wasi.o",
             "build/rel/render/png.o", "build/rel/render/jpeg.o", "build/rel/render/gif.o", "build/rel/render/svg.o",
-            "build/rel/render/vp8.o", "build/rel/render/h264.o", "build/rel/render/audio_dec.o", "build/rel/render/mp4.o",
+            "build/rel/render/vp8.o", "build/rel/render/h264.o", "build/rel/render/aac.o", "build/rel/render/audio_dec.o", "build/rel/render/mp4.o",
             "build/rel/render/woff.o", "build/rel/render/woff2.o",
             "build/rel/render/font.o", "build/rel/render/ttf.o", "build/rel/render/fb.o", "build/rel/render/canvas.o",
             "build/rel/render/webgl.o", "build/rel/render/webgpu.o", "build/rel/render/pdf.o", "build/rel/render/pdf_view.o",
-            "build/rel/render/layout.o", "build/rel/render/devtools.o", "build/rel/render/x11.o", "build/rel/render/wayland.o",
+            "build/rel/render/layout.o", "build/rel/render/a11y.o", "build/rel/render/devtools.o", "build/rel/render/x11.o", "build/rel/render/wayland.o",
             "build/rel/media/audio.o", "build/rel/net/dns.o", "build/rel/net/http.o", "build/rel/cli/markdown.o",
             "--gc-sections",
         ],
@@ -332,9 +332,9 @@ def test_raycaster_canvas_and_jit():
 
 def test_about_page():
     r = run_cmd([BIN, "--headless", "--stats", "--text", "assemblium://about"], check=True)
-    assert "Assemblium v0.9.1" in r.stdout and "SSE2" in r.stdout and "0 Shared Libraries" in r.stdout, r.stdout
+    assert "Assemblium v0.10.0" in r.stdout and "SSE2" in r.stdout and "0 Shared Libraries" in r.stdout, r.stdout
     assert "4 raw clone+futex" in r.stdout, r.stdout
-    print("[PASS] Built-in assemblium://about v0.9.1 page (live ELF size + CPUID + 4 clone/futex workers)")
+    print("[PASS] Built-in assemblium://about v0.10.0 page (live ELF size + CPUID + 4 clone/futex workers)")
 
 
 def test_site_isolation():
@@ -816,8 +816,28 @@ def test_phase8_pdf_viewer():
     subprocess.run([sys.executable, "tests/test_pdf_view.py"], check=True)
 
 
+def test_v10_media_aac_mse():
+    subprocess.run([sys.executable, "tests/test_media_aac_mse.py"], check=True)
+
+
+def test_v10_agent_cdp():
+    subprocess.run([sys.executable, "tests/test_agent_cdp.py"], check=True)
+
+
+def test_v10_mcp_actions():
+    subprocess.run([sys.executable, "tests/test_mcp_actions.py"], check=True)
+
+
+def test_v10_scraping_net():
+    subprocess.run([sys.executable, "tests/test_scraping_net.py"], check=True)
+
+
+def test_v10_youtube_webcomponents():
+    subprocess.run([sys.executable, "tests/test_youtube_live.py"], check=True)
+
+
 if __name__ == "__main__":
-    print("=== Running Assemblium v0.9.1 Test Suite ===")
+    print("=== Running Assemblium v0.10.0 Test Suite ===")
     test_authenticity()
     test_crypto_vectors()
     test_about_page()
@@ -849,4 +869,9 @@ if __name__ == "__main__":
     test_mcp()
     test_live_https_x509_h3_h2()
     test_live_spas()
+    test_v10_media_aac_mse()
+    test_v10_agent_cdp()
+    test_v10_mcp_actions()
+    test_v10_scraping_net()
+    test_v10_youtube_webcomponents()
     print("=== ALL TESTS PASSED ===")

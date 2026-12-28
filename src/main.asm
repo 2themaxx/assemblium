@@ -7,7 +7,7 @@
 %include "syscall.inc"
 %include "abi.inc"
 
-extern sys_openat, sys_close, sys_write_all, sys_exit
+extern sys_openat, sys_close, sys_write_all, sys_exit, sys_nanosleep
 extern sys_now_us, sys_get_rss_kb, sys_get_self_size, sys_stat
 extern sys_install_seccomp_sandbox, sys_test_seccomp_violation, g_sys_sandbox_active
 extern threads_init, threads_shutdown, threads_get_count
@@ -20,19 +20,25 @@ extern u64_to_dec, dec_to_i64, url_parse, url_resolve, url_encode
 extern print_str, print_cstr, print_u64
 
 extern g_tls_insecure
-extern http_fetch, http_fetch_batch_same_origin, http_response_free, http_set_prefer_h3
-extern dom_init, dom_reset, dom_free, html_parse, dom_get_attr
+extern http_fetch, http_fetch_batch_same_origin, http_fetch_parallel, http_response_free, http_set_prefer_h3
+extern http_set_proxy, http_init_env_proxy, http_add_header, http_clear_custom_headers
+extern http_set_user_agent, http_set_timeout_ms, http_cookie_init, http_cookie_save
+extern serve_run_loop
+extern dom_init, dom_reset, dom_free, html_parse, dom_get_attr, dom_query_selector
 extern css_apply_document, css_parse_external_sheet, css_get_fontface_url, css_get_ext
 extern css_set_viewport, css_get_import_url
 extern js_vm_init, js_vm_free, js_run_scripts, js_eval, js_trigger_click, js_vm_get_jit_used
 extern js_has_raf, js_tick_timers, js_dispatch_key
 extern js_jit_bench, js_jit_reset_wasm
-extern cli_render_markdown, cli_render_text, cli_render_links
+extern cli_render_markdown, cli_render_markdown_ex, cli_render_text, cli_render_links
+extern cli_render_select, cli_render_json
+extern a11y_build, a11y_format_text, a11y_paint_som
 extern png_decode, png_encode, jpeg_decode
 extern gif_decode, gif_tick_animations, gif_reset_animations
 extern svg_decode_xml, svg_render_dom_node
 extern webp_decode, webm_decode, webm_tick_videos, webm_reset_videos
 extern mp4_is_mp4, mp4_decode, mp4_tick_videos, mp4_reset_videos, mp4_video_control, mp4_video_get_state
+extern mse_reset_all
 extern woff_load, woff2_load
 extern storage_init, sw_intercept_fetch
 extern ext_init, ext_load_dir, ext_get_loaded_count, ext_get_blocked_count, ext_reset_page_stats
@@ -58,37 +64,51 @@ extern mcp_serve_loop
 
 section .rodata
 str_version:
-    db "Assemblium 0.9.1 (x86-64, pure NASM assembly, 0 C/libc)", 10, 0
+    db "Assemblium 0.10.0 (x86-64, pure NASM assembly, 0 C/libc)", 10, 0
 str_usage:
-    db "Usage: assemblium [OPTIONS] [URL]", 10
+    db "Usage: assemblium [OPTIONS] [URL] | assemblium serve --port <N> [--workers <K>]", 10
     db "Options:", 10
     db "  --version                     Print version and exit", 10
     db "  --help                        Show this help message", 10
-    db "  --headless                    Run without GUI", 10
+    db "  --headless                    Run without GUI (seccomp sandbox ON by default)", 10
     db "  --markdown                    Output page as Markdown (headless)", 10
+    db "  --main-only                   Extract main article content only (Readability)", 10
     db "  --text                        Output page as plain text (headless)", 10
     db "  --links                       Output extracted links (headless)", 10
-    db "  --stats                       Output fetch/PQ/HTTP3/Brotli/Isolation/memory telemetry", 10
+    db "  --a11y                        Output compact accessibility ref tree [e1]..[eN]", 10
+    db "  --select <css>                Extract elements matching CSS selector", 10
+    db "  --json                        Output structured JSON (url/title/markdown/links/a11y)", 10
+    db "  --stats                       Output fetch/PQ/HTTP3/Brotli/Sandbox/memory telemetry", 10
     db "  --screenshot <file.png>       Render software framebuffer to PNG", 10
+    db "  --screenshot-som <file.png>   Render PNG with Set-of-Mark [1],[2] visual tags", 10
+    db "  --som                         Overlay Set-of-Mark badges on --screenshot", 10
+    db "  --proxy <url>                 Proxy (http://, socks5://, socks5h:// with optional user:pass)", 10
+    db "  --header <Name: Value>        Add custom HTTP request header (repeatable)", 10
+    db "  --user-agent <ua>             Override HTTP User-Agent", 10
+    db "  --timeout <ms>                Network request timeout in ms", 10
+    db "  --block-assets                Block images, fonts, CSS, and media for fast scraping", 10
+    db "  --block-images                Block image subresources", 10
+    db "  --block-fonts                 Block @font-face web font downloads", 10
+    db "  --block-media                 Block audio/video subresources", 10
+    db "  --wait-for <css>              Wait for CSS selector to appear (async JS/timers)", 10
+    db "  --wait-network-idle <ms>      Wait for timers/network idle before extracting", 10
     db "  --pdf <file.pdf>              Export laid-out page to PDF 1.4", 10
     db "  --audio-out <file.wav>        Export Web Audio DSP synthesis to 16-bit PCM WAV", 10
     db "  --font <file.ttf>             Load TrueType vector font (pure-ASM rasterizer)", 10
-    db "  --data-dir <dir>              Persistent HTTP cache / ServiceWorker / IndexedDB directory", 10
-    db "  --wad <file.wad>              IWAD path for WASI/DOOM demos (e.g., freedoom1.wad or DOOM1.WAD)", 10
+    db "  --data-dir <dir>              Persistent HTTP cache / Cookies / SW / IDB directory", 10
+    db "  --wad <file.wad>              IWAD path for WASI/DOOM demos", 10
     db "  --width <px>                  Viewport width (default 1280)", 10
     db "  --height <px>                 Viewport height (default 800)", 10
-    db "  --http3                       Prefer HTTP/3 over QUIC v1 (default: auto)", 10
-    db "  --no-http3                    Disable HTTP/3 QUIC v1, use HTTP/2 or HTTP/1.1", 10
-    db "  --isolate                     Enable Chrome multi-process site isolation (Landlock+seccomp+memfd)", 10
+    db "  --http3 / --no-http3          Prefer or disable HTTP/3 QUIC v1", 10
+    db "  --isolate                     Enable Chrome multi-process site isolation", 10
     db "  --display <auto|x11|wayland>  Select raw display wire protocol backend", 10
-    db "  --sandbox                     Install strict seccomp-bpf syscall allowlist filter", 10
+    db "  --sandbox / --no-sandbox      Force or opt-out of seccomp-bpf sandbox", 10
     db "  --insecure                    Disable X.509 cert verification (opt-in)", 10
     db "  --js-bench                    Benchmark pure-ASM JS interpreter vs x86-64 JIT", 10
-    db "  --devtools                    Open GUI with F12 DevTools drawer active", 10
-    db "  --devtools-tab <0..5>         Initial DevTools tab (0=Elem 1=Net 2=Con 3=JIT 4=Sys 5=Perf)", 10
+    db "  --devtools / --devtools-tab   Open GUI with F12 DevTools drawer active", 10
     db "  --load-extension=<dir>        Load unpacked Chrome Manifest V3 extension(s)", 10
     db "  --find <query>                Open Ctrl+F Find Bar with query", 10
-    db "  --mcp                         Run stdio Model Context Protocol (MCP) server", 10
+    db "  --mcp                         Run 10-tool stateful stdio MCP server", 10
     db "  --remote-debugging-port=<N>   Start Playwright-compatible CDP server on 127.0.0.1:N", 10, 0
 
 opt_version:    db "--version", 0
@@ -125,6 +145,26 @@ opt_find:       db "--find", 0
 opt_mcp:        db "--mcp", 0
 opt_cdp_eq:     db "--remote-debugging-port=", 0
 opt_cdp:        db "--remote-debugging-port", 0
+opt_serve:      db "serve", 0
+opt_port:       db "--port", 0
+opt_workers:    db "--workers", 0
+opt_a11y:       db "--a11y", 0
+opt_shot_som:   db "--screenshot-som", 0
+opt_som:        db "--som", 0
+opt_main_only:  db "--main-only", 0
+opt_select:     db "--select", 0
+opt_json:       db "--json", 0
+opt_proxy:      db "--proxy", 0
+opt_header:     db "--header", 0
+opt_ua:         db "--user-agent", 0
+opt_timeout:    db "--timeout", 0
+opt_blk_assets: db "--block-assets", 0
+opt_blk_imgs:   db "--block-images", 0
+opt_blk_fonts:  db "--block-fonts", 0
+opt_blk_media:  db "--block-media", 0
+opt_wait_for:   db "--wait-for", 0
+opt_wait_idle:  db "--wait-network-idle", 0
+opt_no_sandbox: db "--no-sandbox", 0
 
 str_iso_ok:     db "ISOLATION_TEST_PASS: 2 isolated renderers (Landlock+seccomp+memfd), Tab 0 ud2 crash caught, Tab 1 alive", 10, 0
 str_iso_fail:   db "ISOLATION_TEST_FAIL", 10, 0
@@ -219,7 +259,7 @@ str_post:       db "post"
 str_https_pre:  db "https://"
 str_file_pre:   db "file://"
 str_about_url:  db "assemblium://about", 0
-str_console_wel:db "Assemblium v0.9.1 JS Console (CSS4 + ES2022+ 86.5% Test262, W^X JS/WASM/WGSL AVX2 JIT, H.264 MP4, MV3, PDF, WebRTC Video)", 10, 0
+str_console_wel:db "Assemblium v0.10.0 JS Console (Shadow DOM, Custom Elements, MSE H.264 Main + AAC-LC, W^X JS/WASM/WGSL JIT, Agent MCP/CDP)", 10, 0
 str_err_html_1: db "<html><body style='background:#fff;color:#1f2328;padding:32px'><h1>Connection / TLS Error</h1><p>Assemblium could not load: <b>", 0
 str_err_html_2: db "</b></p><p>Possible cause: TLS X.509 certificate verification failed (fail-closed), DNS error, or network unreachable.</p></body></html>", 0
 
@@ -237,7 +277,7 @@ about_html_p1:
     db "a{color:#58a6ff;}"
     db "</style></head><body>"
     db "<div class='hero'><center>"
-    db "<h1>Assemblium v0.9.1</h1>"
+    db "<h1>Assemblium v0.10.0</h1>"
     db "<p class='dim'>100% Pure x86-64 NASM Assembly Web Browser &mdash; Under 1 MB Static ELF, Zero C/Rust, Zero libc, Zero Shared Libraries</p>"
     db "<p class='ok'>Static ELF: ", 0
 about_html_p2:
@@ -308,6 +348,14 @@ g_opt_data_dir: resq 1
 g_opt_wad:      resq 1
 g_opt_find:     resq 1
 g_opt_url:      resq 1
+g_opt_serve:    resd 1
+g_opt_srv_port: resd 1
+g_opt_srv_wrks: resd 1
+g_opt_a11y:     resd 1
+g_opt_json:     resd 1
+g_opt_no_sbx:   resd 1
+g_opt_proxy_set:resd 1
+g_opt_pad_v10:  resd 1
 
 ; Scratch arrays for subresource loading
 g_sub_resps:    resb (SUBRES_MAX * RESP_SIZE)
@@ -793,7 +841,7 @@ assemblium_main:
     lea rsi, [rel opt_cdp]
     call str_cmp
     test rax, rax
-    jnz .chk_url
+    jnz .chk_serve
     inc rbx
     cmp rbx, r12
     jae .args_done
@@ -807,6 +855,271 @@ assemblium_main:
     mov eax, [rsp]
     add rsp, 16
     mov [rel g_opt_cdp_port], eax
+    jmp .arg_next
+
+.chk_serve:
+    mov rdi, r15
+    lea rsi, [rel opt_serve]
+    call str_cmp
+    test rax, rax
+    jnz .chk_port
+    mov dword [rel g_opt_serve], 1
+    mov dword [rel g_opt_headless], 1
+    cmp dword [rel g_opt_srv_port], 0
+    jne .arg_next
+    mov dword [rel g_opt_srv_port], 8080
+    jmp .arg_next
+
+.chk_port:
+    mov rdi, r15
+    lea rsi, [rel opt_port]
+    call str_cmp
+    test rax, rax
+    jnz .chk_workers
+    inc rbx
+    cmp rbx, r12
+    jae .args_done
+    mov rdi, [r13 + rbx*8]
+    call str_len
+    mov rsi, rax
+    mov rdi, [r13 + rbx*8]
+    sub rsp, 16
+    mov rdx, rsp
+    call dec_to_i64
+    mov eax, [rsp]
+    add rsp, 16
+    mov [rel g_opt_srv_port], eax
+    jmp .arg_next
+
+.chk_workers:
+    mov rdi, r15
+    lea rsi, [rel opt_workers]
+    call str_cmp
+    test rax, rax
+    jnz .chk_a11y
+    inc rbx
+    cmp rbx, r12
+    jae .args_done
+    mov rdi, [r13 + rbx*8]
+    call str_len
+    mov rsi, rax
+    mov rdi, [r13 + rbx*8]
+    sub rsp, 16
+    mov rdx, rsp
+    call dec_to_i64
+    mov eax, [rsp]
+    add rsp, 16
+    mov [rel g_opt_srv_wrks], eax
+    jmp .arg_next
+
+.chk_a11y:
+    mov rdi, r15
+    lea rsi, [rel opt_a11y]
+    call str_cmp
+    test rax, rax
+    jnz .chk_shot_som
+    mov dword [rel g_opt_a11y], 1
+    mov dword [rel g_opt_headless], 1
+    jmp .arg_next
+
+.chk_shot_som:
+    mov rdi, r15
+    lea rsi, [rel opt_shot_som]
+    call str_cmp
+    test rax, rax
+    jnz .chk_som
+    inc rbx
+    cmp rbx, r12
+    jae .args_done
+    mov rax, [r13 + rbx*8]
+    mov [rel g_opt_shot], rax
+    mov dword [rel g_state + BS_SOM_ACTIVE], 1
+    mov dword [rel g_opt_headless], 1
+    jmp .arg_next
+
+.chk_som:
+    mov rdi, r15
+    lea rsi, [rel opt_som]
+    call str_cmp
+    test rax, rax
+    jnz .chk_main_only
+    mov dword [rel g_state + BS_SOM_ACTIVE], 1
+    jmp .arg_next
+
+.chk_main_only:
+    mov rdi, r15
+    lea rsi, [rel opt_main_only]
+    call str_cmp
+    test rax, rax
+    jnz .chk_select
+    mov dword [rel g_state + BS_MAIN_ONLY], 1
+    jmp .arg_next
+
+.chk_select:
+    mov rdi, r15
+    lea rsi, [rel opt_select]
+    call str_cmp
+    test rax, rax
+    jnz .chk_json
+    inc rbx
+    cmp rbx, r12
+    jae .args_done
+    mov rax, [r13 + rbx*8]
+    mov [rel g_state + BS_SELECT_PTR], rax
+    mov dword [rel g_opt_headless], 1
+    jmp .arg_next
+
+.chk_json:
+    mov rdi, r15
+    lea rsi, [rel opt_json]
+    call str_cmp
+    test rax, rax
+    jnz .chk_proxy
+    mov dword [rel g_opt_json], 1
+    mov dword [rel g_opt_headless], 1
+    jmp .arg_next
+
+.chk_proxy:
+    mov rdi, r15
+    lea rsi, [rel opt_proxy]
+    call str_cmp
+    test rax, rax
+    jnz .chk_header
+    inc rbx
+    cmp rbx, r12
+    jae .args_done
+    mov rdi, [r13 + rbx*8]
+    call http_set_proxy
+    mov dword [rel g_opt_proxy_set], 1
+    jmp .arg_next
+
+.chk_header:
+    mov rdi, r15
+    lea rsi, [rel opt_header]
+    call str_cmp
+    test rax, rax
+    jnz .chk_ua
+    inc rbx
+    cmp rbx, r12
+    jae .args_done
+    mov rdi, [r13 + rbx*8]
+    call http_add_header
+    jmp .arg_next
+
+.chk_ua:
+    mov rdi, r15
+    lea rsi, [rel opt_ua]
+    call str_cmp
+    test rax, rax
+    jnz .chk_timeout
+    inc rbx
+    cmp rbx, r12
+    jae .args_done
+    mov rdi, [r13 + rbx*8]
+    call http_set_user_agent
+    jmp .arg_next
+
+.chk_timeout:
+    mov rdi, r15
+    lea rsi, [rel opt_timeout]
+    call str_cmp
+    test rax, rax
+    jnz .chk_blk_assets
+    inc rbx
+    cmp rbx, r12
+    jae .args_done
+    mov rdi, [r13 + rbx*8]
+    call str_len
+    mov rsi, rax
+    mov rdi, [r13 + rbx*8]
+    sub rsp, 16
+    mov rdx, rsp
+    call dec_to_i64
+    mov eax, [rsp]
+    add rsp, 16
+    mov [rel g_state + BS_TIMEOUT_MS], eax
+    mov edi, eax
+    call http_set_timeout_ms
+    jmp .arg_next
+
+.chk_blk_assets:
+    mov rdi, r15
+    lea rsi, [rel opt_blk_assets]
+    call str_cmp
+    test rax, rax
+    jnz .chk_blk_imgs
+    or dword [rel g_state + BS_BLOCK_FLAGS], BS_BLOCK_ALL
+    jmp .arg_next
+
+.chk_blk_imgs:
+    mov rdi, r15
+    lea rsi, [rel opt_blk_imgs]
+    call str_cmp
+    test rax, rax
+    jnz .chk_blk_fonts
+    or dword [rel g_state + BS_BLOCK_FLAGS], BS_BLOCK_IMG
+    jmp .arg_next
+
+.chk_blk_fonts:
+    mov rdi, r15
+    lea rsi, [rel opt_blk_fonts]
+    call str_cmp
+    test rax, rax
+    jnz .chk_blk_media
+    or dword [rel g_state + BS_BLOCK_FLAGS], BS_BLOCK_FONT
+    jmp .arg_next
+
+.chk_blk_media:
+    mov rdi, r15
+    lea rsi, [rel opt_blk_media]
+    call str_cmp
+    test rax, rax
+    jnz .chk_wait_for
+    or dword [rel g_state + BS_BLOCK_FLAGS], BS_BLOCK_MEDIA
+    jmp .arg_next
+
+.chk_wait_for:
+    mov rdi, r15
+    lea rsi, [rel opt_wait_for]
+    call str_cmp
+    test rax, rax
+    jnz .chk_wait_idle
+    inc rbx
+    cmp rbx, r12
+    jae .args_done
+    mov rax, [r13 + rbx*8]
+    mov [rel g_state + BS_WAIT_SEL_PTR], rax
+    jmp .arg_next
+
+.chk_wait_idle:
+    mov rdi, r15
+    lea rsi, [rel opt_wait_idle]
+    call str_cmp
+    test rax, rax
+    jnz .chk_no_sandbox
+    inc rbx
+    cmp rbx, r12
+    jae .args_done
+    mov rdi, [r13 + rbx*8]
+    call str_len
+    mov rsi, rax
+    mov rdi, [r13 + rbx*8]
+    sub rsp, 16
+    mov rdx, rsp
+    call dec_to_i64
+    mov eax, [rsp]
+    add rsp, 16
+    mov [rel g_state + BS_WAIT_IDLE_MS], eax
+    jmp .arg_next
+
+.chk_no_sandbox:
+    mov rdi, r15
+    lea rsi, [rel opt_no_sandbox]
+    call str_cmp
+    test rax, rax
+    jnz .chk_url
+    mov dword [rel g_opt_no_sbx], 1
+    mov dword [rel g_state + BS_NO_SANDBOX], 1
     jmp .arg_next
 
 .chk_url:
@@ -880,13 +1193,17 @@ assemblium_main:
     mov eax, [rel g_opt_dt_tab]
     mov [rel g_state + BS_DEVTOOLS_TAB], eax
 
-    ; Configure HTTP/3 preference
+    ; Configure HTTP/3 preference & environment proxies (HTTP_PROXY/HTTPS_PROXY/ALL_PROXY)
     mov edi, [rel g_opt_h3_mode]
     mov [rel g_state + BS_PREFER_H3], edi
     call http_set_prefer_h3
+    cmp dword [rel g_opt_proxy_set], 0
+    jne .skip_env_proxy
+    mov rdi, [rel g_envp]
+    call http_init_env_proxy
+.skip_env_proxy:
 
-    ; Initialize persistent storage (HTTP disk cache / ServiceWorker / IndexedDB)
-    ; Only initialize if --data-dir was passed OR not running pure --links fast-path
+    ; Initialize persistent storage (HTTP disk cache / ServiceWorker / IndexedDB / Cookie Jar)
     mov rdi, [rel g_opt_data_dir]
     mov [rel g_state + BS_DATA_DIR_PTR], rdi
     test rdi, rdi
@@ -897,6 +1214,8 @@ assemblium_main:
     mov rdi, [rel g_opt_data_dir]
     mov rsi, [rel g_envp]
     call storage_init
+    mov rdi, [rel g_opt_data_dir]
+    call http_cookie_init
 .skip_storage_init:
 
     ; Pass --wad path to WASI/DOOM runtime if provided
@@ -945,6 +1264,12 @@ assemblium_main:
     cmp dword [rel g_opt_cdp_port], 0
     jne .init_gfx_thr
     cmp dword [rel g_opt_mcp], 0
+    jne .init_gfx_thr
+    cmp dword [rel g_opt_serve], 0
+    jne .init_gfx_thr
+    cmp dword [rel g_opt_a11y], 0
+    jne .init_gfx_thr
+    cmp dword [rel g_opt_json], 0
     jne .init_gfx_thr
     jmp .skip_thr
 .init_gfx_thr:
@@ -1000,9 +1325,26 @@ assemblium_main:
     add rsp, 32
 .after_iso_init:
 
-    ; Install pure-syscall seccomp-bpf sandbox if --sandbox was requested
+    ; Sandbox-by-default in --headless, --mcp, and serve modes (unless --no-sandbox);
+    ; explicit --sandbox fails closed on error, default auto-sandbox degrades cleanly on nested containers.
     cmp dword [rel g_opt_sandbox], 0
-    je .after_sandbox
+    jne .do_explicit_sbx
+    cmp dword [rel g_opt_no_sbx], 0
+    jne .after_sandbox
+    cmp dword [rel g_opt_headless], 0
+    jne .do_auto_sbx
+    cmp dword [rel g_opt_mcp], 0
+    jne .do_auto_sbx
+    cmp dword [rel g_opt_serve], 0
+    jne .do_auto_sbx
+    jmp .after_sandbox
+.do_auto_sbx:
+    call sys_install_seccomp_sandbox
+    test rax, rax
+    js .after_sandbox
+    mov dword [rel g_state + BS_SANDBOX_ACTIVE], 1
+    jmp .after_sandbox
+.do_explicit_sbx:
     call sys_install_seccomp_sandbox
     test rax, rax
     js .sbx_err
@@ -1013,6 +1355,17 @@ assemblium_main:
     mov edi, 99
     call sys_exit
 .after_sandbox:
+
+    ; assemblium serve --port <N> [--workers <K>] warm HTTP API daemon!
+    cmp dword [rel g_opt_serve], 0
+    je .not_serve
+    lea rdi, [rel g_state]
+    mov esi, [rel g_opt_srv_port]
+    mov edx, [rel g_opt_srv_wrks]
+    call serve_run_loop
+    xor edi, edi
+    call sys_exit
+.not_serve:
 
     ; --mcp stdio server mode!
     cmp dword [rel g_opt_mcp], 0
@@ -1083,9 +1436,31 @@ assemblium_main:
 
     cmp dword [rel g_opt_markdown], 0
     je .chk_out_text
+    cmp dword [rel g_state + BS_MAIN_ONLY], 0
+    jne .do_md_main_only
     lea rdi, [rel g_state + BS_DOC]
     mov esi, STDOUT_FD
     call cli_render_markdown
+    jmp .chk_out_text
+.do_md_main_only:
+    mov rdi, 1048576
+    call mem_alloc_pages
+    test rax, rax
+    jz .chk_out_text
+    push rax
+    lea rdi, [rel g_state + BS_DOC]
+    mov rsi, rax
+    mov rdx, 1048576
+    mov ecx, 1
+    call cli_render_markdown_ex
+    mov rdx, rax
+    pop rsi
+    push rsi
+    mov edi, STDOUT_FD
+    call sys_write_all
+    pop rdi
+    mov rsi, 1048576
+    call mem_free_pages
 .chk_out_text:
     cmp dword [rel g_opt_text], 0
     je .chk_out_links
@@ -1094,10 +1469,73 @@ assemblium_main:
     call cli_render_text
 .chk_out_links:
     cmp dword [rel g_opt_links], 0
-    je .chk_out_stats
+    je .chk_out_select
     lea rdi, [rel g_state + BS_DOC]
     mov esi, STDOUT_FD
     call cli_render_links
+.chk_out_select:
+    cmp qword [rel g_state + BS_SELECT_PTR], 0
+    je .chk_out_a11y
+    mov rdi, 1048576
+    call mem_alloc_pages
+    test rax, rax
+    jz .chk_out_a11y
+    push rax
+    lea rdi, [rel g_state + BS_DOC]
+    mov rsi, [rel g_state + BS_SELECT_PTR]
+    mov rdx, rax
+    mov rcx, 1048576
+    call cli_render_select
+    mov rdx, rax
+    pop rsi
+    push rsi
+    mov edi, STDOUT_FD
+    call sys_write_all
+    pop rdi
+    mov rsi, 1048576
+    call mem_free_pages
+.chk_out_a11y:
+    cmp dword [rel g_opt_a11y], 0
+    je .chk_out_json
+    lea rdi, [rel g_state + BS_DOC]
+    lea rsi, [rel g_state + BS_LAYOUT]
+    call a11y_build
+    mov rdi, 524288
+    call mem_alloc_pages
+    test rax, rax
+    jz .chk_out_json
+    push rax
+    mov rdi, rax
+    mov esi, 524288
+    call a11y_format_text
+    mov edx, eax
+    pop rsi
+    push rsi
+    mov edi, STDOUT_FD
+    call sys_write_all
+    pop rdi
+    mov rsi, 524288
+    call mem_free_pages
+.chk_out_json:
+    cmp dword [rel g_opt_json], 0
+    je .chk_out_stats
+    mov rdi, 1048576
+    call mem_alloc_pages
+    test rax, rax
+    jz .chk_out_stats
+    push rax
+    lea rdi, [rel g_state]
+    mov rsi, rax
+    mov rdx, 1048576
+    call cli_render_json
+    mov rdx, rax
+    pop rsi
+    push rsi
+    mov edi, STDOUT_FD
+    call sys_write_all
+    pop rdi
+    mov rsi, 1048576
+    call mem_free_pages
 .chk_out_stats:
     cmp dword [rel g_opt_stats], 0
     je .chk_out_shot
@@ -1988,6 +2426,7 @@ browser_navigate_ex:
     call gif_reset_animations
     call webm_reset_videos
     call mp4_reset_videos
+    call mse_reset_all
     call webgl_reset
     call webgpu_reset
     call pdf_view_close
@@ -2115,6 +2554,7 @@ browser_navigate_ex:
     call gif_reset_animations
     call webm_reset_videos
     call mp4_reset_videos
+    call mse_reset_all
     call webgl_reset
     call webgpu_reset
     call pdf_view_close
@@ -2211,6 +2651,82 @@ browser_navigate_ex:
     call js_vm_get_jit_used
     mov [rbx + BS_JIT_USED], eax
 
+    ; Optional --wait-for <css> (up to 3000ms) followed by optional --wait-network-idle <ms>
+    cmp qword [rbx + BS_WAIT_SEL_PTR], 0
+    jne .do_wait_loop
+    cmp dword [rbx + BS_WAIT_IDLE_MS], 0
+    je .after_wait_loop
+.do_wait_loop:
+    sub rsp, 32                 ; [rsp..15]=timespec(15ms), [rsp+16]=start_us, [rsp+24]=max_wait_us
+    mov qword [rsp + 0], 0
+    mov qword [rsp + 8], 15000000 ; 15 ms sleep step
+
+    ; Phase A: wait for --wait-for selector (up to 3000 ms or --timeout)
+    cmp qword [rbx + BS_WAIT_SEL_PTR], 0
+    je .wl_idle_phase
+    call sys_now_us
+    mov [rsp + 16], rax
+    mov eax, [rbx + BS_TIMEOUT_MS]
+    test eax, eax
+    jnz .wl_have_to
+    mov eax, 3000
+.wl_have_to:
+    imul rax, 1000
+    mov [rsp + 24], rax
+.wl_sel_iter:
+    mov rdi, [rbx + BS_WAIT_SEL_PTR]
+    call str_len
+    mov rdx, rax
+    lea rdi, [rbx + BS_DOC]
+    mov rsi, [rbx + BS_WAIT_SEL_PTR]
+    call dom_query_selector
+    test eax, eax
+    jns .wl_idle_phase
+    call sys_now_us
+    mov rcx, rax
+    sub rcx, [rsp + 16]
+    cmp rcx, [rsp + 24]
+    jae .wl_idle_phase
+    xor edx, edx
+    mov rcx, 1000
+    div rcx
+    mov rsi, rax
+    lea rdi, [rbx + BS_DOC]
+    call js_tick_timers
+    mov rdi, rsp
+    xor esi, esi
+    call sys_nanosleep
+    jmp .wl_sel_iter
+
+    ; Phase B: wait --wait-network-idle <ms> while ticking timers
+.wl_idle_phase:
+    mov eax, [rbx + BS_WAIT_IDLE_MS]
+    test eax, eax
+    jz .wl_done
+    imul rax, 1000
+    mov [rsp + 24], rax
+    call sys_now_us
+    mov [rsp + 16], rax
+.wl_idle_iter:
+    call sys_now_us
+    mov rcx, rax
+    sub rcx, [rsp + 16]
+    cmp rcx, [rsp + 24]
+    jae .wl_done
+    xor edx, edx
+    mov rcx, 1000
+    div rcx
+    mov rsi, rax
+    lea rdi, [rbx + BS_DOC]
+    call js_tick_timers
+    mov rdi, rsp
+    xor esi, esi
+    call sys_nanosleep
+    jmp .wl_idle_iter
+.wl_done:
+    add rsp, 32
+.after_wait_loop:
+
     cmp dword [rbx + BS_HEADLESS], 0
     je .do_subres
     cmp qword [rel g_opt_shot], 0
@@ -2220,6 +2736,12 @@ browser_navigate_ex:
     cmp dword [rel g_opt_cdp_port], 0
     jne .do_subres
     cmp dword [rel g_opt_mcp], 0
+    jne .do_subres
+    cmp dword [rel g_opt_serve], 0
+    jne .do_subres
+    cmp dword [rel g_opt_a11y], 0
+    jne .do_subres
+    cmp dword [rel g_opt_json], 0
     jne .do_subres
     cmp dword [rel g_opt_links], 0
     je .headless_css
@@ -2344,16 +2866,18 @@ browser_navigate_ex:
     mov rdi, rbx
     call browser_render_inline_svgs
 
-    ; Load @font-face WOFF/TTF web font if declared in CSS
-    sub rsp, URL_MAX_LEN + RESP_SIZE + 32
+    ; Load @font-face WOFF/TTF web font if declared in CSS (unless --block-fonts)
+    test dword [rbx + BS_BLOCK_FLAGS], BS_BLOCK_FONT
+    jnz .skip_webfont_outer
+    sub rsp, URL_MAX_LEN + RESP_SIZE + 544
     lea rdi, [rsp + URL_MAX_LEN + RESP_SIZE]
-    lea rsi, [rsp + URL_MAX_LEN + RESP_SIZE + 8]
+    mov esi, 512
     call css_get_fontface_url
     test eax, eax
     jz .no_webfont
+    mov edx, eax
     lea rdi, [rbx + BS_CUR_URL]
-    mov rsi, [rsp + URL_MAX_LEN + RESP_SIZE]
-    mov rdx, [rsp + URL_MAX_LEN + RESP_SIZE + 8]
+    lea rsi, [rsp + URL_MAX_LEN + RESP_SIZE]
     mov rcx, rsp
     mov r8d, URL_MAX_LEN
     call url_resolve
@@ -2388,7 +2912,8 @@ browser_navigate_ex:
     lea rdi, [rsp + URL_MAX_LEN]
     call http_response_free
 .no_webfont:
-    add rsp, URL_MAX_LEN + RESP_SIZE + 32
+    add rsp, URL_MAX_LEN + RESP_SIZE + 544
+.skip_webfont_outer:
 
     mov dword [rbx + BS_SCROLL_Y], 0
     mov dword [rbx + BS_FOCUSED_NODE], -1
@@ -2457,14 +2982,26 @@ browser_load_subresources:
     mov ecx, [r14 + NODE_TAG_ID]
 
     cmp ecx, TAG_LINK
-    je .is_link
+    je .chk_blk_css
     cmp ecx, TAG_IMG
-    je .is_img
+    je .chk_blk_img
     cmp ecx, TAG_VIDEO
-    je .is_video
+    je .chk_blk_med
     cmp ecx, TAG_AUDIO
-    je .is_video
+    je .chk_blk_med
     jmp .scan_next
+.chk_blk_css:
+    test dword [rbx + BS_BLOCK_FLAGS], BS_BLOCK_CSS
+    jnz .scan_next
+    jmp .is_link
+.chk_blk_img:
+    test dword [rbx + BS_BLOCK_FLAGS], BS_BLOCK_IMG
+    jnz .scan_next
+    jmp .is_img
+.chk_blk_med:
+    test dword [rbx + BS_BLOCK_FLAGS], BS_BLOCK_MEDIA
+    jnz .scan_next
+    jmp .is_video
 
 .is_video:
     cmp dword [rsp + URL_SIZE + 20], 12
@@ -2781,95 +3318,42 @@ browser_load_subresources:
     imul rsi, r14, RESP_SIZE
     call mem_zero
 
+    ; Build NUL-terminated URL pointer table for parallel multi-origin fetcher
     xor r13d, r13d
-.part_loop:
+.build_par_ptrs:
     cmp r13d, r14d
-    jae .run_batch
+    jae .run_par_chunks
     imul rax, r13, URL_MAX_LEN
-    lea rdi, [rel g_sub_urls]
-    add rdi, rax
-    lea r8, [rel g_sub_url_lens]
-    mov esi, [r8 + r13*4]
-    mov rdx, rsp
-    call url_parse
-    test rax, rax
-    js .part_next
-
-    cmp dword [rbx + BS_CUR_URL + URL_SCHEME], SCHEME_HTTPS
-    jne .fetch_single
-    mov eax, [rsp + URL_SCHEME]
-    cmp eax, [rbx + BS_CUR_URL + URL_SCHEME]
-    jne .fetch_single
-    mov eax, [rsp + URL_PORT]
-    cmp eax, [rbx + BS_CUR_URL + URL_PORT]
-    jne .fetch_single
-    lea rdi, [rsp + URL_HOST]
-    mov esi, [rsp + URL_HOST_LEN]
-    lea rdx, [rbx + BS_CUR_URL + URL_HOST]
-    mov ecx, [rbx + BS_CUR_URL + URL_HOST_LEN]
-    call str_eq_ci
-    test eax, eax
-    jz .fetch_single
-
-    imul rax, r13, URL_MAX_LEN
-    lea r8, [rel g_sub_urls]
-    add r8, rax
-    lea r9, [rel g_sub_url_lens]
-    mov r9d, [r9 + r13*4]
-    mov ecx, 8
-.find_path_slash:
-    cmp ecx, r9d
-    jae .fetch_single
-    cmp byte [r8 + rcx], '/'
-    je .got_path_off
-    inc ecx
-    jmp .find_path_slash
-.got_path_off:
-    mov eax, [rsp + URL_SIZE + 28]
-    lea r10, [rel g_sub_ptrs]
-    lea r11, [r8 + rcx]
-    mov [r10 + rax*8], r11
-    lea r10, [rel g_sub_plens]
-    mov r11d, r9d
-    sub r11d, ecx
-    mov [r10 + rax*4], r11d
-    lea r10, [rel g_sub_rptrs]
-    imul r11, r13, RESP_SIZE
-    lea rdx, [rel g_sub_resps]
-    add rdx, r11
-    mov [r10 + rax*8], rdx
-    lea r10, [rel g_sub_map]
-    mov [r10 + rax*4], r13d
-    inc dword [rsp + URL_SIZE + 28]
-    jmp .part_next
-
-.fetch_single:
-    imul rax, r13, URL_MAX_LEN
-    lea rdi, [rel g_sub_urls]
-    add rdi, rax
-    lea r8, [rel g_sub_url_lens]
-    mov esi, [r8 + r13*4]
-    mov edx, HTTP_GET
-    xor ecx, ecx
-    xor r8d, r8d
-    imul r9, r13, RESP_SIZE
-    lea rax, [rel g_sub_resps]
-    add r9, rax
-    call http_fetch
-
-.part_next:
+    lea rcx, [rel g_sub_urls]
+    add rcx, rax
+    lea r8, [rel g_sub_ptrs]
+    mov [r8 + r13*8], rcx
     inc r13d
-    jmp .part_loop
+    jmp .build_par_ptrs
 
-.run_batch:
-    mov r8d, [rsp + URL_SIZE + 28]
-    test r8d, r8d
-    jz .process_resps
-    lea rdi, [rbx + BS_CUR_URL]
-    lea rsi, [rel g_sub_ptrs]
-    lea rdx, [rel g_sub_plens]
-    lea rcx, [rel g_sub_rptrs]
-    call http_fetch_batch_same_origin
+.run_par_chunks:
+    ; Dispatch subresources concurrently in chunks of up to 64 via http_fetch_parallel!
+    xor r13d, r13d
+.par_chunk_lp:
+    cmp r13d, r14d
+    jae .process_resps
+    mov edx, r14d
+    sub edx, r13d
+    cmp edx, 64
+    jbe .par_cnt_ok
+    mov edx, 64
+.par_cnt_ok:
+    push rdx
+    lea rdi, [rel g_sub_ptrs]
+    lea rdi, [rdi + r13*8]
+    imul rax, r13, RESP_SIZE
+    lea rsi, [rel g_sub_resps]
+    add rsi, rax
+    mov ecx, [rel g_tls_insecure]
+    call http_fetch_parallel
+    pop rdx
+    add r13d, edx
+    jmp .par_chunk_lp
 
 .process_resps:
     xor r13d, r13d
@@ -4905,6 +5389,16 @@ save_screenshot_png:
     lea rdi, [rel g_state]
     xor esi, esi
     call layout_paint
+
+    cmp dword [rel g_state + BS_SOM_ACTIVE], 0
+    je .shot_no_som
+    lea rdi, [rel g_state + BS_DOC]
+    lea rsi, [rel g_state + BS_LAYOUT]
+    call a11y_build
+    lea rdi, [rel g_state + BS_FB]
+    mov esi, [rel g_state + BS_SCROLL_Y]
+    call a11y_paint_som
+.shot_no_som:
 
     lea r12, [rel g_state + BS_FB]
     mov rdi, [r12 + FB_PIXELS]

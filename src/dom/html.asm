@@ -74,6 +74,9 @@ tname_picture:    db "picture", 0
 tname_source:     db "source", 0
 tname_unknown:    db "unknown", 0
 tname_audio:      db "audio", 0
+tname_slot:       db "slot", 0
+tname_aside:      db "aside", 0
+tname_noscript:   db "noscript", 0
 
 ; Tag aliases
 tname_strong:     db "strong", 0
@@ -178,7 +181,7 @@ tag_name_table:
     dq tname_canvas, tname_svg, tname_video, tname_object
     dq tname_details, tname_summary, tname_dialog, tname_template
     dq tname_select, tname_textarea, tname_picture, tname_source, tname_unknown
-    dq tname_audio
+    dq tname_audio, tname_slot, tname_aside, tname_noscript
 
 tag_name_lens:
     db 0, 4, 4, 5, 5, 6
@@ -191,7 +194,7 @@ tag_name_lens:
     db 6, 3, 5, 6
     db 7, 7, 6, 8
     db 6, 8, 7, 6, 7
-    db 5
+    db 5, 4, 5, 8
 
 align 8
 void_extra_ptrs:
@@ -296,6 +299,7 @@ global dom_get_text_content, dom_set_text_content
 global dom_set_inner_html, dom_get_outer_html
 global dom_tag_name, dom_tag_from_name
 global dom_create_node, dom_create_element, dom_append_child, dom_remove_child
+global dom_attach_shadow, dom_get_shadow_root, dom_get_shadow_host
 global base64_decode, data_uri_decode
 
 ; ============================================================================
@@ -392,13 +396,28 @@ dom_reset:
     mov dword [rbx + DOC_ATTR_COUNT], 0
     mov dword [rbx + DOC_IMAGE_COUNT], 0
     mov dword [rbx + DOC_CSS_RULE_COUNT], 0
-    mov dword [rbx + 136], 0    ; DOC_EXT_CSS_COUNT (reserved slot)
+    mov dword [rbx + 152], 0    ; DOC_EXT_CSS_COUNT (reserved slot after shadow ptrs)
     mov qword [rbx + DOC_TITLE_PTR], 0
     mov dword [rbx + DOC_TITLE_LEN], 0
     mov dword [rbx + DOC_BODY_NODE], -1
     mov dword [rbx + DOC_DIRTY], 0
     mov qword [rbx + DOC_RAW_HTML_PTR], 0
     mov dword [rbx + DOC_RAW_HTML_LEN], 0
+
+    mov rdi, [rbx + DOC_SHADOW_MAP_PTR]
+    test rdi, rdi
+    jz .no_smap
+    mov rsi, DOM_MAX_NODES * 4
+    call mem_free_pages
+    mov qword [rbx + DOC_SHADOW_MAP_PTR], 0
+.no_smap:
+    mov rdi, [rbx + DOC_SHADOW_HOST_PTR]
+    test rdi, rdi
+    jz .no_shost
+    mov rsi, DOM_MAX_NODES * 4
+    call mem_free_pages
+    mov qword [rbx + DOC_SHADOW_HOST_PTR], 0
+.no_shost:
 
     lea rdi, [rbx + DOC_ARENA]
     call arena_reset
@@ -446,7 +465,7 @@ dom_free:
 ; dom_tag_name(rdi=tag_id) -> rax = static NUL-terminated lowercase string
 ; ============================================================================
 dom_tag_name:
-    cmp rdi, TAG_UNKNOWN
+    cmp rdi, TAG_NOSCRIPT
     jbe .ok
     mov edi, TAG_UNKNOWN
 .ok:
@@ -465,12 +484,14 @@ dom_tag_from_name:
     mov r12, rdi
     mov r13, rsi
 
-    ; Loop TAG_HTML (1) .. TAG_SOURCE (55)
+    ; Loop TAG_HTML (1) .. TAG_NOSCRIPT (60), skipping TAG_UNKNOWN (56)
     mov ebx, 1
     lea r14, [rel tag_name_table]
 .loop:
-    cmp ebx, TAG_SOURCE
+    cmp ebx, TAG_NOSCRIPT
     ja .check_aliases
+    cmp ebx, TAG_UNKNOWN
+    je .next
     lea rax, [rel tag_name_lens]
     movzx ecx, byte [rax + rbx]
     cmp rcx, r13
@@ -489,18 +510,6 @@ dom_tag_from_name:
     jmp .ret
 
 .check_aliases:
-    ; Check audio -> TAG_AUDIO
-    cmp r13, 5
-    jne .chk_strong
-    mov rdi, r12
-    lea rsi, [rel tname_audio]
-    mov edx, 5
-    call str_casecmp
-    test rax, rax
-    jnz .chk_strong
-    mov eax, TAG_AUDIO
-    jmp .ret
-.chk_strong:
     ; strong -> TAG_B
     cmp r13, 6
     jne .chk_em
@@ -1968,54 +1977,6 @@ html_parse_into:
     sub rbx, r15
     mov [rbp - HP_TNAME_LEN], rbx
 
-    ; Check for <noscript> -> skip entire subtree cleanly! (Keep inline <svg> in DOM!)
-    cmp rbx, 8
-    jne .create_elem
-    mov rdi, [rbp - HP_TNAME_PTR]
-    lea rsi, [rel s_noscript]
-    mov edx, 8
-    call str_casecmp
-    test rax, rax
-    jz .skip_noscript
-    jmp .create_elem
-
-.skip_noscript:
-    lea rsi, [rel s_end_noscript]
-    mov ecx, 10
-.skip_subtree:
-    ; First skip opening tag attributes to '>'; check if self-closing '/>'
-    xor edx, edx                ; prev char
-.ss_open:
-    cmp r14, r13
-    jae .done
-    movzx eax, byte [r12 + r14]
-    inc r14
-    cmp al, '>'
-    je .ss_open_end
-    mov edx, eax
-    jmp .ss_open
-.ss_open_end:
-    cmp dl, '/'
-    je .main_loop               ; self-closing <svg .../>
-    ; Scan for closing tag (rsi, rcx) CI
-    lea rdi, [r12 + r14]
-    mov rax, r13
-    sub rax, r14
-    push rsi
-    mov rdx, rsi
-    mov rsi, rax
-    ; rdi=hay, rsi=hay_len, rdx=needle, rcx=needle_len
-    call str_find_substr_ci
-    pop rsi
-    test rax, rax
-    js .ss_eof
-    add r14, rax
-    ; Advance past '>' of closing tag
-    jmp .skip_to_gt
-.ss_eof:
-    mov r14, r13
-    jmp .done
-
 .create_elem:
     mov rdi, [rbp - HP_TNAME_PTR]
     mov rsi, [rbp - HP_TNAME_LEN]
@@ -2067,6 +2028,8 @@ html_parse_into:
     cmp ebx, TAG_NAV
     je .ac_pop1
     cmp ebx, TAG_FOOTER
+    je .ac_pop1
+    cmp ebx, TAG_ASIDE
     je .ac_pop1
     cmp ebx, TAG_CENTER
     je .ac_pop1
@@ -2164,7 +2127,7 @@ html_parse_into:
     test rax, rax
     js .skip_to_gt
 
-    ; If TAG_UNKNOWN, store tag name in NODE_TEXT_PTR/LEN
+    ; If TAG_UNKNOWN, store lowercase tag name in NODE_TEXT_PTR/LEN
     cmp ebx, TAG_UNKNOWN
     jne .chk_body
     mov rdi, [rbp - HP_DOC]
@@ -2172,6 +2135,24 @@ html_parse_into:
     mov rsi, [rbp - HP_TNAME_PTR]
     mov rdx, [rbp - HP_TNAME_LEN]
     call arena_strdup
+    test rax, rax
+    jz .unk_stored
+    mov rcx, [rbp - HP_TNAME_LEN]
+    xor r8d, r8d
+.unk_lc:
+    cmp r8, rcx
+    jae .unk_stored
+    movzx edx, byte [rax + r8]
+    cmp dl, 'A'
+    jb .unk_lc_n
+    cmp dl, 'Z'
+    ja .unk_lc_n
+    or dl, 32
+    mov [rax + r8], dl
+.unk_lc_n:
+    inc r8
+    jmp .unk_lc
+.unk_stored:
     mov rdi, [rbp - HP_DOC]
     mov rdx, [rdi + DOC_NODES_PTR]
     mov rcx, [rbp - HP_NEW_NODE]
@@ -2410,11 +2391,13 @@ html_parse_into:
     cmp qword [rbp - HP_SELF_CLOSE], 1
     je .main_loop
 
-    ; Raw text elements: <script> and <style>
+    ; Raw text elements: <script>, <style>, and <noscript> (scripting-enabled HTML5)
     cmp ebx, TAG_SCRIPT
     je .raw_script
     cmp ebx, TAG_STYLE
     je .raw_style
+    cmp ebx, TAG_NOSCRIPT
+    je .raw_noscript
 
     ; Void elements: never push onto stack
     mov rdi, [rbp - HP_TNAME_PTR]
@@ -2441,6 +2424,10 @@ html_parse_into:
 .raw_style:
     lea rdx, [rel s_end_style]
     mov ecx, 7
+    jmp .raw_scan
+.raw_noscript:
+    lea rdx, [rel s_end_noscript]
+    mov ecx, 10
 .raw_scan:
     lea rdi, [r12 + r14]
     mov rsi, r13
@@ -4082,3 +4069,133 @@ data_uri_decode:
     pop r12
     pop rbx
     ret
+
+; ============================================================================
+; Shadow DOM v1 API (Lazy-allocated int32[DOM_MAX_NODES] maps: 0 KB if unused!)
+; ============================================================================
+
+; dom_attach_shadow(rdi=doc_ptr, esi=host_node_idx, edx=mode) -> eax=shadow_root_idx or -1
+; mode: 0 = "open", 1 = "closed"
+dom_attach_shadow:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov r12d, esi
+    mov r13d, edx
+
+    test rbx, rbx
+    jz .fail
+    test r12d, r12d
+    js .fail
+    cmp r12d, [rbx + DOC_NODE_COUNT]
+    jae .fail
+
+    ; Lazily allocate shadow maps on first attachShadow call
+    cmp qword [rbx + DOC_SHADOW_MAP_PTR], 0
+    jne .maps_ready
+    mov rdi, DOM_MAX_NODES * 4
+    call mem_alloc_pages
+    test rax, rax
+    jz .fail
+    mov [rbx + DOC_SHADOW_MAP_PTR], rax
+    mov rdi, rax
+    mov eax, -1
+    mov ecx, DOM_MAX_NODES
+    cld
+    rep stosd
+
+    mov rdi, DOM_MAX_NODES * 4
+    call mem_alloc_pages
+    test rax, rax
+    jz .fail
+    mov [rbx + DOC_SHADOW_HOST_PTR], rax
+    mov rdi, rax
+    mov eax, -1
+    mov ecx, DOM_MAX_NODES
+    cld
+    rep stosd
+
+.maps_ready:
+    mov r8, [rbx + DOC_SHADOW_MAP_PTR]
+    movsxd rcx, r12d
+    cmp dword [r8 + rcx * 4], -1
+    jne .fail                   ; shadow root already attached to this host
+
+    ; Allocate detached NODE_DOCUMENT container node for the shadow root
+    mov rdi, rbx
+    mov esi, NODE_DOCUMENT
+    xor edx, edx
+    mov ecx, -1
+    call dom_alloc_node
+    test eax, eax
+    js .fail
+
+    ; Record host <-> shadow_root mapping
+    mov r8, [rbx + DOC_SHADOW_MAP_PTR]
+    mov r9, [rbx + DOC_SHADOW_HOST_PTR]
+    movsxd rcx, r12d
+    mov [r8 + rcx * 4], eax
+    movsxd rdx, eax
+    mov [r9 + rdx * 4], r12d
+
+    ; Store mode bit (0x100 = closed) on shadow root node & NFLAG_HAS_SHADOW on host
+    mov r8, [rbx + DOC_NODES_PTR]
+    shl rdx, 7
+    test r13d, r13d
+    jz .sr_open
+    or dword [r8 + rdx + NODE_FLAGS], 0x100
+.sr_open:
+    shl rcx, 7
+    or dword [r8 + rcx + NODE_FLAGS], NFLAG_HAS_SHADOW
+    mov dword [rbx + DOC_DIRTY], 1
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.fail:
+    mov eax, -1
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; dom_get_shadow_root(rdi=doc_ptr, esi=host_node_idx) -> eax=shadow_root_idx or -1
+dom_get_shadow_root:
+    test rdi, rdi
+    jz .none
+    test esi, esi
+    js .none
+    cmp esi, [rdi + DOC_NODE_COUNT]
+    jae .none
+    mov r8, [rdi + DOC_SHADOW_MAP_PTR]
+    test r8, r8
+    jz .none
+    movsxd rax, esi
+    mov eax, [r8 + rax * 4]
+    ret
+.none:
+    mov eax, -1
+    ret
+
+; dom_get_shadow_host(rdi=doc_ptr, esi=shadow_root_idx) -> eax=host_node_idx or -1
+dom_get_shadow_host:
+    test rdi, rdi
+    jz .none
+    test esi, esi
+    js .none
+    cmp esi, [rdi + DOC_NODE_COUNT]
+    jae .none
+    mov r8, [rdi + DOC_SHADOW_HOST_PTR]
+    test r8, r8
+    jz .none
+    movsxd rax, esi
+    mov eax, [r8 + rax * 4]
+    ret
+.none:
+    mov eax, -1
+    ret
+
+%ifidn __OUTPUT_FORMAT__, elf64
+section .note.GNU-stack noalloc noexec nowrite progbits
+%endif

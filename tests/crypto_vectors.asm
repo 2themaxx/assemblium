@@ -132,8 +132,9 @@ mlkem_ss1:      resb 32
 mlkem_ss2:      resb 32
 
 section .text
-global _start, browser_navigate
+global _start, browser_navigate, browser_submit_form
 browser_navigate:
+browser_submit_form:
     xor eax, eax
     ret
 

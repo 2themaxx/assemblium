@@ -1,7 +1,8 @@
-; src/render/mp4.asm - Pure x86-64 ISO-BMFF MP4 Demuxer & Multi-Slot Media Engine
-; Parses ftyp, moov, trak, mdia (mdhd, hdlr), minf, stbl (stsd/avcC, stts, stsc,
-; stsz, stco/co64, stss), mdat; decodes H.264/AVC Baseline video frames + PTS-synced
-; audio chunks across up to 4 concurrent <video>/<audio> slots with play/pause/seek/mute.
+; src/render/mp4.asm - Pure x86-64 ISO-BMFF MP4 / fMP4 Demuxer & MediaSource (MSE) Engine
+; Parses ftyp, moov, mvex/trex, trak/tkhd, mdia (mdhd, hdlr), minf, stbl (stsd/avcC/esds,
+; stts, stsc, stsz, stco/co64, stss), moof (mfhd, traf/tfhd/tfdt/trun), mdat;
+; decodes H.264/AVC Baseline+Main video frames + AAC-LC/PCM/ADPCM audio across
+; 4 <video>/<audio> slots AND 8 MediaSource (MSE) slots.
 ; Zero C, zero libc, zero external libraries.
 
 %include "abi.inc"
@@ -9,7 +10,13 @@
 extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero
 extern sys_now_us
 extern h264_init_avcc, h264_decode_nal_stream, h264_reset, h264_get_dims
-extern audio_dec_mp4_chunk, audio_dec_push_alsa
+extern audio_dec_mp4_chunk, audio_dec_push_alsa, audio_dec_aac_init
+%ifidn __OUTPUT_FORMAT__, elf64
+extern aac_ctx_new:weak, aac_ctx_free:weak, aac_init_asc:weak
+extern aac_decode_frame:weak, aac_get_info:weak
+%else
+extern aac_ctx_new, aac_ctx_free, aac_init_asc, aac_decode_frame, aac_get_info
+%endif
 
 ; ============================================================================
 ; Constants & Struct Layouts
@@ -52,6 +59,8 @@ extern audio_dec_mp4_chunk, audio_dec_push_alsa
 %define MS_LAST_TICK_US         160     ; qword
 %define MS_PCM_BUF              168     ; qword
 %define MS_PCM_ALLOC            176     ; qword
+%define MS_ASC_PTR              184     ; qword (AudioSpecificConfig from esds)
+%define MS_ASC_LEN              192     ; dword
 %define MS_SIZE                 256
 
 ; Video sample index entry (24 bytes)
@@ -110,17 +119,76 @@ extern audio_dec_mp4_chunk, audio_dec_push_alsa
 %define FCC_AVC1                0x61766331
 %define FCC_AVC3                0x61766333
 %define FCC_AVCC                0x61766343
+%define FCC_MP4A                0x6D703461
+%define FCC_ESDS                0x65736473
+%define FCC_WAVE                0x77617665
+%define FCC_TKHD                0x746B6864
+%define FCC_MVEX                0x6D766578
+%define FCC_TREX                0x74726578
+%define FCC_MOOF                0x6D6F6F66
+%define FCC_MFHD                0x6D666864
+%define FCC_TRAF                0x74726166
+%define FCC_TFHD                0x74666864
+%define FCC_TFDT                0x74666474
+%define FCC_TRUN                0x7472756E
+%define FCC_MDAT                0x6D646174
+
+; ============================================================================
+; MediaSource (MSE) Slot Struct (1024 bytes, shift by 10, up to 8 slots)
+; ============================================================================
+%define MSE_MAX_SLOTS           8
+%define MSE_AVCC_MAX            512
+%define MSE_PCM_CAP_BYTES       (1024 * 1024)   ; 1 MB = 524,288 int16 samples
+
+%define MSE_ACTIVE              0       ; dword
+%define MSE_NODE_IDX            4       ; dword (-1 if unbound)
+%define MSE_VID_TID             8       ; dword (video track_id)
+%define MSE_AUD_TID             12      ; dword (audio track_id)
+%define MSE_VID_DEF_DUR         16      ; dword
+%define MSE_VID_DEF_SZ          20      ; dword
+%define MSE_AUD_DEF_DUR         24      ; dword
+%define MSE_AUD_DEF_SZ          28      ; dword
+%define MSE_VID_W               32      ; dword
+%define MSE_VID_H               36      ; dword
+%define MSE_HAS_VID             40      ; dword
+%define MSE_VID_FRAMES          44      ; dword
+%define MSE_AUD_RATE            48      ; dword
+%define MSE_AUD_CH              52      ; dword
+%define MSE_AUD_SAMPLES         56      ; dword (total int16 samples in MSE_AUD_PCM)
+%define MSE_HAS_AUD             60      ; dword
+%define MSE_VID_BGRA            64      ; qword
+%define MSE_VID_BGRA_ALLOC      72      ; qword
+%define MSE_AUD_PCM             80      ; qword
+%define MSE_AUD_PCM_ALLOC       88      ; qword
+%define MSE_AAC_CTX             96      ; qword
+%define MSE_AVCC_LEN            104     ; dword
+%define MSE_ASC_LEN             108     ; dword
+%define MSE_ASC_BUF             112     ; 32 bytes
+%define MSE_AVCC_BUF            144     ; 512 bytes
+%define MSE_SIZE                1024
 
 section .bss
 align 8
 g_mp4_slots:    resb (MP4_MAX_SLOTS * MS_SIZE)
+g_mse_slots:    resb (MSE_MAX_SLOTS * MSE_SIZE)
 g_mp4_cur_h264: resd 1
-                resd 1
+g_mse_cur_h264: resd 1
+
+section .rodata
+mse_tok_vmp4:   db "video/mp4", 0
+mse_tok_amp4:   db "audio/mp4", 0
+mse_tok_avc1:   db "avc1", 0
+mse_tok_mp4a:   db "mp4a.40.2", 0
+mse_tok_webm:   db "video/webm", 0
+mse_tok_vp8:    db "vp8", 0
 
 section .text
 
 global mp4_is_mp4, mp4_decode, mp4_tick_videos, mp4_reset_videos
 global mp4_video_control, mp4_video_get_state
+global mse_create, mse_close, mse_reset_all, mse_is_type_supported
+global mse_append_buffer, mse_get_video_frame, mse_get_audio_pcm
+global mse_bind_node, mse_find_by_node
 
 ; ============================================================================
 ; Internal: mp4_read_box(rdi=ptr, rsi=end)
@@ -264,6 +332,7 @@ mp4_reset_videos:
     jmp .loop
 .done:
     mov dword [rel g_mp4_cur_h264], -1
+    mov dword [rel g_mse_cur_h264], -1
     call h264_reset
     pop r12
     pop rbx
@@ -902,6 +971,28 @@ mp4_build_audio_track:
 .sr_ok:
     mov [rbx + MS_AUDIO_RATE], eax
 
+    ; If mp4a, extract AudioSpecificConfig from esds child box & configure AAC-LC
+    cmp dword [rbx + MS_AUDIO_FOURCC], FCC_MP4A
+    jne .after_esds
+    mov eax, [r13]
+    bswap eax                   ; entry_size
+    lea ecx, [r9d - 8]
+    cmp eax, ecx
+    jbe .esds_sz_ok
+    mov eax, ecx
+.esds_sz_ok:
+    mov rdi, r13
+    mov esi, eax
+    lea rdx, [rbx + MS_ASC_PTR]
+    lea rcx, [rbx + MS_ASC_LEN]
+    call mp4_parse_esds
+    test eax, eax
+    jnz .after_esds
+    mov rdi, [rbx + MS_ASC_PTR]
+    mov esi, [rbx + MS_ASC_LEN]
+    call audio_dec_aac_init
+.after_esds:
+
     ; 2. Chunk count & stsz
     mov rdi, r12
     call mp4_get_chunk_cnt
@@ -974,6 +1065,15 @@ mp4_build_audio_track:
     mov [rsp + 4], eax          ; stsc_cnt
 
     mov eax, [rsp + 0]
+    cmp dword [rbx + MS_AUDIO_FOURCC], FCC_MP4A
+    jne .ac_alloc_sz
+    ; For AAC-LC (mp4a), index per-sample (1 AAC frame per AC entry!)
+    mov eax, [rsp + 12]         ; total_samples
+    cmp eax, MP4_MAX_ACHUNKS
+    jbe .ac_alloc_sz
+    mov eax, MP4_MAX_ACHUNKS
+.ac_alloc_sz:
+    mov [rsp + 36], eax         ; entry_cap
     imul rax, AC_STRIDE
     add rax, 4095
     and rax, ~4095
@@ -995,6 +1095,7 @@ mp4_build_audio_track:
 
     mov qword [rsp + 24], 0     ; cur_ticks
     mov dword [rsp + 32], 0     ; cur_sample_idx
+    mov dword [rsp + 40], 0     ; ac_written = 0
     xor r14d, r14d              ; stsc_idx
     xor ecx, ecx                ; chunk_0b
 .loop:
@@ -1033,6 +1134,10 @@ mp4_build_audio_track:
     js .fail
     mov r11, rax                ; chunk file offset
 
+    ; For mp4a, emit one AC entry per AAC frame inside this chunk!
+    cmp dword [rbx + MS_AUDIO_FOURCC], FCC_MP4A
+    je .mp4a_per_samp
+
     ; Compute chunk byte_size
     mov eax, [rsp + 8]          ; uniform_sz
     test eax, eax
@@ -1060,7 +1165,10 @@ mp4_build_audio_track:
     jmp .vsz_l
 
 .store_ch:
-    imul rdx, rcx, AC_STRIDE
+    mov edi, [rsp + 40]
+    cmp edi, [rsp + 36]
+    jae .done_chunks
+    imul rdx, rdi, AC_STRIDE
     mov [r13 + rdx + AC_OFFSET], r11
     mov [r13 + rdx + AC_BYTES], eax
     mov [r13 + rdx + AC_SAMPLES], r10d
@@ -1073,6 +1181,7 @@ mp4_build_audio_track:
     div r15
     pop rdx
     mov [r13 + rdx + AC_PTS_MS], eax
+    inc dword [rsp + 40]
 
     add [rsp + 32], r10d
     mov eax, r10d
@@ -1083,8 +1192,54 @@ mp4_build_audio_track:
     inc ecx
     jmp .loop
 
+.mp4a_per_samp:
+    mov r8, [r12 + TP_STSZ_PTR]
+    xor r15d, r15d
+.mps_l:
+    cmp r15d, r10d
+    jae .mps_done
+    mov edi, [rsp + 40]
+    cmp edi, [rsp + 36]
+    jae .done_chunks
+    mov edx, [rsp + 32]
+    cmp edx, [rsp + 12]
+    jae .done_chunks
+    mov eax, [rsp + 8]          ; uniform_sz
+    test eax, eax
+    jnz .mps_sz
+    lea eax, [edx*4 + 16]
+    cmp eax, [r12 + TP_STSZ_LEN]
+    ja .done_chunks
+    mov eax, [r8 + 12 + rdx*4]
+    bswap eax
+.mps_sz:
+    imul rdx, rdi, AC_STRIDE
+    mov [r13 + rdx + AC_OFFSET], r11
+    mov [r13 + rdx + AC_BYTES], eax
+    mov dword [r13 + rdx + AC_SAMPLES], 1
+    add r11, rax
+    push rcx
+    push rdx
+    mov rax, [rsp + 24 + 16]
+    imul rax, 1000
+    xor edx, edx
+    mov ecx, [rsp + 16 + 16]
+    div rcx
+    pop rdx
+    pop rcx
+    mov [r13 + rdx + AC_PTS_MS], eax
+    inc dword [rsp + 40]
+    inc dword [rsp + 32]
+    mov eax, [rsp + 20]
+    add [rsp + 24], rax
+    inc r15d
+    jmp .mps_l
+.mps_done:
+    inc ecx
+    jmp .loop
+
 .done_chunks:
-    mov eax, [rsp + 0]
+    mov eax, [rsp + 40]
     mov [rbx + MS_ACHUNK_CNT], eax
     mov dword [rbx + MS_HAS_AUDIO], 1
     xor eax, eax
@@ -1919,3 +2074,1316 @@ mp4_video_get_state:
 .err:
     mov rax, -1
     ret
+
+
+; ============================================================================
+; ISO 14496-1 esds Box Parser (AudioSpecificConfig Extraction for mp4a)
+; ============================================================================
+
+; Internal: mp4_read_esds_len(rdi=ptr, rsi=end) -> rax=next_ptr (0 on err), edx=len
+mp4_read_esds_len:
+    xor edx, edx
+    xor ecx, ecx
+.loop:
+    cmp ecx, 4
+    jae .done
+    cmp rdi, rsi
+    jae .err
+    movzx eax, byte [rdi]
+    inc rdi
+    shl edx, 7
+    mov r8d, eax
+    and r8d, 0x7F
+    or edx, r8d
+    inc ecx
+    test eax, 0x80
+    jnz .loop
+.done:
+    mov rax, rdi
+    ret
+.err:
+    xor eax, eax
+    xor edx, edx
+    ret
+
+; Internal: mp4_scan_esds_payload(rdi=ptr, rsi=end, rdx=out_asc_ptr_ptr, rcx=out_asc_len_ptr)
+; -> eax = 0 found, -1 not found
+mp4_scan_esds_payload:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rbx, rdi                ; cur
+    mov r12, rsi                ; end
+    mov r13, rdx
+    mov r14, rcx
+
+    ; Skip 4-byte FullBox version+flags
+    add rbx, 4
+    cmp rbx, r12
+    jae .fail
+
+.tag_loop:
+    cmp rbx, r12
+    jae .fail
+    movzx eax, byte [rbx]       ; descriptor tag
+    inc rbx
+    push rax
+    mov rdi, rbx
+    mov rsi, r12
+    call mp4_read_esds_len
+    pop r8                      ; tag
+    test rax, rax
+    jz .fail
+    mov rbx, rax
+    mov r9d, edx                ; desc_len
+    lea rax, [rbx + r9]
+    cmp rax, r12
+    jbe .len_ok
+    mov r9, r12
+    sub r9, rbx
+.len_ok:
+    cmp r8d, 0x03               ; ES_DescrTag
+    je .t_es
+    cmp r8d, 0x04               ; DecoderConfigDescrTag
+    je .t_dcfg
+    cmp r8d, 0x05               ; DecoderSpecificInfoTag -> AudioSpecificConfig!
+    je .t_dsi
+    add rbx, r9
+    jmp .tag_loop
+
+.t_es:
+    ; ES_ID (2) + flags (1)
+    lea rax, [rbx + 3]
+    cmp rax, r12
+    ja .fail
+    movzx ecx, byte [rbx + 2]
+    add rbx, 3
+    test ecx, 0x80              ; streamDependenceFlag
+    jz .es_u
+    add rbx, 2
+.es_u:
+    test ecx, 0x40              ; URL_Flag
+    jz .es_o
+    cmp rbx, r12
+    jae .fail
+    movzx eax, byte [rbx]
+    lea rbx, [rbx + rax + 1]
+.es_o:
+    test ecx, 0x20              ; OCRstreamFlag
+    jz .tag_loop
+    add rbx, 2
+    jmp .tag_loop
+
+.t_dcfg:
+    ; Skip 13 fixed bytes of DecoderConfigDescriptor -> next tag is 0x05!
+    lea rax, [rbx + 13]
+    cmp rax, r12
+    ja .fail
+    add rbx, 13
+    jmp .tag_loop
+
+.t_dsi:
+    cmp r9d, 2
+    jb .fail
+    mov [r13], rbx
+    mov [r14], r9d
+    xor eax, eax
+    jmp .out
+
+.fail:
+    mov eax, -1
+.out:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; Internal: mp4_parse_esds(rdi=mp4a_entry_ptr, esi=entry_len, rdx=out_asc_ptr_ptr, rcx=out_asc_len_ptr)
+; -> eax = 0 found, -1 not found. Handles AudioSampleEntry v0/v1/v2 and QuickTime wave->esds.
+mp4_parse_esds:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov r13, rdx
+    mov r14, rcx
+    cmp esi, 36
+    jb .fail
+    mov eax, esi
+    lea r12, [rdi + rax]        ; entry end
+
+    ; AudioSampleEntry version at +16 (BE u16): v0->36, v1->52, v2->72
+    movzx eax, word [rdi + 16]
+    rol ax, 8
+    mov edx, 36
+    cmp eax, 1
+    jne .chk_v2
+    mov edx, 52
+    jmp .scan_init
+.chk_v2:
+    cmp eax, 2
+    jne .scan_init
+    mov edx, 72
+.scan_init:
+    lea rbx, [rdi + rdx]
+.scan:
+    cmp rbx, r12
+    jae .fail
+    mov rdi, rbx
+    mov rsi, r12
+    call mp4_read_box
+    test rax, rax
+    jz .fail
+    cmp ecx, FCC_ESDS
+    je .found_esds
+    cmp ecx, FCC_WAVE
+    je .scan_wave
+    add rbx, rdx
+    jmp .scan
+
+.scan_wave:
+    push rdx
+    lea r8, [rbx + rax]
+    lea r9, [rbx + rdx]
+.wv_l:
+    cmp r8, r9
+    jae .wv_done
+    push r8
+    push r9
+    mov rdi, r8
+    mov rsi, r9
+    call mp4_read_box
+    pop r9
+    pop r8
+    test rax, rax
+    jz .wv_done
+    cmp ecx, FCC_ESDS
+    jne .wv_next
+    lea rdi, [r8 + rax]
+    lea rsi, [r8 + rdx]
+    mov rdx, r13
+    mov rcx, r14
+    call mp4_scan_esds_payload
+    test eax, eax
+    jnz .wv_done
+    pop rdx
+    xor eax, eax
+    jmp .out
+.wv_next:
+    add r8, rdx
+    jmp .wv_l
+.wv_done:
+    pop rdx
+    add rbx, rdx
+    jmp .scan
+
+.found_esds:
+    lea rdi, [rbx + rax]
+    lea rsi, [rbx + rdx]
+    mov rdx, r13
+    mov rcx, r14
+    call mp4_scan_esds_payload
+    jmp .out
+.fail:
+    mov eax, -1
+.out:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; MediaSource (MSE) & Fragmented MP4 (fMP4: mvex/trex, moof/traf/trun/mdat)
+; ============================================================================
+
+; Internal: mse_free_slot(rdi=mse_slot_ptr)
+mse_free_slot:
+    push rbx
+    mov rbx, rdi
+    mov rdi, [rbx + MSE_VID_BGRA]
+    mov rsi, [rbx + MSE_VID_BGRA_ALLOC]
+    test rdi, rdi
+    jz .f1
+    call mem_free_pages
+.f1:
+    mov rdi, [rbx + MSE_AUD_PCM]
+    mov rsi, [rbx + MSE_AUD_PCM_ALLOC]
+    test rdi, rdi
+    jz .f2
+    call mem_free_pages
+.f2:
+    mov rdi, [rbx + MSE_AAC_CTX]
+    test rdi, rdi
+    jz .clr
+    lea rax, [rel aac_ctx_free]
+    test rax, rax
+    jz .clr
+    call rax
+.clr:
+    mov rdi, rbx
+    mov esi, MSE_SIZE
+    call mem_zero
+    mov dword [rbx + MSE_NODE_IDX], -1
+    pop rbx
+    ret
+
+; mse_create() -> eax (mse_id 0..7 or -1)
+mse_create:
+    lea r8, [rel g_mse_slots]
+    xor ecx, ecx
+.find:
+    cmp ecx, MSE_MAX_SLOTS
+    jae .full
+    cmp dword [r8 + MSE_ACTIVE], 0
+    je .init
+    add r8, MSE_SIZE
+    inc ecx
+    jmp .find
+.init:
+    push rcx
+    push r8
+    mov rdi, r8
+    mov esi, MSE_SIZE
+    call mem_zero
+    pop r8
+    pop rcx
+    mov dword [r8 + MSE_ACTIVE], 1
+    mov dword [r8 + MSE_NODE_IDX], -1
+    mov eax, ecx
+    ret
+.full:
+    mov eax, -1
+    ret
+
+; mse_close(edi=mse_id)
+mse_close:
+    cmp edi, MSE_MAX_SLOTS
+    jae .ret
+    mov eax, edi
+    shl rax, 10
+    lea rdi, [rel g_mse_slots]
+    add rdi, rax
+    cmp dword [rel g_mse_cur_h264], edi
+    jne .go
+    mov dword [rel g_mse_cur_h264], -1
+.go:
+    jmp mse_free_slot
+.ret:
+    ret
+
+; mse_reset_all()
+mse_reset_all:
+    push rbx
+    push r12
+    lea rbx, [rel g_mse_slots]
+    xor r12d, r12d
+.l:
+    cmp r12d, MSE_MAX_SLOTS
+    jae .done
+    mov rdi, rbx
+    call mse_free_slot
+    add rbx, MSE_SIZE
+    inc r12d
+    jmp .l
+.done:
+    mov dword [rel g_mse_cur_h264], -1
+    pop r12
+    pop rbx
+    ret
+
+; Internal: mse_contains_ci(rdi=hay, rsi=hay_len, rdx=needle_cstr) -> eax (1/0)
+mse_contains_ci:
+    ; Compute needle len in r8
+    xor r8d, r8d
+.nlen:
+    cmp byte [rdx + r8], 0
+    je .scan
+    inc r8
+    jmp .nlen
+.scan:
+    cmp rsi, r8
+    jb .no
+    sub rsi, r8                 ; max start index
+    xor r9, r9                  ; i = 0..rsi
+.ol:
+    cmp r9, rsi
+    ja .no
+    lea r11, [rdi + r9]
+    xor r10, r10
+.il:
+    cmp r10, r8
+    jae .yes
+    movzx eax, byte [r11 + r10]
+    cmp al, 'A'
+    jb .lc_ok
+    cmp al, 'Z'
+    ja .lc_ok
+    add al, 32
+.lc_ok:
+    cmp al, byte [rdx + r10]
+    jne .on
+    inc r10
+    jmp .il
+.on:
+    inc r9
+    jmp .ol
+.yes:
+    mov eax, 1
+    ret
+.no:
+    xor eax, eax
+    ret
+
+; mse_is_type_supported(rdi=mime_ptr, rsi=mime_len) -> eax (1 yes, 0 no)
+mse_is_type_supported:
+    test rdi, rdi
+    jz .no
+    test rsi, rsi
+    jz .no
+    push rbx
+    push r12
+    mov rbx, rdi
+    mov r12, rsi
+
+    lea rdx, [rel mse_tok_vmp4]
+    call mse_contains_ci
+    test eax, eax
+    jnz .yes
+    mov rdi, rbx
+    mov rsi, r12
+    lea rdx, [rel mse_tok_amp4]
+    call mse_contains_ci
+    test eax, eax
+    jnz .yes
+    mov rdi, rbx
+    mov rsi, r12
+    lea rdx, [rel mse_tok_avc1]
+    call mse_contains_ci
+    test eax, eax
+    jnz .yes
+    mov rdi, rbx
+    mov rsi, r12
+    lea rdx, [rel mse_tok_mp4a]
+    call mse_contains_ci
+    test eax, eax
+    jnz .yes
+    mov rdi, rbx
+    mov rsi, r12
+    lea rdx, [rel mse_tok_webm]
+    call mse_contains_ci
+    test eax, eax
+    jnz .yes
+    mov rdi, rbx
+    mov rsi, r12
+    lea rdx, [rel mse_tok_vp8]
+    call mse_contains_ci
+    test eax, eax
+    jnz .yes
+    xor eax, eax
+    pop r12
+    pop rbx
+    ret
+.yes:
+    mov eax, 1
+    pop r12
+    pop rbx
+    ret
+.no:
+    xor eax, eax
+    ret
+
+; mse_bind_node(edi=mse_id, esi=node_idx)
+mse_bind_node:
+    cmp edi, MSE_MAX_SLOTS
+    jae .ret
+    mov eax, edi
+    shl rax, 10
+    lea r8, [rel g_mse_slots]
+    add r8, rax
+    cmp dword [r8 + MSE_ACTIVE], 0
+    je .ret
+    mov [r8 + MSE_NODE_IDX], esi
+.ret:
+    ret
+
+; mse_find_by_node(edi=node_idx) -> eax (mse_id or -1)
+mse_find_by_node:
+    test edi, edi
+    js .none
+    lea r8, [rel g_mse_slots]
+    xor ecx, ecx
+.l:
+    cmp ecx, MSE_MAX_SLOTS
+    jae .none
+    cmp dword [r8 + MSE_ACTIVE], 0
+    je .n
+    cmp [r8 + MSE_NODE_IDX], edi
+    je .found
+.n:
+    add r8, MSE_SIZE
+    inc ecx
+    jmp .l
+.found:
+    mov eax, ecx
+    ret
+.none:
+    mov eax, -1
+    ret
+
+; mse_get_video_frame(edi=mse_id, rsi=out_bgra_ptr_ptr, rdx=out_w_ptr, rcx=out_h_ptr)
+; -> eax (1 has_frame, 0 none)
+mse_get_video_frame:
+    cmp edi, MSE_MAX_SLOTS
+    jae .none
+    mov eax, edi
+    shl rax, 10
+    lea r8, [rel g_mse_slots]
+    add r8, rax
+    cmp dword [r8 + MSE_ACTIVE], 0
+    je .none
+    cmp dword [r8 + MSE_HAS_VID], 0
+    je .none
+    test rsi, rsi
+    jz .nw
+    mov rax, [r8 + MSE_VID_BGRA]
+    mov [rsi], rax
+.nw:
+    test rdx, rdx
+    jz .nh
+    mov eax, [r8 + MSE_VID_W]
+    mov [rdx], eax
+.nh:
+    test rcx, rcx
+    jz .ok
+    mov eax, [r8 + MSE_VID_H]
+    mov [rcx], eax
+.ok:
+    mov eax, 1
+    ret
+.none:
+    xor eax, eax
+    ret
+
+; mse_get_audio_pcm(edi=mse_id, rsi=out_pcm_ptr_ptr, rdx=out_samples_ptr, rcx=out_rate_ptr)
+; -> eax (1 has_audio, 0 none)
+mse_get_audio_pcm:
+    cmp edi, MSE_MAX_SLOTS
+    jae .none
+    mov eax, edi
+    shl rax, 10
+    lea r8, [rel g_mse_slots]
+    add r8, rax
+    cmp dword [r8 + MSE_ACTIVE], 0
+    je .none
+    cmp dword [r8 + MSE_HAS_AUD], 0
+    je .none
+    test rsi, rsi
+    jz .ns
+    mov rax, [r8 + MSE_AUD_PCM]
+    mov [rsi], rax
+.ns:
+    test rdx, rdx
+    jz .nr
+    mov eax, [r8 + MSE_AUD_SAMPLES]
+    mov [rdx], eax
+.nr:
+    test rcx, rcx
+    jz .ok
+    mov eax, [r8 + MSE_AUD_RATE]
+    mov [rcx], eax
+.ok:
+    mov eax, 1
+    ret
+.none:
+    xor eax, eax
+    ret
+
+; Internal: mse_parse_moov(rdi=mse_slot, esi=mse_id, rdx=moov_pay, rcx=moov_end)
+mse_parse_moov:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, TP_SIZE + 32
+    ; [rsp+0..159] = TrakParse
+    ; [rsp+160] = mse_id (d), [rsp+164] = cur_tid (d)
+    ; [rsp+168] = moov_pay (q), [rsp+176] = moov_end (q)
+
+    mov rbx, rdi
+    mov [rsp + 160], esi
+    mov [rsp + 168], rdx
+    mov [rsp + 176], rcx
+
+    ; Pass 1: parse trak boxes (tkhd track_id + mdia/stsd avcC & esds)
+    mov r12, rdx
+    mov r13, rcx
+.trk_loop:
+    cmp r12, r13
+    jae .pass2_mvex
+    mov rdi, r12
+    mov rsi, r13
+    call mp4_read_box
+    test rax, rax
+    jz .pass2_mvex
+    mov r14, rdx
+    cmp ecx, FCC_TRAK
+    jne .trk_next
+
+    mov rdi, rsp
+    mov esi, TP_SIZE
+    push rax
+    call mem_zero
+    pop rax
+    mov dword [rsp + 164], 0
+
+    lea r15, [r12 + rax]
+    lea r8,  [r12 + r14]
+.tc_l:
+    cmp r15, r8
+    jae .tc_commit
+    push r8
+    mov rdi, r15
+    mov rsi, r8
+    call mp4_read_box
+    pop r8
+    test rax, rax
+    jz .tc_commit
+    cmp ecx, FCC_TKHD
+    je .tc_tkhd
+    cmp ecx, FCC_MDIA
+    jne .tc_n
+    push r8
+    push rdx
+    mov rdi, rsp
+    add rdi, 16
+    lea rsi, [r15 + rax]
+    lea rdx, [r15 + rdx]
+    call mp4_parse_mdia
+    pop rdx
+    pop r8
+    jmp .tc_n
+.tc_tkhd:
+    ; FullBox: v0 -> track_id at +12, v1 -> track_id at +20
+    lea r9, [r15 + rax]
+    mov r10, rdx
+    sub r10, rax
+    cmp r10, 16
+    jb .tc_n
+    movzx eax, byte [r9]
+    cmp al, 1
+    je .tk_v1
+    mov eax, [r9 + 12]
+    bswap eax
+    mov [rsp + 164], eax
+    jmp .tc_n
+.tk_v1:
+    cmp r10, 24
+    jb .tc_n
+    mov eax, [r9 + 20]
+    bswap eax
+    mov [rsp + 164], eax
+.tc_n:
+    add r15, rdx
+    jmp .tc_l
+
+.tc_commit:
+    mov eax, [rsp + TP_HANDLER]
+    cmp eax, FCC_VIDE
+    je .init_vid
+    cmp eax, FCC_SOUN
+    je .init_aud
+    jmp .trk_next
+
+.init_vid:
+    mov r8, [rsp + TP_STSD_PTR]
+    test r8, r8
+    jz .trk_next
+    mov r9d, [rsp + TP_STSD_LEN]
+    cmp r9d, 16
+    jb .trk_next
+    lea r15, [r8 + 8]
+    lea r9,  [r8 + r9]
+    mov rdi, r15
+    mov rsi, r9
+    call mp4_read_box
+    test rax, rax
+    jz .trk_next
+    cmp ecx, FCC_AVC1
+    je .v_ent
+    cmp ecx, FCC_AVC3
+    jne .trk_next
+.v_ent:
+    cmp rdx, 86 + 8
+    jb .trk_next
+    movzx eax, word [r15 + 32]
+    rol ax, 8
+    mov [rbx + MSE_VID_W], eax
+    movzx eax, word [r15 + 34]
+    rol ax, 8
+    mov [rbx + MSE_VID_H], eax
+    lea r9, [r15 + rdx]
+    add r15, 86
+.v_avcc:
+    cmp r15, r9
+    jae .trk_next
+    push r9
+    mov rdi, r15
+    mov rsi, r9
+    call mp4_read_box
+    pop r9
+    test rax, rax
+    jz .trk_next
+    cmp ecx, FCC_AVCC
+    je .v_got_avcc
+    add r15, rdx
+    jmp .v_avcc
+.v_got_avcc:
+    lea rsi, [r15 + rax]
+    sub rdx, rax
+    cmp rdx, MSE_AVCC_MAX
+    ja .trk_next
+    mov [rbx + MSE_AVCC_LEN], edx
+    lea rdi, [rbx + MSE_AVCC_BUF]
+    call mem_copy
+    mov eax, [rsp + 164]
+    mov [rbx + MSE_VID_TID], eax
+
+    ; Initialize H.264 decoder & allocate BGRA frame buffer
+    lea rdi, [rbx + MSE_AVCC_BUF]
+    mov esi, [rbx + MSE_AVCC_LEN]
+    call h264_init_avcc
+    test rax, rax
+    jnz .trk_next
+    mov eax, [rsp + 160]
+    mov [rel g_mse_cur_h264], eax
+    mov dword [rel g_mp4_cur_h264], -1
+    lea rdi, [rbx + MSE_VID_W]
+    lea rsi, [rbx + MSE_VID_H]
+    call h264_get_dims
+
+    mov eax, [rbx + MSE_VID_W]
+    imul rax, [rbx + MSE_VID_H]
+    shl rax, 2
+    add rax, 4095
+    and rax, ~4095
+    test rax, rax
+    jz .trk_next
+    cmp rax, [rbx + MSE_VID_BGRA_ALLOC]
+    jbe .trk_next
+    push rax
+    mov rdi, [rbx + MSE_VID_BGRA]
+    mov rsi, [rbx + MSE_VID_BGRA_ALLOC]
+    test rdi, rdi
+    jz .v_alloc
+    call mem_free_pages
+.v_alloc:
+    mov rdi, [rsp]
+    call mem_alloc_pages
+    pop rcx
+    test rax, rax
+    jz .trk_next
+    mov [rbx + MSE_VID_BGRA], rax
+    mov [rbx + MSE_VID_BGRA_ALLOC], rcx
+    jmp .trk_next
+
+.init_aud:
+    mov r8, [rsp + TP_STSD_PTR]
+    test r8, r8
+    jz .trk_next
+    mov r9d, [rsp + TP_STSD_LEN]
+    cmp r9d, 44
+    jb .trk_next
+    lea r15, [r8 + 8]
+    mov eax, [r15 + 4]
+    bswap eax
+    cmp eax, FCC_MP4A
+    jne .trk_next
+    mov eax, [rsp + 164]
+    mov [rbx + MSE_AUD_TID], eax
+    mov eax, [r15 + 32]
+    bswap eax
+    shr eax, 16
+    test eax, eax
+    jnz .asr_ok
+    mov eax, 44100
+.asr_ok:
+    mov [rbx + MSE_AUD_RATE], eax
+    movzx eax, word [r15 + 24]
+    rol ax, 8
+    mov [rbx + MSE_AUD_CH], eax
+
+    ; Extract ASC from esds
+    mov eax, [r15]
+    bswap eax
+    lea ecx, [r9d - 8]
+    cmp eax, ecx
+    jbe .a_esz
+    mov eax, ecx
+.a_esz:
+    sub rsp, 16
+    mov rdi, r15
+    mov esi, eax
+    lea rdx, [rsp + 0]          ; asc_ptr
+    lea rcx, [rsp + 8]          ; asc_len
+    call mp4_parse_esds
+    mov rsi, [rsp + 0]
+    mov edx, [rsp + 8]
+    add rsp, 16
+    test eax, eax
+    jnz .trk_next
+    cmp edx, 32
+    ja .trk_next
+    mov [rbx + MSE_ASC_LEN], edx
+    lea rdi, [rbx + MSE_ASC_BUF]
+    call mem_copy
+
+    ; Allocate AAC ctx & init with ASC
+    cmp qword [rbx + MSE_AAC_CTX], 0
+    jne .a_init_asc
+    lea rax, [rel aac_ctx_new]
+    test rax, rax
+    jz .trk_next
+    call rax
+    test rax, rax
+    jz .trk_next
+    mov [rbx + MSE_AAC_CTX], rax
+.a_init_asc:
+    lea rax, [rel aac_init_asc]
+    test rax, rax
+    jz .trk_next
+    mov rdi, [rbx + MSE_AAC_CTX]
+    lea rsi, [rbx + MSE_ASC_BUF]
+    mov edx, [rbx + MSE_ASC_LEN]
+    call rax
+    lea rax, [rel aac_get_info]
+    test rax, rax
+    jz .a_alloc_pcm
+    mov rdi, [rbx + MSE_AAC_CTX]
+    lea rsi, [rbx + MSE_AUD_RATE]
+    lea rdx, [rbx + MSE_AUD_CH]
+    call rax
+.a_alloc_pcm:
+    cmp qword [rbx + MSE_AUD_PCM], 0
+    jne .trk_next
+    mov edi, MSE_PCM_CAP_BYTES
+    call mem_alloc_pages
+    test rax, rax
+    jz .trk_next
+    mov [rbx + MSE_AUD_PCM], rax
+    mov qword [rbx + MSE_AUD_PCM_ALLOC], MSE_PCM_CAP_BYTES
+
+.trk_next:
+    add r12, r14
+    jmp .trk_loop
+
+    ; Pass 2: parse mvex -> trex defaults
+.pass2_mvex:
+    mov r12, [rsp + 168]
+    mov r13, [rsp + 176]
+.mv_l:
+    cmp r12, r13
+    jae .done
+    mov rdi, r12
+    mov rsi, r13
+    call mp4_read_box
+    test rax, rax
+    jz .done
+    mov r14, rdx
+    cmp ecx, FCC_MVEX
+    jne .mv_n
+    lea r15, [r12 + rax]
+    lea r8,  [r12 + r14]
+.tx_l:
+    cmp r15, r8
+    jae .mv_n
+    push r8
+    mov rdi, r15
+    mov rsi, r8
+    call mp4_read_box
+    pop r8
+    test rax, rax
+    jz .mv_n
+    cmp ecx, FCC_TREX
+    jne .tx_n
+    mov r9, rdx
+    sub r9, rax
+    cmp r9, 24
+    jb .tx_n
+    lea r9, [r15 + rax]
+    mov eax, [r9 + 4]
+    bswap eax                   ; track_id
+    mov ecx, [r9 + 12]
+    bswap ecx                   ; default_sample_duration
+    mov r10d, [r9 + 16]
+    bswap r10d                  ; default_sample_size
+    cmp eax, [rbx + MSE_VID_TID]
+    jne .tx_aud
+    mov [rbx + MSE_VID_DEF_DUR], ecx
+    mov [rbx + MSE_VID_DEF_SZ], r10d
+    jmp .tx_n
+.tx_aud:
+    cmp eax, [rbx + MSE_AUD_TID]
+    jne .tx_n
+    mov [rbx + MSE_AUD_DEF_DUR], ecx
+    mov [rbx + MSE_AUD_DEF_SZ], r10d
+.tx_n:
+    add r15, rdx
+    jmp .tx_l
+.mv_n:
+    add r12, r14
+    jmp .mv_l
+
+.done:
+    add rsp, TP_SIZE + 32
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; Internal: mse_parse_moof(rdi=mse_slot, esi=mse_id, rdx=moof_ptr, rcx=moof_end,
+;                          r8=seg_buf_start, r9=seg_buf_end, [rbp+16]=mdat_pay_ptr)
+mse_parse_moof:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 88
+    ; [rsp+0]  = mse_id (d), [rsp+4] = track_id (d)
+    ; [rsp+8]  = moof_ptr (q), [rsp+16] = seg_start (q), [rsp+24] = seg_end (q)
+    ; [rsp+32] = base_data_off (q), [rsp+40] = has_base_off (d), [rsp+44] = def_sz (d)
+    ; [rsp+48] = traf_start (q), [rsp+56] = traf_end (q)
+    ; [rsp+64] = trun_flags (d), [rsp+68] = sample_cnt (d)
+    ; [rsp+72] = sample_ptr (q)
+
+    mov rbx, rdi
+    mov [rsp + 0], esi
+    mov [rsp + 8], rdx
+    mov [rsp + 16], r8
+    mov [rsp + 24], r9
+
+    ; Skip moof box header
+    mov rdi, rdx
+    mov rsi, rcx
+    call mp4_read_box
+    test rax, rax
+    jz .done
+    lea r12, [rdx + rax]        ; Wait: rdx was clobbered by mp4_read_box! Use [rsp+8]!
+    mov r12, [rsp + 8]
+    add r12, rax
+    mov r13, [rsp + 8]
+    add r13, rdx                ; moof_end
+
+.traf_loop:
+    cmp r12, r13
+    jae .done
+    mov rdi, r12
+    mov rsi, r13
+    call mp4_read_box
+    test rax, rax
+    jz .done
+    mov r14, rdx
+    cmp ecx, FCC_TRAF
+    jne .traf_next
+
+    lea r15, [r12 + rax]
+    lea r8,  [r12 + r14]
+    mov [rsp + 48], r15
+    mov [rsp + 56], r8
+    mov dword [rsp + 4], 0      ; track_id
+    mov qword [rsp + 32], 0     ; base_data_off
+    mov dword [rsp + 40], 0     ; has_base_off
+    mov dword [rsp + 44], 0     ; def_sz
+
+    ; Pass 1 in traf: parse tfhd
+.tfhd_scan:
+    cmp r15, [rsp + 56]
+    jae .trun_scan_init
+    mov rdi, r15
+    mov rsi, [rsp + 56]
+    call mp4_read_box
+    test rax, rax
+    jz .trun_scan_init
+    cmp ecx, FCC_TFHD
+    jne .tfhd_next
+    lea r8, [r15 + rax]
+    lea r9, [r15 + rdx]
+    lea rax, [r8 + 8]
+    cmp rax, r9
+    ja .tfhd_next
+    mov ecx, [r8]
+    bswap ecx
+    and ecx, 0x00FFFFFF         ; tfhd flags
+    mov eax, [r8 + 4]
+    bswap eax
+    mov [rsp + 4], eax          ; track_id
+    ; Load trex default_sample_size first
+    cmp eax, [rbx + MSE_VID_TID]
+    jne .tf_aud_def
+    mov eax, [rbx + MSE_VID_DEF_SZ]
+    mov [rsp + 44], eax
+    jmp .tf_flds
+.tf_aud_def:
+    cmp eax, [rbx + MSE_AUD_TID]
+    jne .tf_flds
+    mov eax, [rbx + MSE_AUD_DEF_SZ]
+    mov [rsp + 44], eax
+.tf_flds:
+    add r8, 8
+    test ecx, 0x000001          ; base_data_offset_present
+    jz .tf_sdi
+    lea rax, [r8 + 8]
+    cmp rax, r9
+    ja .trun_scan_init
+    mov rax, [r8]
+    bswap rax
+    mov [rsp + 32], rax
+    mov dword [rsp + 40], 1
+    add r8, 8
+.tf_sdi:
+    test ecx, 0x000002          ; sample_description_index
+    jz .tf_dur
+    add r8, 4
+.tf_dur:
+    test ecx, 0x000008          ; default_sample_duration
+    jz .tf_sz
+    add r8, 4
+.tf_sz:
+    test ecx, 0x000010          ; default_sample_size
+    jz .trun_scan_init
+    lea rax, [r8 + 4]
+    cmp rax, r9
+    ja .trun_scan_init
+    mov eax, [r8]
+    bswap eax
+    mov [rsp + 44], eax
+    jmp .trun_scan_init
+.tfhd_next:
+    add r15, rdx
+    jmp .tfhd_scan
+
+    ; Pass 2 in traf: parse all trun boxes and decode samples!
+.trun_scan_init:
+    mov r15, [rsp + 48]
+.trun_scan:
+    cmp r15, [rsp + 56]
+    jae .traf_next
+    mov rdi, r15
+    mov rsi, [rsp + 56]
+    call mp4_read_box
+    test rax, rax
+    jz .traf_next
+    push rdx                    ; save box_size
+    cmp ecx, FCC_TRUN
+    jne .trun_next
+    lea r8, [r15 + rax]
+    lea r9, [r15 + rdx]
+    lea rax, [r8 + 8]
+    cmp rax, r9
+    ja .trun_next
+
+    mov ecx, [r8]
+    bswap ecx
+    and ecx, 0x00FFFFFF         ; trun flags
+    mov [rsp + 64 + 8], ecx
+    mov eax, [r8 + 4]
+    bswap eax                   ; sample_count
+    mov [rsp + 68 + 8], eax
+    add r8, 8
+
+    ; Compute base sample_ptr
+    mov r10, [rbp + 16]         ; fallback = mdat_pay_ptr
+    test ecx, 0x000001          ; data_offset_present
+    jz .tr_fsf
+    lea rax, [r8 + 4]
+    cmp rax, r9
+    ja .trun_next
+    mov eax, [r8]
+    bswap eax
+    movsxd rax, eax             ; signed data_offset
+    add r8, 4
+    mov r10, [rsp + 8 + 8]      ; moof_ptr
+    cmp dword [rsp + 40 + 8], 0
+    je .tr_add_off
+    mov r10, [rsp + 16 + 8]     ; seg_start + base_data_off
+    add r10, [rsp + 32 + 8]
+.tr_add_off:
+    add r10, rax
+.tr_fsf:
+    mov [rsp + 72 + 8], r10     ; sample_ptr
+    test ecx, 0x000004          ; first_sample_flags_present
+    jz .tr_samps
+    add r8, 4
+
+.tr_samps:
+    ; Decode each sample in trun! (r8=entry_ptr, r9=trun_end)
+    xor r11d, r11d              ; i = 0..sample_cnt-1
+.samp_loop:
+    cmp r11d, [rsp + 68 + 8]
+    jae .trun_next
+    mov ecx, [rsp + 64 + 8]     ; trun flags
+    test ecx, 0x000100          ; sample_duration
+    jz .s_sz
+    add r8, 4
+.s_sz:
+    mov edx, [rsp + 44 + 8]     ; default_sample_size
+    test ecx, 0x000200          ; sample_size_present
+    jz .s_fl
+    lea rax, [r8 + 4]
+    cmp rax, r9
+    ja .trun_next
+    mov edx, [r8]
+    bswap edx
+    add r8, 4
+.s_fl:
+    test ecx, 0x000400          ; sample_flags
+    jz .s_cto
+    add r8, 4
+.s_cto:
+    test ecx, 0x000800          ; sample_composition_time_offset
+    jz .s_dec
+    add r8, 4
+
+.s_dec:
+    mov r10, [rsp + 72 + 8]     ; sample_ptr
+    test r10, r10
+    jz .s_adv
+    test edx, edx
+    jz .s_adv
+    cmp r10, [rsp + 16 + 8]     ; >= seg_start
+    jb .s_adv
+    lea rax, [r10 + rdx]
+    cmp rax, [rsp + 24 + 8]     ; <= seg_end
+    ja .s_adv
+
+    push r8
+    push r9
+    push r10
+    push r11
+    push rdx
+
+    mov eax, [rsp + 4 + 48]     ; track_id
+    cmp eax, [rbx + MSE_VID_TID]
+    je .dec_vid_s
+    cmp eax, [rbx + MSE_AUD_TID]
+    je .dec_aud_s
+    jmp .s_pop
+
+.dec_vid_s:
+    cmp qword [rbx + MSE_VID_BGRA], 0
+    je .s_pop
+    mov eax, [rsp + 0 + 48]     ; mse_id
+    cmp [rel g_mse_cur_h264], eax
+    je .dv_go
+    push r10
+    push rdx
+    lea rdi, [rbx + MSE_AVCC_BUF]
+    mov esi, [rbx + MSE_AVCC_LEN]
+    call h264_init_avcc
+    pop rdx
+    pop r10
+    test rax, rax
+    jnz .s_pop
+    mov eax, [rsp + 0 + 48]
+    mov [rel g_mse_cur_h264], eax
+    mov dword [rel g_mp4_cur_h264], -1
+.dv_go:
+    mov rdi, r10
+    mov esi, edx
+    mov rdx, [rbx + MSE_VID_BGRA]
+    mov ecx, [rbx + MSE_VID_W]
+    mov r8d, [rbx + MSE_VID_H]
+    call h264_decode_nal_stream
+    test rax, rax
+    jnz .s_pop
+    mov dword [rbx + MSE_HAS_VID], 1
+    inc dword [rbx + MSE_VID_FRAMES]
+    jmp .s_pop
+
+.dec_aud_s:
+    cmp qword [rbx + MSE_AAC_CTX], 0
+    je .s_pop
+    cmp qword [rbx + MSE_AUD_PCM], 0
+    je .s_pop
+    lea rax, [rel aac_decode_frame]
+    test rax, rax
+    jz .s_pop
+    mov ecx, [rbx + MSE_AUD_SAMPLES]
+    mov r8d, MSE_PCM_CAP_BYTES / 2
+    sub r8d, ecx
+    cmp r8d, 2048
+    jl .s_pop
+    mov rdi, [rbx + MSE_AAC_CTX]
+    mov rsi, r10
+    ; edx already has sample_size
+    mov r9, [rbx + MSE_AUD_PCM]
+    lea rcx, [r9 + rcx*2]
+    call rax
+    test eax, eax
+    jle .s_pop
+    add [rbx + MSE_AUD_SAMPLES], eax
+    mov dword [rbx + MSE_HAS_AUD], 1
+
+.s_pop:
+    pop rdx
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+.s_adv:
+    add [rsp + 72 + 8], rdx
+    inc r11d
+    jmp .samp_loop
+
+.trun_next:
+    pop rdx
+    add r15, rdx
+    jmp .trun_scan
+
+.traf_next:
+    add r12, r14
+    jmp .traf_loop
+
+.done:
+    add rsp, 88
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; ============================================================================
+; mse_append_buffer(edi=mse_id, rsi=data_ptr, rdx=data_len) -> eax (0 ok, -1 err)
+; Feeds fMP4 init segment (ftyp+moov) and/or media segments (moof+mdat).
+; ============================================================================
+mse_append_buffer:
+    cmp edi, MSE_MAX_SLOTS
+    jae .fail_early
+    test rsi, rsi
+    jz .fail_early
+    cmp rdx, 8
+    jb .fail_early
+
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 40
+    ; [rsp+0]  = mse_id (d), [rsp+4] = parsed_any (d)
+    ; [rsp+8]  = seg_start (q), [rsp+16] = seg_end (q)
+
+    mov [rsp + 0], edi
+    mov dword [rsp + 4], 0
+    mov [rsp + 8], rsi
+    lea r13, [rsi + rdx]
+    mov [rsp + 16], r13
+
+    mov eax, edi
+    shl rax, 10
+    lea rbx, [rel g_mse_slots]
+    add rbx, rax
+    cmp dword [rbx + MSE_ACTIVE], 0
+    je .fail
+
+    mov r12, rsi                ; cur box ptr
+.box_loop:
+    cmp r12, r13
+    jae .finish
+    mov rdi, r12
+    mov rsi, r13
+    call mp4_read_box
+    test rax, rax
+    jz .finish
+    mov r14, rdx                ; box_size
+    cmp ecx, FCC_FTYP
+    je .b_ok
+    cmp ecx, FCC_MOOV
+    je .b_moov
+    cmp ecx, FCC_MOOF
+    je .b_moof
+    cmp ecx, FCC_MDAT
+    je .b_ok
+    jmp .box_next
+
+.b_ok:
+    mov dword [rsp + 4], 1
+    jmp .box_next
+
+.b_moov:
+    mov dword [rsp + 4], 1
+    mov rdi, rbx
+    mov esi, [rsp + 0]
+    lea rdx, [r12 + rax]
+    lea rcx, [r12 + r14]
+    call mse_parse_moov
+    jmp .box_next
+
+.b_moof:
+    mov dword [rsp + 4], 1
+    ; Peek following box for mdat payload fallback
+    xor r15, r15
+    lea rdi, [r12 + r14]
+    cmp rdi, r13
+    jae .call_moof
+    mov rsi, r13
+    call mp4_read_box
+    test rax, rax
+    jz .call_moof
+    cmp ecx, FCC_MDAT
+    jne .call_moof
+    lea r15, [r12 + r14]
+    add r15, rax                ; mdat_pay_ptr
+.call_moof:
+    push r15                    ; [rbp+16] = mdat_pay_ptr
+    mov rdi, rbx
+    mov esi, [rsp + 0 + 8]
+    mov rdx, r12                ; moof_ptr
+    lea rcx, [r12 + r14]        ; moof_end
+    mov r8,  [rsp + 8 + 8]      ; seg_start
+    mov r9,  [rsp + 16 + 8]     ; seg_end
+    call mse_parse_moof
+    add rsp, 8
+
+.box_next:
+    add r12, r14
+    jmp .box_loop
+
+.finish:
+    cmp dword [rsp + 4], 0
+    je .fail
+    xor eax, eax
+    jmp .out
+.fail:
+    mov eax, -1
+.out:
+    add rsp, 40
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+.fail_early:
+    mov eax, -1
+    ret
+
+%ifidn __OUTPUT_FORMAT__, elf64
+section .note.GNU-stack noalloc noexec nowrite progbits
+%endif

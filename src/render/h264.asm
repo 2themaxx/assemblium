@@ -1,9 +1,10 @@
-; src/render/h264.asm - Pure x86-64 H.264/AVC Baseline Profile (profile_idc=66) Decoder
-; Complete ITU-T H.264 Baseline decoder: avcC & Annex-B NAL parser, RBSP unescaping,
-; Exp-Golomb (ue/se/te), SPS/PPS/Slice header, multi-frame DPB, CAVLC residual decoder,
-; 4x4/16x16/chroma8x8 intra prediction, inter P-frame 16x16/16x8/8x16/8x8/sub-8x8/P_Skip
-; motion compensation (6-tap quarter-pel luma + bilinear eighth-pel chroma), integer
-; 4x4 IDCT + 4x4/2x2 Hadamard DC, in-loop deblocking filter, and SSE2 YUV420p->BGRA.
+; src/render/h264.asm - Pure x86-64 H.264/AVC Baseline + Main Profile (profile_idc=66/77) Decoder
+; Complete ITU-T H.264 Baseline & Main Profile decoder: avcC & Annex-B NAL parser,
+; RBSP unescaping, Exp-Golomb (ue/se/te), SPS/PPS/Slice header, multi-frame POC DPB,
+; CAVLC & CABAC entropy decoders, 4x4/16x16/chroma8x8 intra prediction, inter P-frame
+; and bidirectional B-frame (B_Skip, B_Direct, L0/L1/Bi 16x16/16x8/8x16/8x8/sub-8x8)
+; motion compensation with explicit & implicit weighted prediction, integer 4x4 IDCT
+; + 4x4/2x2 Hadamard DC, in-loop deblocking filter, and SSE2 YUV420p->BGRA.
 ; Zero C, zero libc, zero external libraries.
 
 %include "abi.inc"
@@ -11,9 +12,9 @@
 extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero, mem_set
 
 ; ============================================================================
-; Constants & Context Layout (4096 bytes)
+; Constants & Context Layout (8192 bytes)
 ; ============================================================================
-%define H264_CTX_SIZE           4096
+%define H264_CTX_SIZE           8192
 %define H264_MAX_REFS           16
 %define H264_MAX_MB_DIM         256
 %define H264_MAX_MBS            65536
@@ -101,20 +102,21 @@ extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero, mem_set
 %define DPB_FRAME_NUM           12      ; dword
 %define DPB_AGE                 16      ; dword
 %define DPB_PIC_NUM             20      ; dword
+%define DPB_POC                 24      ; dword (signed POC)
 %define DPB_SLOT_SIZE           32
 %define H_DPB_SLOTS             320
 
 ; RefPicList0: 16 dwords (832..895)
 %define H_REF_L0                832
 
-; Scratch arrays inside ctx (896..4095)
+; Scratch arrays inside ctx (896..3359)
 %define H_DC_BLK                896     ; 16 dwords (64 B)
 %define H_COEFF_BLK             960     ; 16 dwords (64 B)
 %define H_LEVEL_TMP             1024    ; 16 dwords (64 B)
 %define H_RUN_TMP               1088    ; 16 dwords (64 B)
 %define H_SUB_TYPES             1152    ; 4 dwords (16 B)
 %define H_SUB_REFS              1168    ; 4 dwords (16 B)
-%define H_MB_DECMASK            1184    ; dword (16-bit mask of decoded 4x4 blks)
+%define H_MB_DECMASK            1184    ; dword (16-bit mask of decoded L0 4x4 blks)
 %define H_MB_AVAIL              1188    ; dword (bit0=L, bit1=T, bit2=TR, bit3=TL)
 %define H_CB_DC                 1192    ; 4 dwords (16 B)
 %define H_CR_DC                 1208    ; 4 dwords (16 B)
@@ -122,7 +124,47 @@ extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero, mem_set
 %define H_MC_HORIZ              1800    ; 1536 bytes (24*16 dwords, 1800..3335)
 %define H_DEBLOCK_BS            3336    ; 16 bytes (4x4 edge bS)
 
-; Per-MB Info Struct (128 bytes exact, shift by 7)
+; Main Profile (CABAC + B-Slice + Weighted Pred + POC) Extensions (3360..8191)
+%define H_ENTROPY_MODE          3360    ; dword (0=CAVLC, 1=CABAC)
+%define H_DEF_NUM_REF_L1        3364    ; dword (default num_ref_l1 - 1)
+%define H_WEIGHTED_PRED         3368    ; dword (PPS weighted_pred_flag)
+%define H_WEIGHTED_BIPRED       3372    ; dword (PPS weighted_bipred_idc 0..2)
+%define H_DIRECT_8X8_INF        3376    ; dword (SPS direct_8x8_inference_flag)
+%define H_CABAC_INIT_IDC        3380    ; dword (0..2)
+%define H_NUM_REF_L1            3384    ; dword (1..16)
+%define H_REF_L1_CNT            3388    ; dword
+%define H_DIRECT_SPATIAL        3392    ; dword (B-slice direct_spatial_mv_pred_flag)
+%define H_CUR_POC               3396    ; dword (signed)
+%define H_PREV_POC_MSB          3400    ; dword (signed)
+%define H_PREV_POC_LSB          3404    ; dword
+%define H_LAST_POC              3408    ; dword (signed)
+%define H_CUR_MV_LIST           3412    ; dword (0=L0, 1=L1)
+%define H_MB_DECMASK1           3416    ; dword (16-bit mask of decoded L1 4x4 blks)
+%define H_LAST_QP_DELTA         3420    ; dword (1 if previous MB had nonzero mb_qp_delta)
+%define H_LUMA_W_DENOM          3424    ; dword
+%define H_CHROMA_W_DENOM        3428    ; dword
+%define H_W_USE                 3432    ; dword (1 if explicit P-slice weights active)
+%define H_MMCO_DEL_CNT          3436    ; dword
+%define H_CABAC_RANGE           3440    ; dword (codIRange)
+%define H_CABAC_OFFSET          3444    ; dword (codIOffset)
+%define H_COL_ZERO_PTR          3448    ; qword (16 * mb_count * 2 bytes)
+%define H_COL_ZERO_ALLOC        3456    ; qword
+%define H_REF_L1                3464    ; 16 dwords (64 B, 3464..3527)
+%define H_MMCO_DEL_PIC          3528    ; 16 dwords (64 B, 3528..3591)
+%define H_WL0_Y                 3592    ; 16 words (32 B)
+%define H_OL0_Y                 3624    ; 16 words (32 B)
+%define H_WL0_U                 3656    ; 16 words (32 B)
+%define H_OL0_U                 3688    ; 16 words (32 B)
+%define H_WL0_V                 3720    ; 16 words (32 B)
+%define H_OL0_V                 3752    ; 16 words (32 B)
+%define H_SUB_REFS1             3784    ; 4 dwords (16 B)
+%define H_CABAC_CTX             3800    ; 280 bytes (3800..4079)
+%define H_B_MC_Y                4096    ; 256 bytes (16x16 L1 scratch, 4096..4351)
+%define H_B_MC_U                4352    ; 64 bytes (8x8 Cb L1 scratch, 4352..4415)
+%define H_B_MC_V                4416    ; 64 bytes (8x8 Cr L1 scratch, 4416..4479)
+%define H_CABAC_SIG             4480    ; 16 bytes (significant coeff indices)
+
+; Per-MB Info Struct (512 bytes exact, shift by 9)
 %define MBI_TYPE                0       ; byte
 %define MBI_QP                  1       ; byte
 %define MBI_SLICE_ID            2       ; word
@@ -133,8 +175,20 @@ extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero, mem_set
 %define MBI_NZ_UV               24      ; 8 bytes (0..3 Cb, 4..7 Cr)
 %define MBI_I4_MODE             32      ; 16 bytes (raster by*4+bx)
 %define MBI_MV                  48      ; 16 dwords (lo16=mvx, hi16=mvy)
-%define MBI_REF                 112     ; 16 sbytes (-1 if intra)
-%define MBI_SIZE                128
+%define MBI_REF                 112     ; 16 sbytes (-1 if intra/unused)
+; Main Profile extensions (128..511)
+%define MBI_MV1                 128     ; 16 dwords (L1 MVs)
+%define MBI_REF1                192     ; 16 sbytes (L1 refs, -1 if unused)
+%define MBI_MVD0                208     ; 16 words (lo8=|mvdx|, hi8=|mvdy| clamped to 64)
+%define MBI_MVD1                240     ; 16 words (L1 abs mvd)
+%define MBI_CBF_Y               272     ; dword (bits 0..15=4x4 raster, bit 16=luma DC)
+%define MBI_CBF_UV              276     ; dword (bits 0..3=Cb AC, 4..7=Cr AC, 8=Cb DC, 9=Cr DC)
+%define MBI_CHROMA_MODE         280     ; byte
+%define MBI_IS_SKIP             281     ; byte
+%define MBI_IS_DIRECT           282     ; byte (1 if B_Direct_16x16 or B_Skip)
+%define MBI_DIRECT_8X8          283     ; byte (4-bit mask of B_Direct_8x8 sub-MBs)
+%define MBI_SIZE                512
+%define MBI_SHIFT               9
 
 section .bss
 align 8
@@ -674,10 +728,237 @@ cavlc_rb_data:
     VLC_ENT 1,10,13
     VLC_ENT 1,11,14
 
+; ============================================================================
+; Main Profile CABAC & B-Slice Tables (2.6 KB total)
+; ============================================================================
+; B-MB inter type descriptor (types 0..22): byte 0 = shape (0=Direct,1=16x16,2=16x8,3=8x16,4=8x8),
+; byte 1 = (dir1 << 2) | dir0  (1=L0, 2=L1, 3=Bi)
+h264_b_mb_desc:
+    db 0, 0x00                  ; 0:  B_Direct_16x16
+    db 1, 0x01                  ; 1:  B_L0_16x16
+    db 1, 0x02                  ; 2:  B_L1_16x16
+    db 1, 0x03                  ; 3:  B_Bi_16x16
+    db 2, 0x05                  ; 4:  B_L0_L0_16x8
+    db 3, 0x05                  ; 5:  B_L0_L0_8x16
+    db 2, 0x0A                  ; 6:  B_L1_L1_16x8
+    db 3, 0x0A                  ; 7:  B_L1_L1_8x16
+    db 2, 0x09                  ; 8:  B_L0_L1_16x8
+    db 3, 0x09                  ; 9:  B_L0_L1_8x16
+    db 2, 0x06                  ; 10: B_L1_L0_16x8
+    db 3, 0x06                  ; 11: B_L1_L0_8x16
+    db 2, 0x0D                  ; 12: B_L0_Bi_16x8
+    db 3, 0x0D                  ; 13: B_L0_Bi_8x16
+    db 2, 0x0E                  ; 14: B_L1_Bi_16x8
+    db 3, 0x0E                  ; 15: B_L1_Bi_8x16
+    db 2, 0x07                  ; 16: B_Bi_L0_16x8
+    db 3, 0x07                  ; 17: B_Bi_L0_8x16
+    db 2, 0x0B                  ; 18: B_Bi_L1_16x8
+    db 3, 0x0B                  ; 19: B_Bi_L1_8x16
+    db 2, 0x0F                  ; 20: B_Bi_Bi_16x8
+    db 3, 0x0F                  ; 21: B_Bi_Bi_8x16
+    db 4, 0x00                  ; 22: B_8x8
+
+; B-sub-MB type descriptor (types 0..12): (shape << 2) | dir
+; shape: 0=Direct8x8, 1=8x8, 2=8x4, 3=4x8, 4=4x4; dir: 1=L0, 2=L1, 3=Bi
+h264_b_sub_desc:
+    db 0x00                     ; 0:  B_Direct_8x8
+    db 0x05                     ; 1:  B_L0_8x8
+    db 0x06                     ; 2:  B_L1_8x8
+    db 0x07                     ; 3:  B_Bi_8x8
+    db 0x09                     ; 4:  B_L0_8x4
+    db 0x0D                     ; 5:  B_L0_4x8
+    db 0x0A                     ; 6:  B_L1_8x4
+    db 0x0E                     ; 7:  B_L1_4x8
+    db 0x0B                     ; 8:  B_Bi_8x4
+    db 0x0F                     ; 9:  B_Bi_4x8
+    db 0x11                     ; 10: B_L0_4x4
+    db 0x12                     ; 11: B_L1_4x4
+    db 0x13                     ; 12: B_Bi_4x4
+
+; CABAC residual category descriptor (5 categories x 8 bytes):
+;   +0: max_num(b), +1: start_idx(b), +2: cbf_off(b), +3: max_gt1_ctx(b)
+;   +4: sig_off(w), +6: last_off(w) -- abs_off stored separately below
+cabac_cat_desc:
+    db 16, 0,  85, 4
+    dw 105, 166
+    db 15, 1,  89, 4
+    dw 120, 181
+    db 16, 0,  93, 4
+    dw 134, 195
+    db  4, 0,  97, 3
+    dw 149, 210
+    db 15, 1, 101, 4
+    dw 152, 213
+cabac_cat_abs_off:
+    dw 227, 237, 247, 257, 266
+
+; ITU-T H.264 Table 9-40 rangeTabLPS[64][4] (256 B)
+cabac_lps_range:
+    db 128, 176, 208, 240, 128, 167, 197, 227, 128, 158, 187, 216, 123, 150, 178, 205
+    db 116, 142, 169, 195, 111, 135, 160, 185, 105, 128, 152, 175, 100, 122, 144, 166
+    db 95, 116, 137, 158, 90, 110, 130, 150, 85, 104, 123, 142, 81, 99, 117, 135
+    db 77, 94, 111, 128, 73, 89, 105, 122, 69, 85, 100, 116, 66, 80, 95, 110
+    db 62, 76, 90, 104, 59, 72, 86, 99, 56, 69, 81, 94, 53, 65, 77, 89
+    db 51, 62, 73, 85, 48, 59, 69, 80, 46, 56, 66, 76, 43, 53, 63, 72
+    db 41, 50, 59, 69, 39, 48, 56, 65, 37, 45, 54, 62, 35, 43, 51, 59
+    db 33, 41, 48, 56, 32, 39, 46, 53, 30, 37, 43, 50, 29, 35, 41, 48
+    db 27, 33, 39, 45, 26, 31, 37, 43, 24, 30, 35, 41, 23, 28, 33, 39
+    db 22, 27, 32, 37, 21, 26, 30, 35, 20, 24, 29, 33, 19, 23, 27, 31
+    db 18, 22, 26, 30, 17, 21, 25, 28, 16, 20, 23, 27, 15, 19, 22, 25
+    db 14, 18, 21, 24, 14, 17, 20, 23, 13, 16, 19, 22, 12, 15, 18, 21
+    db 12, 14, 17, 20, 11, 14, 16, 19, 11, 13, 15, 18, 10, 12, 15, 17
+    db 10, 12, 14, 16, 9, 11, 13, 15, 9, 11, 12, 14, 8, 10, 12, 14
+    db 8, 9, 11, 13, 7, 9, 11, 12, 7, 9, 10, 12, 7, 8, 10, 11
+    db 6, 8, 9, 11, 6, 7, 9, 10, 6, 7, 8, 9, 2, 2, 2, 2
+; ITU-T H.264 Table 9-41 transIdxLPS[64] (64 B)
+cabac_trans_lps:
+    db 0, 0, 1, 2, 2, 4, 4, 5, 6, 7, 8, 9, 9, 11, 11, 12
+    db 13, 13, 15, 15, 16, 16, 18, 18, 19, 19, 21, 21, 22, 22, 23, 24
+    db 24, 25, 26, 26, 27, 27, 28, 29, 29, 30, 30, 30, 31, 32, 32, 33
+    db 33, 33, 34, 34, 35, 35, 35, 36, 36, 36, 37, 37, 37, 38, 38, 63
+; ITU-T H.264 Main Profile CABAC context init tables [0..275] (2208 B)
+cabac_init_I:
+    db 20, -15, 2, 54, 3, 74, 20, -15, 2, 54, 3, 74, -28, 127, -23, 104
+    db -6, 53, -1, 54, 7, 51
+cabac_init_I_hi: ; indices 60..275 (216 pairs = 432 B; indices 11..59 unused in I-slice!)
+    db 0, 41, 0, 63, 0, 63, 0, 63
+    db -9, 83, 4, 86, 0, 97, -7, 72, 13, 41, 3, 62, 0, 11, 1, 55
+    db 0, 69, -17, 127, -13, 102, 0, 82, -7, 74, -21, 107, -27, 127, -31, 127
+    db -24, 127, -18, 95, -27, 127, -21, 114, -30, 127, -17, 123, -12, 115, -16, 122
+    db -11, 115, -12, 63, -2, 68, -15, 84, -13, 104, -3, 70, -8, 93, -10, 90
+    db -30, 127, -1, 74, -6, 97, -7, 91, -20, 127, -4, 56, -5, 82, -7, 76
+    db -22, 125, -7, 93, -11, 87, -3, 77, -5, 71, -4, 63, -4, 68, -12, 84
+    db -7, 62, -7, 65, 8, 61, 5, 56, -2, 66, 1, 64, 0, 61, -2, 78
+    db 1, 50, 7, 52, 10, 35, 0, 44, 11, 38, 1, 45, 0, 46, 5, 44
+    db 31, 17, 1, 51, 7, 50, 28, 19, 16, 33, 14, 62, -13, 108, -15, 100
+    db -13, 101, -13, 91, -12, 94, -10, 88, -16, 84, -10, 86, -7, 83, -13, 87
+    db -19, 94, 1, 70, 0, 72, -5, 74, 18, 59, -8, 102, -15, 100, 0, 95
+    db -4, 75, 2, 72, -11, 75, -3, 71, 15, 46, -13, 69, 0, 62, 0, 65
+    db 21, 37, -15, 72, 9, 57, 16, 54, 0, 62, 12, 72, 24, 0, 15, 9
+    db 8, 25, 13, 18, 15, 9, 13, 19, 10, 37, 12, 18, 6, 29, 20, 33
+    db 15, 30, 4, 45, 1, 58, 0, 62, 7, 61, 12, 38, 11, 45, 15, 39
+    db 11, 42, 13, 44, 16, 45, 12, 41, 10, 49, 30, 34, 18, 42, 10, 55
+    db 17, 51, 17, 46, 0, 89, 26, -19, 22, -17, 26, -17, 30, -25, 28, -20
+    db 33, -23, 37, -27, 33, -23, 40, -28, 38, -17, 33, -11, 40, -15, 41, -6
+    db 38, 1, 41, 17, 30, -6, 27, 3, 26, 22, 37, -16, 35, -4, 38, -8
+    db 38, -3, 37, 3, 38, 5, 42, 0, 35, 16, 39, 22, 14, 48, 27, 37
+    db 21, 60, 12, 68, 2, 97, -3, 71, -6, 42, -5, 50, -3, 54, -2, 62
+    db 0, 58, 1, 63, -2, 72, -1, 74, -9, 91, -5, 67, -5, 27, -3, 39
+    db -2, 44, 0, 46, -16, 64, -8, 68, -10, 78, -6, 77, -10, 86, -12, 92
+    db -15, 55, -10, 60, -6, 62, -4, 65, -12, 73, -8, 76, -7, 80, -9, 88
+    db -17, 110, -11, 97, -20, 84, -11, 79, -6, 73, -4, 74, -13, 86, -13, 96
+    db -11, 97, -19, 117, -8, 78, -5, 33, -4, 48, -2, 53, -3, 62, -13, 71
+    db -10, 79, -12, 86, -13, 90, -14, 97
+cabac_init_PB0: ; indices 11..275 (265 pairs = 530 B)
+    db 23, 33, 23, 2, 21, 0, 1, 9, 0, 49
+    db -37, 118, 5, 57, -13, 78, -11, 65, 1, 62, 12, 49, -4, 73, 17, 50
+    db 18, 64, 9, 43, 29, 0, 26, 67, 16, 90, 9, 104, -46, 127, -20, 104
+    db 1, 67, -13, 78, -11, 65, 1, 62, -6, 86, -17, 95, -6, 61, 9, 45
+    db -3, 69, -6, 81, -11, 96, 6, 55, 7, 67, -5, 86, 2, 88, 0, 58
+    db -3, 76, -10, 94, 5, 54, 4, 69, -3, 81, 0, 88, -7, 67, -5, 74
+    db -4, 74, -5, 80, -7, 72, 1, 58, 0, 41, 0, 63, 0, 63, 0, 63
+    db -9, 83, 4, 86, 0, 97, -7, 72, 13, 41, 3, 62, 0, 45, -4, 78
+    db -3, 96, -27, 126, -28, 98, -25, 101, -23, 67, -28, 82, -20, 94, -16, 83
+    db -22, 110, -21, 91, -18, 102, -13, 93, -29, 127, -7, 92, -5, 89, -7, 96
+    db -13, 108, -3, 46, -1, 65, -1, 57, -9, 93, -3, 74, -9, 92, -8, 87
+    db -23, 126, 5, 54, 6, 60, 6, 59, 6, 69, -1, 48, 0, 68, -4, 69
+    db -8, 88, -2, 85, -6, 78, -1, 75, -7, 77, 2, 54, 5, 50, -3, 68
+    db 1, 50, 6, 42, -4, 81, 1, 63, -4, 70, 0, 67, 2, 57, -2, 76
+    db 11, 35, 4, 64, 1, 61, 11, 35, 18, 25, 12, 24, 13, 29, 13, 36
+    db -10, 93, -7, 73, -2, 73, 13, 46, 9, 49, -7, 100, 9, 53, 2, 53
+    db 5, 53, -2, 61, 0, 56, 0, 56, -13, 63, -5, 60, -1, 62, 4, 57
+    db -6, 69, 4, 57, 14, 39, 4, 51, 13, 68, 3, 64, 1, 61, 9, 63
+    db 7, 50, 16, 39, 5, 44, 4, 52, 11, 48, -5, 60, -1, 59, 0, 59
+    db 22, 33, 5, 44, 14, 43, -1, 78, 0, 60, 9, 69, 11, 28, 2, 40
+    db 3, 44, 0, 49, 0, 46, 2, 44, 2, 51, 0, 47, 4, 39, 2, 62
+    db 6, 46, 0, 54, 3, 54, 2, 58, 4, 63, 6, 51, 6, 57, 7, 53
+    db 6, 52, 6, 55, 11, 45, 14, 36, 8, 53, -1, 82, 7, 55, -3, 78
+    db 15, 46, 22, 31, -1, 84, 25, 7, 30, -7, 28, 3, 28, 4, 32, 0
+    db 34, -1, 30, 6, 30, 6, 32, 9, 31, 19, 26, 27, 26, 30, 37, 20
+    db 28, 34, 17, 70, 1, 67, 5, 59, 9, 67, 16, 30, 18, 32, 18, 35
+    db 22, 29, 24, 31, 23, 38, 18, 43, 20, 41, 11, 63, 9, 59, 9, 64
+    db -1, 94, -2, 89, -9, 108, -6, 76, -2, 44, 0, 45, 0, 52, -3, 64
+    db -2, 59, -4, 70, -4, 75, -8, 82, -17, 102, -9, 77, 3, 24, 0, 42
+    db 0, 48, 0, 55, -6, 59, -7, 71, -12, 83, -11, 87, -30, 119, 1, 58
+    db -3, 29, -1, 36, 1, 38, 2, 43, -6, 55, 0, 58, 0, 64, -3, 74
+    db -10, 90, 0, 70, -4, 29, 5, 31, 7, 42, 1, 59, -2, 58, -3, 72
+    db -3, 81, -11, 97, 0, 58, 8, 5, 10, 14, 14, 18, 13, 27, 2, 40
+    db 0, 58, -3, 70, -6, 79, -8, 85
+cabac_init_PB1: ; indices 11..275 (265 pairs = 530 B)
+    db 22, 25, 34, 0, 16, 0, -2, 9, 4, 41
+    db -29, 118, 2, 65, -6, 71, -13, 79, 5, 52, 9, 50, -3, 70, 10, 54
+    db 26, 34, 19, 22, 40, 0, 57, 2, 41, 36, 26, 69, -45, 127, -15, 101
+    db -4, 76, -6, 71, -13, 79, 5, 52, 6, 69, -13, 90, 0, 52, 8, 43
+    db -2, 69, -5, 82, -10, 96, 2, 59, 2, 75, -3, 87, -3, 100, 1, 56
+    db -3, 74, -6, 85, 0, 59, -3, 81, -7, 86, -5, 95, -1, 66, -1, 77
+    db 1, 70, -2, 86, -5, 72, 0, 61, 0, 41, 0, 63, 0, 63, 0, 63
+    db -9, 83, 4, 86, 0, 97, -7, 72, 13, 41, 3, 62, 13, 15, 7, 51
+    db 2, 80, -39, 127, -18, 91, -17, 96, -26, 81, -35, 98, -24, 102, -23, 97
+    db -27, 119, -24, 99, -21, 110, -18, 102, -36, 127, 0, 80, -5, 89, -7, 94
+    db -4, 92, 0, 39, 0, 65, -15, 84, -35, 127, -2, 73, -12, 104, -9, 91
+    db -31, 127, 3, 55, 7, 56, 7, 55, 8, 61, -3, 53, 0, 68, -7, 74
+    db -9, 88, -13, 103, -13, 91, -9, 89, -14, 92, -8, 76, -12, 87, -23, 110
+    db -24, 105, -10, 78, -20, 112, -17, 99, -78, 127, -70, 127, -50, 127, -46, 127
+    db -4, 66, -5, 78, -4, 71, -8, 72, 2, 59, -1, 55, -7, 70, -6, 75
+    db -8, 89, -34, 119, -3, 75, 32, 20, 30, 22, -44, 127, 0, 54, -5, 61
+    db 0, 58, -1, 60, -3, 61, -8, 67, -25, 84, -14, 74, -5, 65, 5, 52
+    db 2, 57, 0, 61, -9, 69, -11, 70, 18, 55, -4, 71, 0, 58, 7, 61
+    db 9, 41, 18, 25, 9, 32, 5, 43, 9, 47, 0, 44, 0, 51, 2, 46
+    db 19, 38, -4, 66, 15, 38, 12, 42, 9, 34, 0, 89, 4, 45, 10, 28
+    db 10, 31, 33, -11, 52, -43, 18, 15, 28, 0, 35, -22, 38, -25, 34, 0
+    db 39, -18, 32, -12, 102, -94, 0, 0, 56, -15, 33, -4, 29, 10, 37, -5
+    db 51, -29, 39, -9, 52, -34, 69, -58, 67, -63, 44, -5, 32, 7, 55, -29
+    db 32, 1, 0, 0, 27, 36, 33, -25, 34, -30, 36, -28, 38, -28, 38, -27
+    db 34, -18, 35, -16, 34, -14, 32, -8, 37, -6, 35, 0, 30, 10, 28, 18
+    db 26, 25, 29, 41, 0, 75, 2, 72, 8, 77, 14, 35, 18, 31, 17, 35
+    db 21, 30, 17, 45, 20, 42, 18, 45, 27, 26, 16, 54, 7, 66, 16, 56
+    db 11, 73, 10, 67, -10, 116, -23, 112, -15, 71, -7, 61, 0, 53, -5, 66
+    db -11, 77, -9, 80, -9, 84, -10, 87, -34, 127, -21, 101, -3, 39, -5, 53
+    db -7, 61, -11, 75, -15, 77, -17, 91, -25, 107, -25, 111, -28, 122, -11, 76
+    db -10, 44, -10, 52, -10, 57, -9, 58, -16, 72, -7, 69, -4, 69, -5, 74
+    db -9, 86, 2, 66, -9, 34, 1, 32, 11, 31, 5, 52, -2, 55, -2, 67
+    db 0, 73, -8, 89, 3, 52, 7, 4, 10, 8, 17, 8, 16, 19, 3, 37
+    db -1, 61, -5, 73, -1, 70, -4, 78
+cabac_init_PB2: ; indices 11..275 (265 pairs = 530 B)
+    db 29, 16, 25, 0, 14, 0, -10, 51, -3, 62
+    db -27, 99, 26, 16, -4, 85, -24, 102, 5, 57, 6, 57, -17, 73, 14, 57
+    db 20, 40, 20, 10, 29, 0, 54, 0, 37, 42, 12, 97, -32, 127, -22, 117
+    db -2, 74, -4, 85, -24, 102, 5, 57, -6, 93, -14, 88, -6, 44, 4, 55
+    db -11, 89, -15, 103, -21, 116, 19, 57, 20, 58, 4, 84, 6, 96, 1, 63
+    db -5, 85, -13, 106, 5, 63, 6, 75, -3, 90, -1, 101, 3, 55, -4, 79
+    db -2, 75, -12, 97, -7, 50, 1, 60, 0, 41, 0, 63, 0, 63, 0, 63
+    db -9, 83, 4, 86, 0, 97, -7, 72, 13, 41, 3, 62, 7, 34, -9, 88
+    db -20, 127, -36, 127, -17, 91, -14, 95, -25, 84, -25, 86, -12, 89, -17, 91
+    db -31, 127, -14, 76, -18, 103, -13, 90, -37, 127, 11, 80, 5, 76, 2, 84
+    db 5, 78, -6, 55, 4, 61, -14, 83, -37, 127, -5, 79, -11, 104, -11, 91
+    db -30, 127, 0, 65, -2, 79, 0, 72, -4, 92, -6, 56, 3, 68, -8, 71
+    db -13, 98, -4, 86, -12, 88, -5, 82, -3, 72, -4, 67, -8, 72, -16, 89
+    db -9, 69, -1, 59, 5, 66, 4, 57, -4, 71, -2, 71, 2, 58, -1, 74
+    db -4, 44, -1, 69, 0, 62, -7, 51, -4, 47, -6, 42, -3, 41, -6, 53
+    db 8, 76, -9, 78, -11, 83, 9, 52, 0, 67, -5, 90, 1, 67, -15, 72
+    db -5, 75, -8, 80, -21, 83, -21, 64, -13, 31, -25, 64, -29, 94, 9, 75
+    db 17, 63, -8, 74, -5, 35, -2, 27, 13, 91, 3, 65, -7, 69, 8, 77
+    db -10, 66, 3, 62, -3, 68, -20, 81, 0, 30, 1, 7, -3, 23, -21, 74
+    db 16, 66, -23, 124, 17, 37, 44, -18, 50, -34, -22, 127, 4, 39, 0, 42
+    db 7, 34, 11, 29, 8, 31, 6, 37, 7, 42, 3, 40, 8, 33, 13, 43
+    db 13, 36, 4, 47, 3, 55, 2, 58, 6, 60, 8, 44, 11, 44, 14, 42
+    db 7, 48, 4, 56, 4, 52, 13, 37, 9, 49, 19, 58, 10, 48, 12, 45
+    db 0, 69, 20, 33, 8, 63, 35, -18, 33, -25, 28, -3, 24, 10, 27, 0
+    db 34, -14, 52, -44, 39, -24, 19, 17, 31, 25, 36, 29, 24, 33, 34, 15
+    db 30, 20, 22, 73, 20, 34, 19, 31, 27, 44, 19, 16, 15, 36, 15, 36
+    db 21, 28, 25, 21, 30, 20, 31, 12, 27, 16, 24, 42, 0, 93, 14, 56
+    db 15, 57, 26, 38, -24, 127, -24, 115, -22, 82, -9, 62, 0, 53, 0, 59
+    db -14, 85, -13, 89, -13, 94, -11, 92, -29, 127, -21, 100, -14, 57, -12, 67
+    db -11, 71, -10, 77, -21, 85, -16, 88, -23, 104, -15, 98, -37, 127, -10, 82
+    db -8, 48, -8, 61, -8, 66, -7, 70, -14, 75, -10, 79, -9, 83, -12, 92
+    db -18, 108, -4, 79, -22, 69, -16, 75, -2, 58, 1, 58, -13, 78, -9, 83
+    db -4, 81, -13, 99, -13, 81, -6, 38, -13, 62, -6, 58, -2, 59, -16, 73
+    db -10, 76, -13, 86, -9, 83, -10, 87
+
 section .text
 
 global h264_init_avcc, h264_decode_nal_stream, h264_decode_annexb, h264_reset
-global h264_get_dims
+global h264_get_dims, h264_get_last_poc
 
 ; ============================================================================
 ; Bitstream Reader & Exp-Golomb Helpers (all take rdi=ctx)
@@ -933,10 +1214,18 @@ h264_free_frame_buffers:
     mov rdi, [rbx + H_MBINFO_PTR]
     mov rsi, [rbx + H_MBINFO_ALLOC]
     test rdi, rdi
-    jz .done
+    jz .free_col
     call mem_free_pages
     mov qword [rbx + H_MBINFO_PTR], 0
     mov qword [rbx + H_MBINFO_ALLOC], 0
+.free_col:
+    mov rdi, [rbx + H_COL_ZERO_PTR]
+    mov rsi, [rbx + H_COL_ZERO_ALLOC]
+    test rdi, rdi
+    jz .done
+    call mem_free_pages
+    mov qword [rbx + H_COL_ZERO_PTR], 0
+    mov qword [rbx + H_COL_ZERO_ALLOC], 0
 .done:
     mov dword [rbx + H_ALLOC_MB_W], 0
     mov dword [rbx + H_ALLOC_MB_H], 0
@@ -982,9 +1271,9 @@ h264_ensure_buffers:
     and r13, ~4095
     mov [rbx + H_FRAME_ALLOC], r13
 
-    ; Allocate MbInfo array (mb_count * 128)
+    ; Allocate MbInfo array (mb_count * MBI_SIZE)
     mov eax, [rbx + H_MB_COUNT]
-    shl rax, 7
+    shl rax, MBI_SHIFT
     add rax, 4095
     and rax, ~4095
     mov [rbx + H_MBINFO_ALLOC], rax
@@ -993,6 +1282,18 @@ h264_ensure_buffers:
     test rax, rax
     jz .oom
     mov [rbx + H_MBINFO_PTR], rax
+
+    ; Allocate colocated zero-MV mask buffer (16 * mb_count * 2 bytes)
+    mov eax, [rbx + H_MB_COUNT]
+    shl rax, 5                  ; * 32 (= 16 slots * 2 bytes)
+    add rax, 4095
+    and rax, ~4095
+    mov [rbx + H_COL_ZERO_ALLOC], rax
+    mov rdi, rax
+    call mem_alloc_pages
+    test rax, rax
+    jz .oom
+    mov [rbx + H_COL_ZERO_PTR], rax
 
     ; Allocate current frame buffer
     mov rdi, r13
@@ -1172,6 +1473,17 @@ h264_get_dims:
     ret
 .err:
     mov rax, -1
+    ret
+
+; h264_get_last_poc() -> eax (signed POC of most recently decoded frame)
+h264_get_last_poc:
+    mov r8, [rel g_h264_ctx]
+    test r8, r8
+    jz .z
+    mov eax, [r8 + H_LAST_POC]
+    ret
+.z:
+    xor eax, eax
     ret
 
 ; ============================================================================
@@ -1384,6 +1696,7 @@ h264_parse_sps:
     mov rdi, rbx
     mov esi, 1
     call bs_read_bits           ; direct_8x8_inference_flag
+    mov [rbx + H_DIRECT_8X8_INF], eax
 
     ; Frame cropping
     mov eax, r12d
@@ -1467,9 +1780,8 @@ h264_parse_pps:
 
     mov rdi, rbx
     mov esi, 1
-    call bs_read_bits           ; entropy_coding_mode_flag (0=CAVLC required)
-    test eax, eax
-    jnz .fail
+    call bs_read_bits           ; entropy_coding_mode_flag (0=CAVLC, 1=CABAC)
+    mov [rbx + H_ENTROPY_MODE], eax
 
     mov rdi, rbx
     mov esi, 1
@@ -1491,9 +1803,19 @@ h264_parse_pps:
 
     mov rdi, rbx
     call bs_read_ue             ; num_ref_idx_l1_default_active_minus1
+    cmp eax, 15
+    jbe .nr1_ok
+    mov eax, 15
+.nr1_ok:
+    mov [rbx + H_DEF_NUM_REF_L1], eax
     mov rdi, rbx
-    mov esi, 3                  ; weighted_pred_flag(1) + weighted_bipred_idc(2)
+    mov esi, 1                  ; weighted_pred_flag
     call bs_read_bits
+    mov [rbx + H_WEIGHTED_PRED], eax
+    mov rdi, rbx
+    mov esi, 2                  ; weighted_bipred_idc
+    call bs_read_bits
+    mov [rbx + H_WEIGHTED_BIPRED], eax
 
     mov rdi, rbx
     call bs_read_se             ; pic_init_qp_minus26
@@ -3388,7 +3710,7 @@ h264_get_nc_y:
     test r9d, 2
     jz .calc
     mov eax, [rbx + H_MB_W]
-    shl rax, 7
+    shl rax, MBI_SHIFT
     mov rdi, r8
     sub rdi, rax
     movzx r11d, byte [rdi + MBI_NZ_Y + 12 + rsi]
@@ -3459,7 +3781,7 @@ h264_get_nc_uv:
     test r9d, 2
     jz .calc
     mov r11d, [rbx + H_MB_W]
-    shl r11, 7
+    shl r11, MBI_SHIFT
     mov rdi, r8
     sub rdi, r11
     lea r11d, [esi + 2]
@@ -3529,7 +3851,7 @@ h264_get_i4_pred_mode:
     test r9d, 2
     jz .ret_dc
     mov eax, [rdi + H_MB_W]
-    shl rax, 7
+    shl rax, MBI_SHIFT
     mov rcx, r8
     sub rcx, rax
     cmp dword [rdi + H_CONSTRAINED_INTRA], 0
@@ -3569,11 +3891,18 @@ h264_get_nb_mv:
     js .col_left
     cmp esi, 4
     jae .unavail
-    ; Inside current MB: must already be decoded (check H_MB_DECMASK)
+    ; Inside current MB: must already be decoded (check H_MB_DECMASK / H_MB_DECMASK1)
     mov eax, edx
     shl eax, 2
     add eax, esi
+    cmp dword [rdi + H_CUR_MV_LIST], 0
+    jne .cur_l1
     bt dword [rdi + H_MB_DECMASK], eax
+    jnc .unavail
+    mov r10, r8
+    jmp .fetch
+.cur_l1:
+    bt dword [rdi + H_MB_DECMASK1], eax
     jnc .unavail
     mov r10, r8
     jmp .fetch
@@ -3589,7 +3918,7 @@ h264_get_nb_mv:
 
 .row_top:
     mov r11d, [rdi + H_MB_W]
-    shl r11, 7
+    shl r11, MBI_SHIFT
     test esi, esi
     js .top_left
     cmp esi, 4
@@ -3619,8 +3948,15 @@ h264_get_nb_mv:
     mov eax, 12
 
 .fetch:
+    cmp dword [rdi + H_CUR_MV_LIST], 0
+    jne .fetch_l1
     movsx edx, byte [r10 + MBI_REF + rax]
     mov eax, [r10 + MBI_MV + rax*4]
+    mov ecx, 1
+    ret
+.fetch_l1:
+    movsx edx, byte [r10 + MBI_REF1 + rax]
+    mov eax, [r10 + MBI_MV1 + rax*4]
     mov ecx, 1
     ret
 
@@ -4458,17 +4794,28 @@ h264_mc_partition:
     mov eax, [rbp + 16]
     mov [rsp + 24], eax
 
-    ; Resolve ref_idx via RefPicList0 -> DPB slot
+    ; Resolve ref_idx via RefPicList0 or RefPicList1 -> DPB slot
     mov eax, r9d
     cmp eax, 0
     jge .r_lo
     xor eax, eax
 .r_lo:
+    cmp dword [rbx + H_CUR_MV_LIST], 0
+    jne .r_l1
     cmp eax, [rbx + H_REF_L0_CNT]
-    jb .r_ok
+    jb .r_ok0
     xor eax, eax
-.r_ok:
+.r_ok0:
     mov eax, [rbx + H_REF_L0 + rax*4]
+    jmp .r_dpb
+.r_l1:
+    cmp eax, [rbx + H_REF_L1_CNT]
+    jb .r_ok1
+    xor eax, eax
+.r_ok1:
+    mov eax, [rbx + H_REF_L1 + rax*4]
+.r_dpb:
+    mov [rsp + 28], r9d         ; save ref_idx for explicit weighted pred
     imul rax, DPB_SLOT_SIZE
     mov r10, [rbx + H_DPB_SLOTS + rax + DPB_BASE]
     test r10, r10
@@ -4556,6 +4903,19 @@ h264_mc_partition:
     call h264_mc_chroma
     add rsp, 8
 
+    ; Apply explicit P-slice weighted prediction if active (H_W_USE != 0 && slice_type == 0)
+    cmp dword [rbx + H_W_USE], 0
+    je .done
+    cmp dword [rbx + H_SLICE_TYPE], 0
+    jne .done
+    mov rdi, rbx
+    mov esi, [rsp + 8]          ; dst_x
+    mov edx, [rsp + 12]         ; dst_y
+    mov ecx, [rsp + 16]         ; pw
+    mov r8d, [rsp + 20]         ; ph
+    mov r9d, [rsp + 28]         ; ref_idx
+    call h264_apply_p_weight
+
 .done:
     add rsp, 40
     pop r15
@@ -4588,9 +4948,17 @@ h264_store_part_mv:
     shl eax, 2
     add eax, esi
     add eax, r13d               ; raster pos (0..15)
+    cmp dword [rdi + H_CUR_MV_LIST], 0
+    jne .st_l1
     mov [r10 + MBI_MV + rax*4], r9d
     mov [r10 + MBI_REF + rax], r11b
     bts dword [rdi + H_MB_DECMASK], eax
+    jmp .st_n
+.st_l1:
+    mov [r10 + MBI_MV1 + rax*4], r9d
+    mov [r10 + MBI_REF1 + rax], r11b
+    bts dword [rdi + H_MB_DECMASK1], eax
+.st_n:
     inc r13d
     jmp .sx
 .syn:
@@ -4660,12 +5028,23 @@ h264_decode_chroma_residual:
     jl .done
 
     ; Decode Cb DC (2x2 Hadamard)
+    cmp dword [rbx + H_ENTROPY_MODE], 0
+    jne .cb_dc_cabac
     mov rdi, rbx
     mov esi, -1
     mov edx, 4
     xor ecx, ecx
     lea r8, [rbx + H_CB_DC]
     call h264_cavlc_block
+    jmp .cb_dc_got
+.cb_dc_cabac:
+    mov rdi, rbx
+    mov esi, 3                  ; cat 3 = Chroma DC
+    xor edx, edx                ; plane 0 (Cb)
+    xor ecx, ecx
+    lea r8, [rbx + H_CB_DC]
+    call h264_cabac_block
+.cb_dc_got:
     test eax, eax
     jz .cr_dc
     lea rdi, [rbx + H_CB_DC]
@@ -4674,12 +5053,23 @@ h264_decode_chroma_residual:
 
 .cr_dc:
     ; Decode Cr DC (2x2 Hadamard)
+    cmp dword [rbx + H_ENTROPY_MODE], 0
+    jne .cr_dc_cabac
     mov rdi, rbx
     mov esi, -1
     mov edx, 4
     xor ecx, ecx
     lea r8, [rbx + H_CR_DC]
     call h264_cavlc_block
+    jmp .cr_dc_got
+.cr_dc_cabac:
+    mov rdi, rbx
+    mov esi, 3                  ; cat 3 = Chroma DC
+    mov edx, 1                  ; plane 1 (Cr)
+    xor ecx, ecx
+    lea r8, [rbx + H_CR_DC]
+    call h264_cabac_block
+.cr_dc_got:
     test eax, eax
     jz .ac_stage
     lea rdi, [rbx + H_CR_DC]
@@ -4705,6 +5095,8 @@ h264_decode_chroma_residual:
     cmp dword [rsp + 0], 2
     jl .insert_dc
 
+    cmp dword [rbx + H_ENTROPY_MODE], 0
+    jne .cac_cabac
     ; Compute nC for chroma subblock
     mov rdi, rbx
     mov esi, r14d
@@ -4721,6 +5113,20 @@ h264_decode_chroma_residual:
     mov ecx, 1
     lea r8, [rbx + H_COEFF_BLK]
     call h264_cavlc_block
+    jmp .cac_got
+.cac_cabac:
+    mov rdi, rbx
+    mov esi, 4                  ; cat 4 = Chroma AC
+    mov edx, r14d
+    and edx, 1                  ; cx
+    mov eax, r13d
+    shl eax, 2
+    or edx, eax                 ; (plane << 2) | cx
+    mov ecx, r14d
+    shr ecx, 1                  ; cy
+    lea r8, [rbx + H_COEFF_BLK]
+    call h264_cabac_block
+.cac_got:
     mov r15d, eax
     mov ecx, r13d
     shl ecx, 2
@@ -4817,6 +5223,8 @@ h264_decode_inter_luma_residual:
     lea r9, [rel h264_blk_by]
     movzx r15d, byte [r9 + r13] ; by
 
+    cmp dword [rbx + H_ENTROPY_MODE], 0
+    jne .il_cabac
     mov rdi, rbx
     mov esi, r14d
     mov edx, r15d
@@ -4828,6 +5236,15 @@ h264_decode_inter_luma_residual:
     xor ecx, ecx
     lea r8, [rbx + H_COEFF_BLK]
     call h264_cavlc_block
+    jmp .il_got
+.il_cabac:
+    mov rdi, rbx
+    mov esi, 2                  ; cat 2 = Luma 4x4
+    mov edx, r14d               ; bx
+    mov ecx, r15d               ; by
+    lea r8, [rbx + H_COEFF_BLK]
+    call h264_cabac_block
+.il_got:
     lea r8, [rel h264_blk_ras]
     movzx ecx, byte [r8 + r13]
     mov [r12 + MBI_NZ_Y + rcx], al
@@ -4879,11 +5296,11 @@ h264_setup_mb:
     mov [rbx + H_CUR_MB_X], edx
 
     mov r8d, esi
-    shl r8, 7
+    shl r8, MBI_SHIFT
     add r8, [rbx + H_MBINFO_PTR]
     mov [rbx + H_CUR_MB_PTR], r8
 
-    ; Zero MB info quickly (128 bytes)
+    ; Zero MB info quickly (512 bytes)
     mov rdi, r8
     mov esi, MBI_SIZE
     push rax
@@ -4896,19 +5313,23 @@ h264_setup_mb:
 
     mov ecx, [rbx + H_SLICE_ID]
     mov [r8 + MBI_SLICE_ID], cx
-    ; Default i4_mode = 2 (DC), ref = -1 (intra)
+    ; Default i4_mode = 2 (DC), ref0 = -1, ref1 = -1 (intra/unused)
     mov r9, 0x0202020202020202
     mov [r8 + MBI_I4_MODE], r9
     mov [r8 + MBI_I4_MODE + 8], r9
     mov r9, -1
     mov [r8 + MBI_REF], r9
     mov [r8 + MBI_REF + 8], r9
+    mov [r8 + MBI_REF1], r9
+    mov [r8 + MBI_REF1 + 8], r9
     mov dword [rbx + H_MB_DECMASK], 0
+    mov dword [rbx + H_MB_DECMASK1], 0
+    mov dword [rbx + H_CUR_MV_LIST], 0
 
     ; Compute neighbor availability mask (same slice_id)
     xor r9d, r9d
     mov r10d, [rbx + H_MB_W]
-    shl r10, 7                  ; mb_w * 128
+    shl r10, MBI_SHIFT          ; mb_w * MBI_SIZE
 
     ; Left (mb_x > 0)
     test edx, edx
@@ -4944,11 +5365,21 @@ h264_setup_mb:
     ret
 
 ; Internal: h264_update_qp(rdi=ctx)
-; Reads mb_qp_delta = se(v) and updates ctx->H_CUR_QP in [0..51].
+; Reads mb_qp_delta (se(v) or CABAC) and updates ctx->H_CUR_QP in [0..51].
 h264_update_qp:
     push rbx
     mov rbx, rdi
+    cmp dword [rbx + H_ENTROPY_MODE], 0
+    jne .uqp_cabac
     call bs_read_se
+    jmp .uqp_apply
+.uqp_cabac:
+    call cabac_dec_qp_delta
+.uqp_apply:
+    xor ecx, ecx
+    test eax, eax
+    setnz cl
+    mov [rbx + H_LAST_QP_DELTA], ecx
     ; Clamp delta safely for fuzz resilience, then mod 52
     cdq
     mov ecx, 52
@@ -5034,10 +5465,11 @@ h264_decode_intra_mb:
 
     ; Read intra_chroma_pred_mode + mb_qp_delta (ALWAYS coded for I_16x16!)
     mov rdi, rbx
-    call bs_read_ue
+    call h264_read_chroma_mode
     cmp eax, 3
     ja .fail
     mov [rsp + 4], eax
+    mov [r12 + MBI_CHROMA_MODE], al
     mov rdi, rbx
     call h264_update_qp
     mov eax, [rbx + H_CUR_QP]
@@ -5054,7 +5486,9 @@ h264_decode_intra_mb:
     mov ecx, [rbx + H_MB_AVAIL]
     call h264_pred_16x16
 
-    ; Decode Luma 4x4 DC (Hadamard) using nC of block (0,0)
+    ; Decode Luma 4x4 DC (Hadamard)
+    cmp dword [rbx + H_ENTROPY_MODE], 0
+    jne .i16_dc_cabac
     mov rdi, rbx
     xor esi, esi
     xor edx, edx
@@ -5065,6 +5499,15 @@ h264_decode_intra_mb:
     xor ecx, ecx
     lea r8, [rbx + H_DC_BLK]
     call h264_cavlc_block
+    jmp .i16_dc_got
+.i16_dc_cabac:
+    mov rdi, rbx
+    xor esi, esi                ; cat 0 = Intra16x16 Luma DC
+    xor edx, edx
+    xor ecx, ecx
+    lea r8, [rbx + H_DC_BLK]
+    call h264_cabac_block
+.i16_dc_got:
     test eax, eax
     jz .i16_ac
     lea rdi, [rbx + H_DC_BLK]
@@ -5094,6 +5537,8 @@ h264_decode_intra_mb:
     cmp dword [rsp + 8], 0
     je .i16_dc_only
     push rcx
+    cmp dword [rbx + H_ENTROPY_MODE], 0
+    jne .i16_ac_cabac
     mov rdi, rbx
     mov esi, r14d
     mov edx, r15d
@@ -5104,6 +5549,15 @@ h264_decode_intra_mb:
     mov ecx, 1
     lea r8, [rbx + H_COEFF_BLK]
     call h264_cavlc_block
+    jmp .i16_ac_got
+.i16_ac_cabac:
+    mov rdi, rbx
+    mov esi, 1                  ; cat 1 = Intra16x16 Luma AC
+    mov edx, r14d
+    mov ecx, r15d
+    lea r8, [rbx + H_COEFF_BLK]
+    call h264_cabac_block
+.i16_ac_got:
     pop rcx
     mov [r12 + MBI_NZ_Y + rcx], al
     test eax, eax
@@ -5149,6 +5603,8 @@ h264_decode_intra_mb:
     mov esi, r14d
     mov edx, r15d
     call h264_get_i4_pred_mode
+    cmp dword [rbx + H_ENTROPY_MODE], 0
+    jne .i4_m_cabac
     push rax                    ; mostProbableMode
     mov rdi, rbx
     mov esi, 1
@@ -5166,6 +5622,12 @@ h264_decode_intra_mb:
     inc eax
 .i4_m_use:
     mov r8d, eax
+    jmp .i4_m_store
+.i4_m_cabac:
+    mov rdi, rbx
+    mov esi, eax
+    call cabac_dec_i4_mode
+    mov r8d, eax
 .i4_m_store:
     lea r9, [rel h264_blk_ras]
     movzx ecx, byte [r9 + r13]
@@ -5176,17 +5638,17 @@ h264_decode_intra_mb:
 .i4_hdr:
     ; 2. intra_chroma_pred_mode + coded_block_pattern + optional mb_qp_delta
     mov rdi, rbx
-    call bs_read_ue
+    call h264_read_chroma_mode
     cmp eax, 3
     ja .fail
     mov [rsp + 4], eax
+    mov [r12 + MBI_CHROMA_MODE], al
 
     mov rdi, rbx
-    call bs_read_ue
-    cmp eax, 47
-    ja .fail
-    lea r8, [rel h264_cbp_intra]
-    movzx eax, byte [r8 + rax]
+    mov esi, 1                  ; is_intra = 1
+    call h264_read_cbp
+    test eax, eax
+    js .fail
     mov ecx, eax
     and ecx, 15
     mov [rsp + 8], ecx          ; cbp_luma
@@ -5196,9 +5658,12 @@ h264_decode_intra_mb:
     mov [r12 + MBI_CBP_C], al
 
     or ecx, eax
-    jz .i4_qp_done
+    jz .i4_qp_zero
     mov rdi, rbx
     call h264_update_qp
+    jmp .i4_qp_done
+.i4_qp_zero:
+    mov dword [rbx + H_LAST_QP_DELTA], 0
 .i4_qp_done:
     mov eax, [rbx + H_CUR_QP]
     mov [r12 + MBI_QP], al
@@ -5296,6 +5761,8 @@ h264_decode_intra_mb:
     jnc .i4_rec_n
 
     push rsi
+    cmp dword [rbx + H_ENTROPY_MODE], 0
+    jne .i4_res_cabac
     mov rdi, rbx
     mov esi, r14d
     mov edx, r15d
@@ -5306,6 +5773,15 @@ h264_decode_intra_mb:
     xor ecx, ecx
     lea r8, [rbx + H_COEFF_BLK]
     call h264_cavlc_block
+    jmp .i4_res_got
+.i4_res_cabac:
+    mov rdi, rbx
+    mov esi, 2                  ; cat 2 = Luma 4x4
+    mov edx, r14d
+    mov ecx, r15d
+    lea r8, [rbx + H_COEFF_BLK]
+    call h264_cabac_block
+.i4_res_got:
     pop rsi
     lea r9, [rel h264_blk_ras]
     movzx ecx, byte [r9 + r13]
@@ -5350,6 +5826,11 @@ h264_decode_intra_mb:
 .ipcm:
     mov byte [r12 + MBI_TYPE], 2
     mov byte [r12 + MBI_QP], 0
+    mov byte [r12 + MBI_CBP_L], 15
+    mov byte [r12 + MBI_CBP_C], 2
+    mov dword [r12 + MBI_CBF_Y], 0x1FFFF
+    mov dword [r12 + MBI_CBF_UV], 0x3FF
+    mov dword [rbx + H_LAST_QP_DELTA], 0
     mov rax, 0x1010101010101010
     mov [r12 + MBI_NZ_Y], rax
     mov [r12 + MBI_NZ_Y + 8], rax
@@ -5410,7 +5891,7 @@ h264_decode_intra_mb:
     xor r13d, r13d
 .pcm_v:
     cmp r13d, 8
-    jae .ok
+    jae .pcm_done
     xor ecx, ecx
 .pcm_vx:
     cmp ecx, 8
@@ -5427,6 +5908,16 @@ h264_decode_intra_mb:
     add r14, r15
     inc r13d
     jmp .pcm_v
+.pcm_done:
+    cmp dword [rbx + H_ENTROPY_MODE], 0
+    je .ok
+    ; Re-initialize CABAC arithmetic engine after I_PCM raw bytes
+    mov dword [rbx + H_CABAC_RANGE], 510
+    mov rdi, rbx
+    mov esi, 9
+    call bs_read_bits
+    mov [rbx + H_CABAC_OFFSET], eax
+    jmp .ok
 
 .ok:
     xor eax, eax
@@ -5476,6 +5967,8 @@ h264_decode_p_skip_mb:
     mov r12, [rbx + H_CUR_MB_PTR]
     mov byte [r12 + MBI_TYPE], 7
     mov byte [r12 + MBI_IS_INTRA], 0
+    mov byte [r12 + MBI_IS_SKIP], 1
+    mov dword [rbx + H_LAST_QP_DELTA], 0
     mov eax, [rbx + H_CUR_QP]
     mov [r12 + MBI_QP], al
 
@@ -5586,8 +6079,10 @@ h264_decode_p_mb:
     cmp dword [rsp + 12], 0
     jle .p16_mv
     mov rdi, rbx
-    mov esi, [rsp + 12]
-    call bs_read_te
+    xor esi, esi
+    xor edx, edx
+    mov ecx, [rsp + 12]
+    call h264_read_ref_idx
     mov r13d, eax
 .p16_mv:
     mov rdi, rbx
@@ -5597,9 +6092,13 @@ h264_decode_p_mb:
     mov r8d, r13d
     xor r9d, r9d
     call h264_predict_mv
+    mov r9d, eax
     mov rdi, rbx
-    mov esi, eax
-    call h264_read_add_mvd
+    xor esi, esi
+    xor edx, edx
+    mov ecx, 4
+    mov r8d, 4
+    call h264_read_mvd_part
     mov r14d, eax
     push r13
     mov rdi, rbx
@@ -5628,12 +6127,23 @@ h264_decode_p_mb:
     cmp dword [rsp + 12], 0
     jle .p168_mv
     mov rdi, rbx
-    mov esi, [rsp + 12]
-    call bs_read_te
+    xor esi, esi
+    xor edx, edx
+    mov ecx, [rsp + 12]
+    call h264_read_ref_idx
     mov [rsp + 4], eax
     mov rdi, rbx
-    mov esi, [rsp + 12]
-    call bs_read_te
+    xor esi, esi
+    xor edx, edx
+    mov ecx, 4
+    mov r8d, 2
+    mov r9d, eax
+    call h264_fill_part_ref
+    mov rdi, rbx
+    xor esi, esi
+    mov edx, 2
+    mov ecx, [rsp + 12]
+    call h264_read_ref_idx
     mov [rsp + 8], eax
 .p168_mv:
     ; Top 16x8 (dir_mode = 1 -> B)
@@ -5644,9 +6154,13 @@ h264_decode_p_mb:
     mov r8d, [rsp + 4]
     mov r9d, 1
     call h264_predict_mv
+    mov r9d, eax
     mov rdi, rbx
-    mov esi, eax
-    call h264_read_add_mvd
+    xor esi, esi
+    xor edx, edx
+    mov ecx, 4
+    mov r8d, 2
+    call h264_read_mvd_part
     mov r14d, eax
     mov eax, [rsp + 4]
     push rax
@@ -5676,9 +6190,13 @@ h264_decode_p_mb:
     mov r8d, [rsp + 8]
     mov r9d, 2
     call h264_predict_mv
+    mov r9d, eax
     mov rdi, rbx
-    mov esi, eax
-    call h264_read_add_mvd
+    xor esi, esi
+    mov edx, 2
+    mov ecx, 4
+    mov r8d, 2
+    call h264_read_mvd_part
     mov r14d, eax
     mov eax, [rsp + 8]
     push rax
@@ -5708,12 +6226,23 @@ h264_decode_p_mb:
     cmp dword [rsp + 12], 0
     jle .p816_mv
     mov rdi, rbx
-    mov esi, [rsp + 12]
-    call bs_read_te
+    xor esi, esi
+    xor edx, edx
+    mov ecx, [rsp + 12]
+    call h264_read_ref_idx
     mov [rsp + 4], eax
     mov rdi, rbx
-    mov esi, [rsp + 12]
-    call bs_read_te
+    xor esi, esi
+    xor edx, edx
+    mov ecx, 2
+    mov r8d, 4
+    mov r9d, eax
+    call h264_fill_part_ref
+    mov rdi, rbx
+    mov esi, 2
+    xor edx, edx
+    mov ecx, [rsp + 12]
+    call h264_read_ref_idx
     mov [rsp + 8], eax
 .p816_mv:
     ; Left 8x16 (dir_mode = 3 -> A)
@@ -5724,9 +6253,13 @@ h264_decode_p_mb:
     mov r8d, [rsp + 4]
     mov r9d, 3
     call h264_predict_mv
+    mov r9d, eax
     mov rdi, rbx
-    mov esi, eax
-    call h264_read_add_mvd
+    xor esi, esi
+    xor edx, edx
+    mov ecx, 2
+    mov r8d, 4
+    call h264_read_mvd_part
     mov r14d, eax
     mov eax, [rsp + 4]
     push rax
@@ -5756,9 +6289,13 @@ h264_decode_p_mb:
     mov r8d, [rsp + 8]
     mov r9d, 4
     call h264_predict_mv
+    mov r9d, eax
     mov rdi, rbx
-    mov esi, eax
-    call h264_read_add_mvd
+    mov esi, 2
+    xor edx, edx
+    mov ecx, 2
+    mov r8d, 4
+    call h264_read_mvd_part
     mov r14d, eax
     mov eax, [rsp + 8]
     push rax
@@ -5789,7 +6326,13 @@ h264_decode_p_mb:
     cmp r13d, 4
     jae .p8_refs_init
     mov rdi, rbx
+    cmp dword [rbx + H_ENTROPY_MODE], 0
+    jne .p8_st_cabac
     call bs_read_ue
+    jmp .p8_st_got
+.p8_st_cabac:
+    call cabac_dec_p_sub_mb_type
+.p8_st_got:
     cmp eax, 3
     ja .fail
     mov [rbx + H_SUB_TYPES + r13*4], eax
@@ -5797,7 +6340,7 @@ h264_decode_p_mb:
     jmp .p8_st
 
 .p8_refs_init:
-    ; 2. Read 4 ref_idx_l0 if type == 3 && num_ref_l0 > 1
+    ; 2. Read 4 ref_idx_l0 if type == 3 && num_ref_l0 > 1 (fill MBI_REF immediately for CABAC!)
     xor r13d, r13d
 .p8_ref:
     cmp r13d, 4
@@ -5807,11 +6350,26 @@ h264_decode_p_mb:
     jne .p8_rset
     cmp dword [rsp + 12], 0
     jle .p8_rset
+    mov esi, r13d
+    and esi, 1
+    shl esi, 1
+    mov edx, r13d
+    and edx, 2
     mov rdi, rbx
-    mov esi, [rsp + 12]
-    call bs_read_te
+    mov ecx, [rsp + 12]
+    call h264_read_ref_idx
 .p8_rset:
     mov [rbx + H_SUB_REFS + r13*4], eax
+    mov esi, r13d
+    and esi, 1
+    shl esi, 1
+    mov edx, r13d
+    and edx, 2
+    mov rdi, rbx
+    mov ecx, 2
+    mov r8d, 2
+    mov r9d, eax
+    call h264_fill_part_ref
     inc r13d
     jmp .p8_ref
 
@@ -5827,12 +6385,6 @@ h264_decode_p_mb:
     mov r15d, r13d
     and r15d, 2                 ; sby = (sub >> 1) * 2
     mov eax, [rbx + H_SUB_TYPES + r13*4]
-    ; Dispatch sub_mb_type: 0=8x8(1), 1=8x4(2), 2=4x8(2), 3=4x4(4)
-    ; Encode sub-part count & (bw, bh) cleanly:
-    ; sub_type=0: cnt=1, bw=2, bh=2
-    ; sub_type=1: cnt=2, bw=2, bh=1 (step dy=1)
-    ; sub_type=2: cnt=2, bw=1, bh=2 (step dx=1)
-    ; sub_type=3: cnt=4, bw=1, bh=1 (dx=p&1, dy=p>>1)
     mov [rsp + 4], eax          ; sub_type
     xor ebp, ebp                ; sub-part index p
     mov ecx, 1
@@ -5846,7 +6398,6 @@ h264_decode_p_mb:
     cmp ebp, ecx
     jae .p8_sub_next
     push rcx
-    ; Compute (px, py, bw, bh)
     mov eax, [rsp + 4 + 8]      ; sub_type
     mov esi, r14d               ; px
     mov edx, r15d               ; py
@@ -5858,7 +6409,6 @@ h264_decode_p_mb:
     je .p8_8x4
     cmp eax, 2
     je .p8_4x8
-    ; 4x4
     mov ecx, 1
     mov r8d, 1
     mov eax, ebp
@@ -5884,9 +6434,13 @@ h264_decode_p_mb:
     xor r9d, r9d
     mov rdi, rbx
     call h264_predict_mv
+    mov r9d, eax                ; mvp
+    mov r8,  [rsp + 0]          ; bh
+    mov rcx, [rsp + 8]          ; bw
+    mov rdx, [rsp + 16]         ; py
+    mov rsi, [rsp + 24]         ; px
     mov rdi, rbx
-    mov esi, eax
-    call h264_read_add_mvd
+    call h264_read_mvd_part
     mov r9d, eax                ; mv
     pop r8                      ; bh
     pop rcx                     ; bw
@@ -5923,11 +6477,10 @@ h264_decode_p_mb:
     ; --- Inter Residual (CBP + optional mb_qp_delta + Luma + Chroma) ---
 .inter_res:
     mov rdi, rbx
-    call bs_read_ue
-    cmp eax, 47
-    ja .fail
-    lea r8, [rel h264_cbp_inter]
-    movzx eax, byte [r8 + rax]
+    xor esi, esi                ; is_intra = 0
+    call h264_read_cbp
+    test eax, eax
+    js .fail
     mov ecx, eax
     and ecx, 15
     mov [rsp + 16], ecx         ; cbp_luma
@@ -5937,9 +6490,12 @@ h264_decode_p_mb:
     mov [r12 + MBI_CBP_C], al
 
     or ecx, eax
-    jz .ir_qp_done
+    jz .ir_qp_zero
     mov rdi, rbx
     call h264_update_qp
+    jmp .ir_qp_done
+.ir_qp_zero:
+    mov dword [rbx + H_LAST_QP_DELTA], 0
 .ir_qp_done:
     mov eax, [rbx + H_CUR_QP]
     mov [r12 + MBI_QP], al
@@ -6073,10 +6629,15 @@ h264_decode_slice:
 .st_ok:
     cmp eax, 0                  ; P-slice
     je .st_valid
+    cmp eax, 1                  ; B-slice
+    je .st_valid
     cmp eax, 2                  ; I-slice
     jne .fail
 .st_valid:
     mov [rbx + H_SLICE_TYPE], eax
+    mov dword [rbx + H_W_USE], 0
+    mov dword [rbx + H_MMCO_DEL_CNT], 0
+    mov dword [rbx + H_CABAC_INIT_IDC], 0
 
     mov rdi, rbx
     call bs_read_ue             ; pic_parameter_set_id
@@ -6104,6 +6665,8 @@ h264_decode_slice:
     cmp dword [rbx + H_NAL_TYPE], 5
     jne .chk_poc
     mov dword [rbx + H_IDR_FLAG], 1
+    mov dword [rbx + H_PREV_POC_MSB], 0
+    mov dword [rbx + H_PREV_POC_LSB], 0
     mov rdi, rbx
     call bs_read_ue             ; idr_pic_id
 
@@ -6112,7 +6675,7 @@ h264_decode_slice:
     test eax, eax
     jz .poc0
     cmp eax, 1
-    jne .chk_red
+    jne .poc2
     cmp dword [rbx + H_DELTA_PIC_ZERO], 0
     jne .chk_red
     mov rdi, rbx
@@ -6124,157 +6687,192 @@ h264_decode_slice:
     mov rdi, rbx
     call bs_read_se
     jmp .chk_red
+.poc2:
+    mov eax, [rbx + H_FRAME_NUM]
+    shl eax, 1
+    mov [rbx + H_CUR_POC], eax
+    jmp .chk_red
 .poc0:
     mov rdi, rbx
     mov esi, [rbx + H_LOG2_MAX_POC]
     call bs_read_bits           ; pic_order_cnt_lsb
+    mov r13d, eax               ; lsb
     cmp dword [rbx + H_BOT_FIELD_POC], 0
-    je .chk_red
+    je .poc0_calc
     test r12d, r12d
-    jnz .chk_red
+    jnz .poc0_calc
     mov rdi, rbx
     call bs_read_se             ; delta_pic_order_cnt_bottom
+.poc0_calc:
+    ; ITU-T Section 8.2.1.1 POC Type 0 calculation
+    mov ecx, [rbx + H_LOG2_MAX_POC]
+    mov r14d, 1
+    shl r14d, cl                ; MaxPocLsb
+    mov r15d, r14d
+    shr r15d, 1                 ; MaxPocLsb / 2
+    mov eax, [rbx + H_PREV_POC_MSB]
+    mov edx, [rbx + H_PREV_POC_LSB]
+    cmp r13d, edx
+    jge .poc0_ge
+    mov ecx, edx
+    sub ecx, r13d
+    cmp ecx, r15d
+    jl .poc0_set
+    add eax, r14d
+    jmp .poc0_set
+.poc0_ge:
+    mov ecx, r13d
+    sub ecx, edx
+    cmp ecx, r15d
+    jle .poc0_set
+    sub eax, r14d
+.poc0_set:
+    lea ecx, [eax + r13d]
+    mov [rbx + H_CUR_POC], ecx
+    cmp dword [rbx + H_NAL_REF_IDC], 0
+    je .chk_red
+    mov [rbx + H_PREV_POC_MSB], eax
+    mov [rbx + H_PREV_POC_LSB], r13d
 
 .chk_red:
     cmp dword [rbx + H_REDUNDANT_PIC], 0
-    je .chk_p_refs
+    je .chk_pb_refs
     mov rdi, rbx
     call bs_read_ue
 
-.chk_p_refs:
-    ; P-slice reference list setup & ref_pic_list_modification
-    cmp dword [rbx + H_SLICE_TYPE], 0
-    jne .ref_marking
+.chk_pb_refs:
+    ; P-slice (0) and B-slice (1) reference list setup
+    cmp dword [rbx + H_SLICE_TYPE], 2
+    je .ref_marking
+
+    ; B-slice: direct_spatial_mv_pred_flag
+    cmp dword [rbx + H_SLICE_TYPE], 1
+    jne .pb_def_refs
+    mov rdi, rbx
+    mov esi, 1
+    call bs_read_bits
+    mov [rbx + H_DIRECT_SPATIAL], eax
+
+.pb_def_refs:
     mov eax, [rbx + H_DEF_NUM_REF_L0]
     inc eax
     mov [rbx + H_NUM_REF_L0], eax
+    mov eax, [rbx + H_DEF_NUM_REF_L1]
+    inc eax
+    mov [rbx + H_NUM_REF_L1], eax
 
     mov rdi, rbx
     mov esi, 1
     call bs_read_bits           ; num_ref_idx_active_override_flag
     test eax, eax
-    jz .build_rl0
+    jz .build_refs
     mov rdi, rbx
     call bs_read_ue             ; num_ref_idx_l0_active_minus1
     cmp eax, 15
-    jbe .nr_ok
+    jbe .nr0_ok
     mov eax, 15
-.nr_ok:
+.nr0_ok:
     inc eax
     mov [rbx + H_NUM_REF_L0], eax
-
-.build_rl0:
+    cmp dword [rbx + H_SLICE_TYPE], 1
+    jne .build_refs
     mov rdi, rbx
-    call h264_build_ref_list0
-
-    ; ref_pic_list_modification_flag_l0
-    mov rdi, rbx
-    mov esi, 1
-    call bs_read_bits
-    test eax, eax
-    jz .ref_marking
-    ; Parse modification commands (idc 0, 1, 2, 3=end)
-    xor r13d, r13d              ; refIdxL0 = 0
-    mov r14d, [rbx + H_FRAME_NUM] ; picNumPred
-    mov ecx, [rbx + H_LOG2_MAX_FNUM]
-    mov r15d, 1
-    shl r15d, cl                ; MaxFrameNum
-.rplm_loop:
-    cmp dword [rbx + H_BS_EOF], 0
-    jne .fail
-    mov rdi, rbx
-    call bs_read_ue             ; modification_of_pic_nums_idc
-    cmp eax, 3
-    je .ref_marking
-    cmp eax, 2
-    je .rplm_lt
-    cmp eax, 1
-    ja .ref_marking
-    push rax
-    mov rdi, rbx
-    call bs_read_ue             ; abs_diff_pic_num_minus1
+    call bs_read_ue             ; num_ref_idx_l1_active_minus1
+    cmp eax, 15
+    jbe .nr1_ok
+    mov eax, 15
+.nr1_ok:
     inc eax
-    pop rcx                     ; idc (0=sub, 1=add)
-    test ecx, ecx
-    jnz .rplm_add
-    sub r14d, eax
-    jns .rplm_mod
-    add r14d, r15d
-    jmp .rplm_mod
-.rplm_add:
-    add r14d, eax
-    cmp r14d, r15d
-    jb .rplm_mod
-    sub r14d, r15d
-.rplm_mod:
-    ; Locate DPB slot with frame_num == r14d and move to H_REF_L0[r13d]
-    cmp r13d, H264_MAX_REFS
-    jae .rplm_loop
-    xor ecx, ecx
-.rplm_find:
-    cmp ecx, [rbx + H_DPB_COUNT]
-    jae .rplm_inc
-    imul rax, rcx, DPB_SLOT_SIZE
-    cmp dword [rbx + H_DPB_SLOTS + rax + DPB_USED], 0
-    je .rplm_fn
-    cmp [rbx + H_DPB_SLOTS + rax + DPB_FRAME_NUM], r14d
-    je .rplm_found
-.rplm_fn:
-    inc ecx
-    jmp .rplm_find
-.rplm_found:
-    ; Shift H_REF_L0[r13..cnt-1] right and insert ecx at r13
-    mov edx, [rbx + H_REF_L0_CNT]
-    cmp edx, H264_MAX_REFS - 1
-    jb .rplm_sh
-    mov edx, H264_MAX_REFS - 1
-.rplm_sh:
-    cmp edx, r13d
-    jle .rplm_put
-    mov eax, [rbx + H_REF_L0 + rdx*4 - 4]
-    mov [rbx + H_REF_L0 + rdx*4], eax
-    dec edx
-    jmp .rplm_sh
-.rplm_put:
-    mov [rbx + H_REF_L0 + r13*4], ecx
-.rplm_inc:
-    inc r13d
-    jmp .rplm_loop
-.rplm_lt:
+    mov [rbx + H_NUM_REF_L1], eax
+
+.build_refs:
     mov rdi, rbx
-    call bs_read_ue
-    jmp .rplm_loop
+    cmp dword [rbx + H_SLICE_TYPE], 1
+    je .build_rl_b
+    call h264_build_ref_list0
+    jmp .do_rplm
+.build_rl_b:
+    call h264_build_ref_lists_b
+
+.do_rplm:
+    mov rdi, rbx
+    xor esi, esi                ; list 0
+    call h264_parse_rplm
+    test rax, rax
+    jnz .fail
+    cmp dword [rbx + H_SLICE_TYPE], 1
+    jne .chk_weights
+    mov rdi, rbx
+    mov esi, 1                  ; list 1
+    call h264_parse_rplm
+    test rax, rax
+    jnz .fail
+
+.chk_weights:
+    ; pred_weight_table if (weighted_pred && P) || (weighted_bipred==1 && B)
+    cmp dword [rbx + H_SLICE_TYPE], 0
+    jne .chk_wb
+    cmp dword [rbx + H_WEIGHTED_PRED], 0
+    je .ref_marking
+    mov rdi, rbx
+    call h264_parse_pred_weight_table
+    jmp .ref_marking
+.chk_wb:
+    cmp dword [rbx + H_WEIGHTED_BIPRED], 1
+    jne .ref_marking
+    mov rdi, rbx
+    call h264_parse_pred_weight_table
 
 .ref_marking:
     cmp dword [rbx + H_NAL_REF_IDC], 0
-    je .slice_qp
+    je .cabac_idc
     cmp dword [rbx + H_NAL_TYPE], 5
     jne .non_idr_mark
     mov rdi, rbx
     mov esi, 2                  ; no_output_of_prior_pics + long_term_ref
     call bs_read_bits
-    jmp .slice_qp
+    jmp .cabac_idc
 .non_idr_mark:
     mov rdi, rbx
     mov esi, 1
     call bs_read_bits           ; adaptive_ref_pic_marking_mode_flag
     test eax, eax
-    jz .slice_qp
+    jz .cabac_idc
 .mmco_loop:
     cmp dword [rbx + H_BS_EOF], 0
     jne .fail
     mov rdi, rbx
     call bs_read_ue             ; memory_management_control_operation
     test eax, eax
-    jz .slice_qp
+    jz .cabac_idc
+    cmp eax, 1
+    je .mmco_1
     cmp eax, 5
     je .mmco_loop
     cmp eax, 3
     je .mmco_2ue
     cmp eax, 6
-    ja .slice_qp
+    ja .cabac_idc
     mov rdi, rbx
     call bs_read_ue
+    jmp .mmco_loop
+.mmco_1:
+    ; Record short-term picNum to mark unused in h264_dpb_store
+    mov rdi, rbx
+    call bs_read_ue             ; difference_of_pic_nums_minus1
+    inc eax
+    mov ecx, [rbx + H_LOG2_MAX_FNUM]
+    mov edx, 1
+    shl edx, cl                 ; MaxFrameNum
+    dec edx                     ; mask
+    mov ecx, [rbx + H_FRAME_NUM]
+    sub ecx, eax
+    and ecx, edx                ; target frame_num
+    mov eax, [rbx + H_MMCO_DEL_CNT]
+    cmp eax, 16
+    jae .mmco_loop
+    mov [rbx + H_MMCO_DEL_PIC + rax*4], ecx
+    inc dword [rbx + H_MMCO_DEL_CNT]
     jmp .mmco_loop
 .mmco_2ue:
     mov rdi, rbx
@@ -6282,6 +6880,19 @@ h264_decode_slice:
     mov rdi, rbx
     call bs_read_ue
     jmp .mmco_loop
+
+.cabac_idc:
+    cmp dword [rbx + H_ENTROPY_MODE], 0
+    je .slice_qp
+    cmp dword [rbx + H_SLICE_TYPE], 2
+    je .slice_qp
+    mov rdi, rbx
+    call bs_read_ue             ; cabac_init_idc (0..2)
+    cmp eax, 2
+    jbe .cidc_ok
+    mov eax, 2
+.cidc_ok:
+    mov [rbx + H_CABAC_INIT_IDC], eax
 
 .slice_qp:
     mov rdi, rbx
@@ -6326,8 +6937,12 @@ h264_decode_slice:
     jne .fail
 
     inc dword [rbx + H_SLICE_ID]
+    mov dword [rbx + H_LAST_QP_DELTA], 0
     mov r12d, [rbx + H_FIRST_MB] ; cur mb_idx
     mov r13d, [rbx + H_MB_COUNT]
+
+    cmp dword [rbx + H_ENTROPY_MODE], 0
+    jne .cabac_slice_loop
 
 .mb_loop:
     cmp r12d, r13d
@@ -6335,9 +6950,9 @@ h264_decode_slice:
     cmp dword [rbx + H_BS_EOF], 0
     jne .slice_done
 
-    ; P-slice: decode mb_skip_run
-    cmp dword [rbx + H_SLICE_TYPE], 0
-    jne .dec_i_mb
+    ; P/B-slice CAVLC: decode mb_skip_run
+    cmp dword [rbx + H_SLICE_TYPE], 2
+    je .dec_i_mb
 
     mov rdi, rbx
     call bs_read_ue             ; mb_skip_run
@@ -6351,7 +6966,13 @@ h264_decode_slice:
     mov esi, r12d
     call h264_setup_mb
     mov rdi, rbx
+    cmp dword [rbx + H_SLICE_TYPE], 1
+    je .cavlc_bskip
     call h264_decode_p_skip_mb
+    jmp .cavlc_skip_n
+.cavlc_bskip:
+    call h264_decode_b_skip_mb
+.cavlc_skip_n:
     inc r12d
     dec r14d
     jmp .skip_loop
@@ -6359,7 +6980,6 @@ h264_decode_slice:
 .after_skip:
     cmp r12d, r13d
     jae .slice_done
-    ; Check more_rbsp_data(): if bitpos >= datalen, slice ended right after skip_run!
     mov eax, [rbx + H_BS_BITPOS]
     cmp eax, [rbx + H_BS_DATALEN]
     jae .slice_done
@@ -6368,10 +6988,16 @@ h264_decode_slice:
     mov esi, r12d
     call h264_setup_mb
     mov rdi, rbx
-    call bs_read_ue             ; p_mb_type
+    call bs_read_ue             ; p_mb_type or b_mb_type
     mov rdi, rbx
     mov esi, eax
+    cmp dword [rbx + H_SLICE_TYPE], 1
+    je .cavlc_bmb
     call h264_decode_p_mb
+    jmp .cavlc_pb_chk
+.cavlc_bmb:
+    call h264_decode_b_mb
+.cavlc_pb_chk:
     test rax, rax
     jnz .fail
     inc r12d
@@ -6389,10 +7015,74 @@ h264_decode_slice:
     test rax, rax
     jnz .fail
     inc r12d
-    ; Check more_rbsp_data for multi-slice I-frames
     mov eax, [rbx + H_BS_BITPOS]
     cmp eax, [rbx + H_BS_DATALEN]
     jb .mb_loop
+    jmp .slice_done
+
+    ; --- CABAC Slice MB Loop (I, P, B) ---
+.cabac_slice_loop:
+    mov rdi, rbx
+    call cabac_init
+.cabac_mb_loop:
+    cmp r12d, r13d
+    jae .slice_done
+    mov rdi, rbx
+    mov esi, r12d
+    call h264_setup_mb
+
+    mov eax, [rbx + H_SLICE_TYPE]
+    cmp eax, 2
+    je .cab_i_mb
+
+    ; P or B slice: decode mb_skip_flag
+    mov rdi, rbx
+    call cabac_dec_mb_skip
+    test eax, eax
+    jz .cab_coded_pb
+
+    mov rdi, rbx
+    cmp dword [rbx + H_SLICE_TYPE], 1
+    je .cab_bskip
+    call h264_decode_p_skip_mb
+    jmp .cab_eos
+.cab_bskip:
+    call h264_decode_b_skip_mb
+    jmp .cab_eos
+
+.cab_coded_pb:
+    mov rdi, rbx
+    call cabac_dec_mb_type
+    test eax, eax
+    js .fail
+    mov rdi, rbx
+    mov esi, eax
+    cmp dword [rbx + H_SLICE_TYPE], 1
+    je .cab_b_mb
+    call h264_decode_p_mb
+    jmp .cab_chk_err
+.cab_b_mb:
+    call h264_decode_b_mb
+    jmp .cab_chk_err
+
+.cab_i_mb:
+    mov rdi, rbx
+    call cabac_dec_mb_type
+    test eax, eax
+    js .fail
+    mov rdi, rbx
+    mov esi, eax
+    call h264_decode_intra_mb
+.cab_chk_err:
+    test rax, rax
+    jnz .fail
+
+.cab_eos:
+    inc r12d
+    mov rdi, rbx
+    call cabac_dec_terminate    ; end_of_slice_flag
+    test eax, eax
+    jz .cabac_mb_loop
 
 .slice_done:
     mov dword [rbx + H_DECODED_SLICE], 1
@@ -6400,6 +7090,8 @@ h264_decode_slice:
     mov [rbx + H_LAST_REF_IDC], eax
     mov eax, [rbx + H_FRAME_NUM]
     mov [rbx + H_LAST_FRAME_NUM], eax
+    mov eax, [rbx + H_CUR_POC]
+    mov [rbx + H_LAST_POC], eax
     xor eax, eax
     jmp .out
 .fail:
@@ -6970,7 +7662,7 @@ h264_deblock_frame:
     mov eax, [rsp + 0]
     imul eax, [rbx + H_MB_W]
     add eax, [rsp + 4]
-    shl rax, 7
+    shl rax, MBI_SHIFT
     add rax, [rbx + H_MBINFO_PTR]
     mov [rsp + 8], rax          ; mbQ
 
@@ -7204,7 +7896,7 @@ h264_deblock_frame:
     cmp dword [rsp + 0], 0
     je .he_next
     mov eax, [rbx + H_MB_W]
-    shl rax, 7
+    shl rax, MBI_SHIFT
     sub r14, rax                ; top MB
     cmp dword [rbx + H_DEBLOCK_IDC], 2
     jne .he_qp
@@ -7436,7 +8128,7 @@ h264_dpb_store:
 
     ; On IDR, clear all existing DPB slots
     cmp dword [rbx + H_IDR_FLAG], 0
-    je .find_slot
+    je .apply_mmco
     xor ecx, ecx
 .clr_idr:
     cmp ecx, [rbx + H_DPB_COUNT]
@@ -7445,6 +8137,30 @@ h264_dpb_store:
     mov dword [rbx + H_DPB_SLOTS + rax + DPB_USED], 0
     inc ecx
     jmp .clr_idr
+
+.apply_mmco:
+    ; Mark any short-term ref frames deleted by MMCO=1 as unused
+    xor edx, edx
+.mm_del_l:
+    cmp edx, [rbx + H_MMCO_DEL_CNT]
+    jae .find_slot
+    mov r9d, [rbx + H_MMCO_DEL_PIC + rdx*4]
+    xor ecx, ecx
+.mm_scan:
+    cmp ecx, [rbx + H_DPB_COUNT]
+    jae .mm_del_n
+    imul rax, rcx, DPB_SLOT_SIZE
+    cmp dword [rbx + H_DPB_SLOTS + rax + DPB_USED], 0
+    je .mm_sn
+    cmp [rbx + H_DPB_SLOTS + rax + DPB_FRAME_NUM], r9d
+    jne .mm_sn
+    mov dword [rbx + H_DPB_SLOTS + rax + DPB_USED], 0
+.mm_sn:
+    inc ecx
+    jmp .mm_scan
+.mm_del_n:
+    inc edx
+    jmp .mm_del_l
 
 .find_slot:
     ; Count used slots and locate either a free slot or the oldest slot
@@ -7499,7 +8215,63 @@ h264_dpb_store:
     inc dword [rbx + H_FRAME_AGE]
     mov ecx, [rbx + H_FRAME_AGE]
     mov [rbx + H_DPB_SLOTS + rax + DPB_AGE], ecx
+    mov ecx, [rbx + H_LAST_POC]
+    mov [rbx + H_DPB_SLOTS + rax + DPB_POC], ecx
 
+    ; Save colocated zero-MV mask for this DPB slot r8d (for B-slice Spatial Direct!)
+    mov r9, [rbx + H_COL_ZERO_PTR]
+    test r9, r9
+    jz .swap_cur
+    mov eax, [rbx + H_MB_COUNT]
+    imul rcx, r8, 2
+    imul rcx, rax
+    add r9, rcx                 ; dst u16[mb_count]
+    mov r10, [rbx + H_MBINFO_PTR]
+    xor ecx, ecx                ; mb_idx = 0..mb_count-1
+.cz_mb:
+    cmp ecx, [rbx + H_MB_COUNT]
+    jae .swap_cur
+    xor r11d, r11d              ; 16-bit mask
+    cmp byte [r10 + MBI_IS_INTRA], 0
+    jne .cz_st
+    push rcx
+    xor ecx, ecx                ; blk = 0..15
+.cz_b:
+    cmp ecx, 16
+    jae .cz_bdone
+    movsx eax, byte [r10 + MBI_REF + rcx]
+    test eax, eax
+    js .cz_try1
+    jnz .cz_bn
+    mov eax, [r10 + MBI_MV + rcx*4]
+    jmp .cz_chk_mv
+.cz_try1:
+    movsx eax, byte [r10 + MBI_REF1 + rcx]
+    test eax, eax
+    jnz .cz_bn
+    mov eax, [r10 + MBI_MV1 + rcx*4]
+.cz_chk_mv:
+    movsx edi, ax               ; mvx
+    inc edi
+    cmp edi, 2                  ; |mvx| <= 1 iff (mvx+1) <= 2 unsigned!
+    ja .cz_bn
+    sar eax, 16                 ; mvy
+    inc eax
+    cmp eax, 2
+    ja .cz_bn
+    bts r11d, ecx
+.cz_bn:
+    inc ecx
+    jmp .cz_b
+.cz_bdone:
+    pop rcx
+.cz_st:
+    mov [r9 + rcx*2], r11w
+    add r10, MBI_SIZE
+    inc ecx
+    jmp .cz_mb
+
+.swap_cur:
     ; Set new current frame buffer to the swapped-out DPB buffer
     mov [rbx + H_CUR_Y], rdx
     mov rcx, rdx
@@ -8121,3 +8893,3416 @@ h264_decode_annexb:
     pop r12
     pop rbx
     ret
+
+
+; ============================================================================
+; H.264 Main Profile CABAC Arithmetic Engine (ITU-T H.264 Section 9.3)
+; ============================================================================
+
+; Internal: cabac_init(rdi=ctx)
+cabac_init:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+
+    ; Select init table: cabac_init_I if I-slice, else cabac_init_PB[cabac_init_idc]
+    cmp dword [rbx + H_SLICE_TYPE], 2
+    jne .use_pb
+    lea r12, [rel cabac_init_I]
+    jmp .init_ctx
+.use_pb:
+    mov eax, [rbx + H_CABAC_INIT_IDC]
+    imul eax, 265 * 2
+    lea r12, [rel cabac_init_PB0]
+    add r12, rax
+
+.init_ctx:
+    mov r13d, [rbx + H_SLICE_QP]
+    xor ecx, ecx
+.ci_loop:
+    cmp ecx, 276
+    jae .init_engine
+    ; I-slice uses 0..10 and 60..275; P/B-slice uses 11..275
+    mov rdx, rcx
+    cmp dword [rbx + H_SLICE_TYPE], 2
+    jne .ci_pb_idx
+    cmp ecx, 11
+    jb .ci_rd
+    cmp ecx, 60
+    jb .ci_next
+    sub rdx, 49
+    jmp .ci_rd
+.ci_pb_idx:
+    cmp ecx, 11
+    jb .ci_next
+    sub rdx, 11
+.ci_rd:
+    movsx eax, byte [r12 + rdx*2]       ; m
+    imul eax, r13d
+    sar eax, 4
+    movsx edx, byte [r12 + rdx*2 + 1]   ; n
+    add eax, edx
+    cmp eax, 1
+    jge .ci_lo
+    mov eax, 1
+.ci_lo:
+    cmp eax, 126
+    jle .ci_hi
+    mov eax, 126
+.ci_hi:
+    cmp eax, 63
+    jg .ci_mps1
+    mov edx, 63
+    sub edx, eax
+    shl edx, 1                  ; (pState << 1) | 0
+    jmp .ci_st
+.ci_mps1:
+    lea edx, [eax - 64]
+    shl edx, 1
+    or edx, 1                   ; (pState << 1) | 1
+.ci_st:
+    mov [rbx + H_CABAC_CTX + rcx], dl
+.ci_next:
+    inc ecx
+    jmp .ci_loop
+
+.init_engine:
+    ; Byte-align bitstream (skip cabac_alignment_one_bit)
+    mov eax, [rbx + H_BS_BITPOS]
+    add eax, 7
+    and eax, ~7
+    mov [rbx + H_BS_BITPOS], eax
+    mov dword [rbx + H_CABAC_RANGE], 510
+    mov rdi, rbx
+    mov esi, 9
+    call bs_read_bits
+    mov [rbx + H_CABAC_OFFSET], eax
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; Internal: cabac_read_bit(rdi=ctx) -> eax (0/1, fast inline-friendly)
+cabac_read_bit:
+    mov ecx, [rdi + H_BS_BITPOS]
+    cmp ecx, [rdi + H_BS_BITLEN]
+    jae .eof
+    lea eax, [ecx + 1]
+    mov [rdi + H_BS_BITPOS], eax
+    mov r8, [rdi + H_BS_BUF]
+    mov eax, ecx
+    shr eax, 3
+    and ecx, 7
+    movzx eax, byte [r8 + rax]
+    mov edx, 7
+    sub edx, ecx
+    mov ecx, edx
+    shr eax, cl
+    and eax, 1
+    ret
+.eof:
+    mov dword [rdi + H_BS_EOF], 1
+    xor eax, eax
+    ret
+
+; Internal: cabac_dec_bin(rdi=ctx, esi=ctxIdx) -> eax (0/1)
+cabac_dec_bin:
+    movzx r9d, byte [rdi + H_CABAC_CTX + rsi]
+    mov r10d, r9d
+    shr r10d, 1                 ; pState (0..63)
+    and r9d, 1                  ; valMPS (0/1)
+
+    mov eax, [rdi + H_CABAC_RANGE]
+    mov ecx, eax
+    shr ecx, 6
+    and ecx, 3                  ; qRangeIdx
+    mov edx, r10d
+    shl edx, 2
+    or edx, ecx
+    lea r11, [rel cabac_lps_range]
+    movzx r11d, byte [r11 + rdx] ; codIRangeLPS
+
+    sub eax, r11d               ; codIRange -= codIRangeLPS
+    mov edx, [rdi + H_CABAC_OFFSET]
+    cmp edx, eax
+    jae .lps
+
+    ; MPS
+    mov [rdi + H_CABAC_RANGE], eax
+    cmp r10d, 62
+    jae .mps_st
+    inc r10d
+.mps_st:
+    shl r10d, 1
+    or r10d, r9d
+    mov [rdi + H_CABAC_CTX + rsi], r10b
+    mov r11d, r9d               ; binVal = valMPS
+    jmp .renorm
+
+.lps:
+    sub edx, eax
+    mov [rdi + H_CABAC_OFFSET], edx
+    mov [rdi + H_CABAC_RANGE], r11d
+    mov r11d, r9d
+    xor r11d, 1                 ; binVal = !valMPS
+    test r10d, r10d
+    jnz .lps_tr
+    xor r9d, 1                  ; flip valMPS when pState == 0
+.lps_tr:
+    lea r8, [rel cabac_trans_lps]
+    movzx r10d, byte [r8 + r10]
+    shl r10d, 1
+    or r10d, r9d
+    mov [rdi + H_CABAC_CTX + rsi], r10b
+
+.renorm:
+    cmp dword [rdi + H_CABAC_RANGE], 256
+    jae .done
+    shl dword [rdi + H_CABAC_RANGE], 1
+    shl dword [rdi + H_CABAC_OFFSET], 1
+    push r11
+    call cabac_read_bit
+    pop r11
+    or [rdi + H_CABAC_OFFSET], eax
+    jmp .renorm
+.done:
+    mov eax, r11d
+    ret
+
+; Internal: cabac_dec_bypass(rdi=ctx) -> eax (0/1)
+cabac_dec_bypass:
+    shl dword [rdi + H_CABAC_OFFSET], 1
+    call cabac_read_bit
+    or eax, [rdi + H_CABAC_OFFSET]
+    mov ecx, [rdi + H_CABAC_RANGE]
+    cmp eax, ecx
+    jae .one
+    mov [rdi + H_CABAC_OFFSET], eax
+    xor eax, eax
+    ret
+.one:
+    sub eax, ecx
+    mov [rdi + H_CABAC_OFFSET], eax
+    mov eax, 1
+    ret
+
+; Internal: cabac_dec_terminate(rdi=ctx) -> eax (0/1)
+cabac_dec_terminate:
+    mov eax, [rdi + H_CABAC_RANGE]
+    sub eax, 2
+    cmp [rdi + H_CABAC_OFFSET], eax
+    jae .term
+    mov [rdi + H_CABAC_RANGE], eax
+    cmp eax, 256
+    jae .ret0
+    shl dword [rdi + H_CABAC_RANGE], 1
+    shl dword [rdi + H_CABAC_OFFSET], 1
+    call cabac_read_bit
+    or [rdi + H_CABAC_OFFSET], eax
+.ret0:
+    xor eax, eax
+    ret
+.term:
+    mov eax, 1
+    ret
+
+; ============================================================================
+; CABAC Syntax Element Decoders (mb_skip, mb_type, sub_mb_type, ref, mvd, cbp)
+; ============================================================================
+
+; Internal: cabac_dec_mb_skip(rdi=ctx) -> eax (0/1)
+cabac_dec_mb_skip:
+    mov r8, [rdi + H_CUR_MB_PTR]
+    mov r9d, [rdi + H_MB_AVAIL]
+    xor esi, esi
+    test r9d, 1
+    jz .chk_t
+    cmp byte [r8 - MBI_SIZE + MBI_IS_SKIP], 0
+    jne .chk_t
+    inc esi
+.chk_t:
+    test r9d, 2
+    jz .go
+    mov eax, [rdi + H_MB_W]
+    shl rax, MBI_SHIFT
+    mov r10, r8
+    sub r10, rax
+    cmp byte [r10 + MBI_IS_SKIP], 0
+    jne .go
+    inc esi
+.go:
+    add esi, 11
+    cmp dword [rdi + H_SLICE_TYPE], 1
+    jne .call_b
+    add esi, 13                 ; B-slice base = 24
+.call_b:
+    jmp cabac_dec_bin
+
+; Internal: cabac_dec_intra_suffix(rdi=ctx, esi=ctx_base, edx=is_islice) -> eax (0..25)
+cabac_dec_intra_suffix:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rbx, rdi
+    mov r12d, esi               ; ctx_base (3, 17, or 32)
+    mov r13d, edx               ; is_islice (1 or 0)
+
+    test r13d, r13d
+    jz .pb_b0
+    ; I-slice: ctx = condA + condB where condX = (X avail && X.type != 0 [I_4x4])
+    mov r8, [rbx + H_CUR_MB_PTR]
+    mov r9d, [rbx + H_MB_AVAIL]
+    xor ecx, ecx
+    test r9d, 1
+    jz .i_t
+    cmp byte [r8 - MBI_SIZE + MBI_TYPE], 0
+    je .i_t
+    inc ecx
+.i_t:
+    test r9d, 2
+    jz .i_b0
+    mov eax, [rbx + H_MB_W]
+    shl rax, MBI_SHIFT
+    mov r10, r8
+    sub r10, rax
+    cmp byte [r10 + MBI_TYPE], 0
+    je .i_b0
+    inc ecx
+.i_b0:
+    lea esi, [r12d + ecx]
+    mov rdi, rbx
+    call cabac_dec_bin
+    test eax, eax
+    jz .ret_i4
+    add r12d, 2
+    jmp .chk_pcm
+.pb_b0:
+    mov rdi, rbx
+    mov esi, r12d
+    call cabac_dec_bin
+    test eax, eax
+    jz .ret_i4
+
+.chk_pcm:
+    mov rdi, rbx
+    call cabac_dec_terminate
+    test eax, eax
+    jnz .ret_pcm
+
+    ; I_16x16: 1 + 12*cbp_l + 4*cbp_c + pred_mode
+    mov r14d, 1
+    mov rdi, rbx
+    lea esi, [r12d + 1]
+    call cabac_dec_bin
+    test eax, eax
+    jz .i16_c
+    add r14d, 12
+.i16_c:
+    mov rdi, rbx
+    lea esi, [r12d + 2]
+    call cabac_dec_bin
+    test eax, eax
+    jz .i16_p
+    add r14d, 4
+    mov rdi, rbx
+    lea esi, [r12d + 2]
+    add esi, r13d               ; +3 for I-slice, +2 for P/B
+    call cabac_dec_bin
+    shl eax, 2
+    add r14d, eax
+.i16_p:
+    mov rdi, rbx
+    lea esi, [r12d + 3]
+    add esi, r13d               ; +4 for I-slice, +3 for P/B
+    call cabac_dec_bin
+    shl eax, 1
+    add r14d, eax
+    mov rdi, rbx
+    lea esi, [r12d + 3]
+    lea esi, [esi + r13d*2]     ; +5 for I-slice, +3 for P/B
+    call cabac_dec_bin
+    add eax, r14d
+    jmp .done
+
+.ret_i4:
+    xor eax, eax
+    jmp .done
+.ret_pcm:
+    mov eax, 25
+.done:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; Internal: cabac_dec_mb_type(rdi=ctx) -> eax (mb_type for current slice type)
+cabac_dec_mb_type:
+    push rbx
+    push r12
+    mov rbx, rdi
+    mov eax, [rbx + H_SLICE_TYPE]
+    cmp eax, 2
+    je .t_i
+    cmp eax, 1
+    je .t_b
+
+    ; --- P-slice ---
+    mov rdi, rbx
+    mov esi, 14
+    call cabac_dec_bin
+    test eax, eax
+    jnz .p_intra
+    mov rdi, rbx
+    mov esi, 15
+    call cabac_dec_bin
+    test eax, eax
+    jnz .p_168
+    mov rdi, rbx
+    mov esi, 16
+    call cabac_dec_bin
+    ; 0 -> P_L0_16x16 (0), 1 -> P_8x8 (3)
+    imul eax, 3
+    jmp .done
+.p_168:
+    mov rdi, rbx
+    mov esi, 17
+    call cabac_dec_bin
+    ; 0 -> P_8x16 (2), 1 -> P_16x8 (1)
+    mov ecx, 2
+    sub ecx, eax
+    mov eax, ecx
+    jmp .done
+.p_intra:
+    mov rdi, rbx
+    mov esi, 17
+    xor edx, edx
+    call cabac_dec_intra_suffix
+    add eax, 5
+    jmp .done
+
+    ; --- I-slice ---
+.t_i:
+    mov rdi, rbx
+    mov esi, 3
+    mov edx, 1
+    call cabac_dec_intra_suffix
+    jmp .done
+
+    ; --- B-slice ---
+.t_b:
+    mov r8, [rbx + H_CUR_MB_PTR]
+    mov r9d, [rbx + H_MB_AVAIL]
+    xor ecx, ecx
+    test r9d, 1
+    jz .b_t
+    cmp byte [r8 - MBI_SIZE + MBI_IS_DIRECT], 0
+    jne .b_t
+    inc ecx
+.b_t:
+    test r9d, 2
+    jz .b_b0
+    mov eax, [rbx + H_MB_W]
+    shl rax, MBI_SHIFT
+    mov r10, r8
+    sub r10, rax
+    cmp byte [r10 + MBI_IS_DIRECT], 0
+    jne .b_b0
+    inc ecx
+.b_b0:
+    mov rdi, rbx
+    lea esi, [ecx + 27]
+    call cabac_dec_bin
+    test eax, eax
+    jz .b_direct
+    mov rdi, rbx
+    mov esi, 30
+    call cabac_dec_bin
+    test eax, eax
+    jnz .b_gt2
+    mov rdi, rbx
+    mov esi, 32
+    call cabac_dec_bin
+    inc eax                     ; 1 or 2
+    jmp .done
+.b_gt2:
+    mov rdi, rbx
+    mov esi, 31
+    call cabac_dec_bin
+    shl eax, 3
+    mov r12d, eax
+    mov rdi, rbx
+    mov esi, 32
+    call cabac_dec_bin
+    shl eax, 2
+    or r12d, eax
+    mov rdi, rbx
+    mov esi, 32
+    call cabac_dec_bin
+    shl eax, 1
+    or r12d, eax
+    mov rdi, rbx
+    mov esi, 32
+    call cabac_dec_bin
+    or r12d, eax
+    cmp r12d, 8
+    jb .b_3_10
+    cmp r12d, 13
+    je .b_intra
+    cmp r12d, 14
+    je .b_11
+    cmp r12d, 15
+    je .b_22
+    ; 8..12 -> (bits<<1) + bin(32) - 4  (gives 12..21)
+    mov rdi, rbx
+    mov esi, 32
+    call cabac_dec_bin
+    lea eax, [r12d*2 + eax - 4]
+    jmp .done
+.b_3_10:
+    lea eax, [r12d + 3]
+    jmp .done
+.b_11:
+    mov eax, 11
+    jmp .done
+.b_22:
+    mov eax, 22
+    jmp .done
+.b_intra:
+    mov rdi, rbx
+    mov esi, 32
+    xor edx, edx
+    call cabac_dec_intra_suffix
+    add eax, 23
+    jmp .done
+.b_direct:
+    xor eax, eax
+.done:
+    pop r12
+    pop rbx
+    ret
+
+; Internal: cabac_dec_p_sub_mb_type(rdi=ctx) -> eax (0..3)
+cabac_dec_p_sub_mb_type:
+    push rbx
+    mov rbx, rdi
+    mov esi, 21
+    call cabac_dec_bin
+    test eax, eax
+    jnz .r0
+    mov rdi, rbx
+    mov esi, 22
+    call cabac_dec_bin
+    test eax, eax
+    jz .r1
+    mov rdi, rbx
+    mov esi, 23
+    call cabac_dec_bin
+    ; 1 -> 2 (4x8), 0 -> 3 (4x4)
+    mov ecx, 3
+    sub ecx, eax
+    mov eax, ecx
+    pop rbx
+    ret
+.r0:
+    xor eax, eax
+    pop rbx
+    ret
+.r1:
+    mov eax, 1
+    pop rbx
+    ret
+
+; Internal: cabac_dec_b_sub_mb_type(rdi=ctx) -> eax (0..12)
+cabac_dec_b_sub_mb_type:
+    push rbx
+    push r12
+    mov rbx, rdi
+    mov esi, 36
+    call cabac_dec_bin
+    test eax, eax
+    jz .r0
+    mov rdi, rbx
+    mov esi, 37
+    call cabac_dec_bin
+    test eax, eax
+    jnz .ge3
+    mov rdi, rbx
+    mov esi, 39
+    call cabac_dec_bin
+    inc eax                     ; 1 or 2
+    jmp .done
+.ge3:
+    mov r12d, 3
+    mov rdi, rbx
+    mov esi, 38
+    call cabac_dec_bin
+    test eax, eax
+    jz .last2
+    mov rdi, rbx
+    mov esi, 39
+    call cabac_dec_bin
+    test eax, eax
+    jz .add4
+    mov rdi, rbx
+    mov esi, 39
+    call cabac_dec_bin
+    add eax, 11                 ; 11 or 12
+    jmp .done
+.add4:
+    add r12d, 4
+.last2:
+    mov rdi, rbx
+    mov esi, 39
+    call cabac_dec_bin
+    shl eax, 1
+    add r12d, eax
+    mov rdi, rbx
+    mov esi, 39
+    call cabac_dec_bin
+    add eax, r12d
+    jmp .done
+.r0:
+    xor eax, eax
+.done:
+    pop r12
+    pop rbx
+    ret
+
+; Internal: cabac_dec_i4_mode(rdi=ctx, esi=pred_mode) -> eax (0..8)
+cabac_dec_i4_mode:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov r12d, esi
+    mov esi, 68
+    call cabac_dec_bin
+    test eax, eax
+    jnz .use_pred
+    mov rdi, rbx
+    mov esi, 69
+    call cabac_dec_bin
+    mov r13d, eax
+    mov rdi, rbx
+    mov esi, 69
+    call cabac_dec_bin
+    shl eax, 1
+    or r13d, eax
+    mov rdi, rbx
+    mov esi, 69
+    call cabac_dec_bin
+    shl eax, 2
+    or r13d, eax
+    cmp r13d, r12d
+    jl .ret_m
+    inc r13d
+.ret_m:
+    mov eax, r13d
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.use_pred:
+    mov eax, r12d
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; Internal: cabac_dec_qp_delta(rdi=ctx) -> eax (signed delta)
+cabac_dec_qp_delta:
+    push rbx
+    push r12
+    mov rbx, rdi
+    mov esi, [rbx + H_LAST_QP_DELTA]
+    add esi, 60
+    call cabac_dec_bin
+    test eax, eax
+    jz .ret0
+    mov r12d, 1
+    mov rdi, rbx
+    mov esi, 62
+    call cabac_dec_bin
+    test eax, eax
+    jz .map
+    inc r12d
+.l2:
+    cmp r12d, 104
+    jae .map
+    mov rdi, rbx
+    mov esi, 63
+    call cabac_dec_bin
+    test eax, eax
+    jz .map
+    inc r12d
+    jmp .l2
+.map:
+    ; codeNum -> signed: odd -> (c+1)>>1, even -> -(c>>1)
+    test r12d, 1
+    jz .even
+    lea eax, [r12d + 1]
+    shr eax, 1
+    pop r12
+    pop rbx
+    ret
+.even:
+    mov eax, r12d
+    shr eax, 1
+    neg eax
+    pop r12
+    pop rbx
+    ret
+.ret0:
+    xor eax, eax
+    pop r12
+    pop rbx
+    ret
+
+; Internal: h264_read_chroma_mode(rdi=ctx) -> eax (0..3)
+h264_read_chroma_mode:
+    cmp dword [rdi + H_ENTROPY_MODE], 0
+    je bs_read_ue
+    push rbx
+    mov rbx, rdi
+    mov r8, [rbx + H_CUR_MB_PTR]
+    mov r9d, [rbx + H_MB_AVAIL]
+    xor esi, esi
+    test r9d, 1
+    jz .chk_t
+    cmp byte [r8 - MBI_SIZE + MBI_CHROMA_MODE], 0
+    je .chk_t
+    inc esi
+.chk_t:
+    test r9d, 2
+    jz .b0
+    mov eax, [rbx + H_MB_W]
+    shl rax, MBI_SHIFT
+    mov r10, r8
+    sub r10, rax
+    cmp byte [r10 + MBI_CHROMA_MODE], 0
+    je .b0
+    inc esi
+.b0:
+    add esi, 64
+    mov rdi, rbx
+    call cabac_dec_bin
+    test eax, eax
+    jz .r0
+    mov rdi, rbx
+    mov esi, 67
+    call cabac_dec_bin
+    test eax, eax
+    jz .r1
+    mov rdi, rbx
+    mov esi, 67
+    call cabac_dec_bin
+    add eax, 2
+    pop rbx
+    ret
+.r0:
+    xor eax, eax
+    pop rbx
+    ret
+.r1:
+    mov eax, 1
+    pop rbx
+    ret
+
+; Internal: h264_read_cbp(rdi=ctx, esi=is_intra) -> eax ((cbp_c << 4) | cbp_l, or -1)
+h264_read_cbp:
+    cmp dword [rdi + H_ENTROPY_MODE], 0
+    jne .cabac
+    push rsi
+    call bs_read_ue
+    pop rsi
+    cmp eax, 47
+    ja .err
+    lea r8, [rel h264_cbp_inter]
+    test esi, esi
+    jz .lk
+    lea r8, [rel h264_cbp_intra]
+.lk:
+    movzx eax, byte [r8 + rax]
+    ret
+.err:
+    mov eax, -1
+    ret
+
+.cabac:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rbx, rdi
+    mov r12, [rbx + H_CUR_MB_PTR]
+    mov eax, [rbx + H_MB_W]
+    shl rax, MBI_SHIFT
+    mov r13, r12
+    sub r13, rax                ; top MB ptr
+    xor r14d, r14d              ; cbp_luma = 0
+
+    ; 4 luma 8x8 bits q = 0..3
+    xor ecx, ecx
+.cl_loop:
+    cmp ecx, 4
+    jae .cbp_chroma
+    xor esi, esi                ; ctxInc = 0
+    ; Left 8x8 neighbor
+    test ecx, 1
+    jnz .la_in
+    test dword [rbx + H_MB_AVAIL], 1
+    jz .chk_lb
+    movzx edx, byte [r12 - MBI_SIZE + MBI_CBP_L]
+    lea eax, [ecx + 1]          ; right col of left MB: q=0->1, q=2->3
+    bt edx, eax
+    jc .chk_lb
+    or esi, 1
+    jmp .chk_lb
+.la_in:
+    lea eax, [ecx - 1]
+    bt r14d, eax
+    jc .chk_lb
+    or esi, 1
+.chk_lb:
+    ; Top 8x8 neighbor
+    test ecx, 2
+    jnz .lb_in
+    test dword [rbx + H_MB_AVAIL], 2
+    jz .dec_lbit
+    movzx edx, byte [r13 + MBI_CBP_L]
+    lea eax, [ecx + 2]          ; bottom row of top MB: q=0->2, q=1->3
+    bt edx, eax
+    jc .dec_lbit
+    or esi, 2
+    jmp .dec_lbit
+.lb_in:
+    lea eax, [ecx - 2]
+    bt r14d, eax
+    jc .dec_lbit
+    or esi, 2
+.dec_lbit:
+    push rcx
+    add esi, 73
+    mov rdi, rbx
+    call cabac_dec_bin
+    pop rcx
+    test eax, eax
+    jz .cl_next
+    bts r14d, ecx
+.cl_next:
+    inc ecx
+    jmp .cl_loop
+
+.cbp_chroma:
+    ; Chroma bin 0 (ctx 77..80): condX = (X avail && X.cbp_c != 0)
+    xor esi, esi
+    test dword [rbx + H_MB_AVAIL], 1
+    jz .cc0_t
+    cmp byte [r12 - MBI_SIZE + MBI_CBP_C], 0
+    je .cc0_t
+    or esi, 1
+.cc0_t:
+    test dword [rbx + H_MB_AVAIL], 2
+    jz .cc0_go
+    cmp byte [r13 + MBI_CBP_C], 0
+    je .cc0_go
+    or esi, 2
+.cc0_go:
+    add esi, 77
+    mov rdi, rbx
+    call cabac_dec_bin
+    test eax, eax
+    jz .ret_cbp                 ; cbp_c == 0
+
+    ; Chroma bin 1 (ctx 81..84): condX = (X avail && X.cbp_c == 2)
+    xor esi, esi
+    test dword [rbx + H_MB_AVAIL], 1
+    jz .cc1_t
+    cmp byte [r12 - MBI_SIZE + MBI_CBP_C], 2
+    jne .cc1_t
+    or esi, 1
+.cc1_t:
+    test dword [rbx + H_MB_AVAIL], 2
+    jz .cc1_go
+    cmp byte [r13 + MBI_CBP_C], 2
+    jne .cc1_go
+    or esi, 2
+.cc1_go:
+    add esi, 81
+    mov rdi, rbx
+    call cabac_dec_bin
+    inc eax                     ; 1 or 2
+    shl eax, 4
+    or r14d, eax
+.ret_cbp:
+    mov eax, r14d
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; Internal: h264_fill_part_ref(rdi=ctx, esi=bx, edx=by, ecx=bw, r8d=bh, r9d=ref)
+; Writes ref into MBI_REF (or MBI_REF1) without setting H_MB_DECMASK (for CABAC ref_idx ctx).
+h264_fill_part_ref:
+    mov r10, [rdi + H_CUR_MB_PTR]
+    add r10, MBI_REF
+    cmp dword [rdi + H_CUR_MV_LIST], 0
+    je .go
+    add r10, MBI_REF1 - MBI_REF
+.go:
+    xor r11d, r11d
+.fy:
+    cmp r11d, r8d
+    jae .done
+    push rcx
+    xor eax, eax
+.fx:
+    cmp eax, ecx
+    jae .fyn
+    push rax
+    lea eax, [edx + r11d]
+    shl eax, 2
+    add eax, esi
+    add eax, [rsp]
+    mov [r10 + rax], r9b
+    pop rax
+    inc eax
+    jmp .fx
+.fyn:
+    pop rcx
+    inc r11d
+    jmp .fy
+.done:
+    ret
+
+; Internal: h264_read_ref_idx(rdi=ctx, esi=bx, edx=by, ecx=max_ref) -> eax (0..max_ref)
+h264_read_ref_idx:
+    cmp dword [rdi + H_ENTROPY_MODE], 0
+    jne .cabac
+    mov esi, ecx
+    jmp bs_read_te
+.cabac:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov r12d, ecx               ; max_ref
+    mov r8, [rbx + H_CUR_MB_PTR]
+    mov r9d, [rbx + H_MB_AVAIL]
+    mov r10d, MBI_REF
+    cmp dword [rbx + H_CUR_MV_LIST], 0
+    je .r_l0
+    mov r10d, MBI_REF1
+.r_l0:
+    xor r13d, r13d              ; ctxInc = 0
+    ; Left neighbor A: (bx-1, by)
+    test esi, esi
+    jnz .ra_in
+    test r9d, 1
+    jz .chk_rb
+    lea r11, [r8 - MBI_SIZE]
+    mov eax, edx
+    shl eax, 2
+    add eax, 3
+    ; Check not B_Direct/B_Skip in B-slice!
+    cmp byte [r11 + MBI_IS_DIRECT], 0
+    jne .chk_rb
+    mov ecx, edx
+    and ecx, 2
+    or ecx, 1                   ; 8x8 quadrant (1 or 3)
+    bt dword [r11 + MBI_DIRECT_8X8], ecx
+    jc .chk_rb
+    add r11, r10
+    cmp byte [r11 + rax], 0
+    jle .chk_rb
+    or r13d, 1
+    jmp .chk_rb
+.ra_in:
+    mov eax, edx
+    shl eax, 2
+    lea eax, [eax + esi - 1]
+    mov ecx, edx
+    and ecx, 2
+    mov r11d, esi
+    dec r11d
+    shr r11d, 1
+    or ecx, r11d
+    bt dword [r8 + MBI_DIRECT_8X8], ecx
+    jc .chk_rb
+    lea r11, [r8 + r10]
+    cmp byte [r11 + rax], 0
+    jle .chk_rb
+    or r13d, 1
+.chk_rb:
+    ; Top neighbor B: (bx, by-1)
+    test edx, edx
+    jnz .rb_in
+    test r9d, 2
+    jz .dec_u
+    mov eax, [rbx + H_MB_W]
+    shl rax, MBI_SHIFT
+    mov r11, r8
+    sub r11, rax
+    cmp byte [r11 + MBI_IS_DIRECT], 0
+    jne .dec_u
+    mov ecx, esi
+    shr ecx, 1
+    or ecx, 2                   ; 8x8 quadrant (2 or 3)
+    bt dword [r11 + MBI_DIRECT_8X8], ecx
+    jc .dec_u
+    add r11, r10
+    cmp byte [r11 + 12 + rsi], 0
+    jle .dec_u
+    or r13d, 2
+    jmp .dec_u
+.rb_in:
+    lea eax, [edx - 1]
+    shl eax, 2
+    add eax, esi
+    lea ecx, [edx - 1]
+    and ecx, 2
+    mov r11d, esi
+    shr r11d, 1
+    or ecx, r11d
+    bt dword [r8 + MBI_DIRECT_8X8], ecx
+    jc .dec_u
+    lea r11, [r8 + r10]
+    cmp byte [r11 + rax], 0
+    jle .dec_u
+    or r13d, 2
+
+.dec_u:
+    xor edx, edx                ; ref = 0
+    mov rdi, rbx
+    lea esi, [r13d + 54]
+    push rdx
+    call cabac_dec_bin
+    pop rdx
+    test eax, eax
+    jz .done
+    inc edx
+    mov rdi, rbx
+    mov esi, 58
+    push rdx
+    call cabac_dec_bin
+    pop rdx
+    test eax, eax
+    jz .done
+    inc edx
+.u_loop:
+    cmp edx, 15
+    jae .done
+    mov rdi, rbx
+    mov esi, 59
+    push rdx
+    call cabac_dec_bin
+    pop rdx
+    test eax, eax
+    jz .done
+    inc edx
+    jmp .u_loop
+.done:
+    cmp edx, r12d
+    jbe .ok
+    mov edx, r12d
+.ok:
+    mov eax, edx
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; Internal: cabac_dec_mvd_comp(rdi=ctx, esi=ctx_base [40 or 47], edx=amvd)
+; -> eax = signed mvd, edx = clamped |mvd| (0..64)
+cabac_dec_mvd_comp:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov rbx, rdi
+    mov r12d, esi               ; ctx_base
+    xor ecx, ecx
+    cmp edx, 3
+    jl .c0
+    inc ecx
+    cmp edx, 32
+    jle .c0
+    inc ecx
+.c0:
+    mov rdi, rbx
+    lea esi, [r12d + ecx]
+    call cabac_dec_bin
+    test eax, eax
+    jz .ret0
+
+    mov r13d, 1                 ; mvd = 1
+    lea r14d, [r12d + 3]        ; ctx = base + 3
+.pref:
+    cmp r13d, 9
+    jae .eg3
+    mov rdi, rbx
+    mov esi, r14d
+    call cabac_dec_bin
+    test eax, eax
+    jz .sign
+    cmp r13d, 4
+    jae .p_noinc
+    inc r14d
+.p_noinc:
+    inc r13d
+    jmp .pref
+
+.eg3:
+    ; UEG3 bypass suffix
+    mov r14d, 3                 ; k = 3
+.eg_ones:
+    cmp r14d, 20
+    jae .eg_rem
+    mov rdi, rbx
+    call cabac_dec_bypass
+    test eax, eax
+    jz .eg_rem
+    mov eax, 1
+    mov ecx, r14d
+    shl eax, cl
+    add r13d, eax
+    inc r14d
+    jmp .eg_ones
+.eg_rem:
+    test r14d, r14d
+    jz .sign
+    dec r14d
+    mov rdi, rbx
+    call cabac_dec_bypass
+    mov ecx, r14d
+    shl eax, cl
+    add r13d, eax
+    jmp .eg_rem
+
+.sign:
+    mov r14d, r13d              ; abs_mvd
+    cmp r14d, 64
+    jbe .s_go
+    mov r14d, 64
+.s_go:
+    mov rdi, rbx
+    call cabac_dec_bypass
+    test eax, eax
+    jz .pos
+    neg r13d
+.pos:
+    mov eax, r13d
+    mov edx, r14d
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.ret0:
+    xor eax, eax
+    xor edx, edx
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; Internal: h264_read_mvd_part(rdi=ctx, esi=bx, edx=by, ecx=bw, r8d=bh, r9d=packed_mvp)
+; -> eax = packed mv (lo16=mvx, hi16=mvy); stores abs mvd in MBI_MVD0/1 for CABAC!
+h264_read_mvd_part:
+    cmp dword [rdi + H_ENTROPY_MODE], 0
+    jne .cabac
+    mov esi, r9d
+    jmp h264_read_add_mvd
+
+.cabac:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 24
+    ; [rsp+0]=bx, [rsp+4]=by, [rsp+8]=bw, [rsp+12]=bh, [rsp+16]=mvp, [rsp+20]=mvd_off
+    mov rbx, rdi
+    mov [rsp + 0], esi
+    mov [rsp + 4], edx
+    mov [rsp + 8], ecx
+    mov [rsp + 12], r8d
+    mov [rsp + 16], r9d
+
+    mov r10d, MBI_MVD0
+    cmp dword [rbx + H_CUR_MV_LIST], 0
+    je .mo_ok
+    mov r10d, MBI_MVD1
+.mo_ok:
+    mov [rsp + 20], r10d
+    mov r12, [rbx + H_CUR_MB_PTR]
+    mov r13d, [rbx + H_MB_AVAIL]
+
+    ; Fetch neighbor A (bx-1, by) and neighbor B (bx, by-1) packed abs_mvd words
+    xor r14d, r14d              ; mvdA (lo8=ax, hi8=ay)
+    test esi, esi
+    jnz .ma_in
+    test r13d, 1
+    jz .chk_mb
+    mov eax, edx
+    shl eax, 2
+    add eax, 3
+    lea r11, [r12 - MBI_SIZE]
+    add r11, r10
+    movzx r14d, word [r11 + rax*2]
+    jmp .chk_mb
+.ma_in:
+    mov eax, edx
+    shl eax, 2
+    lea eax, [eax + esi - 1]
+    lea r11, [r12 + r10]
+    movzx r14d, word [r11 + rax*2]
+
+.chk_mb:
+    xor r15d, r15d              ; mvdB
+    test edx, edx
+    jnz .mb_in
+    test r13d, 2
+    jz .dec_xy
+    mov eax, [rbx + H_MB_W]
+    shl rax, MBI_SHIFT
+    mov r11, r12
+    sub r11, rax
+    add r11, r10
+    movzx r15d, word [r11 + 24 + rsi*2]
+    jmp .dec_xy
+.mb_in:
+    lea eax, [edx - 1]
+    shl eax, 2
+    add eax, esi
+    lea r11, [r12 + r10]
+    movzx r15d, word [r11 + rax*2]
+
+.dec_xy:
+    ; Decode mvdx (ctx_base = 40)
+    mov edx, r14d
+    and edx, 0xFF
+    mov eax, r15d
+    and eax, 0xFF
+    add edx, eax                ; amvd_x
+    mov rdi, rbx
+    mov esi, 40
+    call cabac_dec_mvd_comp     ; eax=mvdx, edx=abs_x
+    mov r13d, eax               ; mvdx
+    push rdx                    ; save abs_x
+
+    ; Decode mvdy (ctx_base = 47)
+    shr r14d, 8
+    shr r15d, 8
+    lea edx, [r14d + r15d]      ; amvd_y
+    mov rdi, rbx
+    mov esi, 47
+    call cabac_dec_mvd_comp     ; eax=mvdy, edx=abs_y
+    pop rcx                     ; abs_x
+    shl edx, 8
+    or ecx, edx                 ; packed abs_mvd word (lo8=abs_x, hi8=abs_y)
+
+    ; Store packed abs_mvd across [bx..bx+bw-1, by..by+bh-1]
+    mov r10d, [rsp + 20]
+    add r10, r12
+    mov r14d, [rsp + 4]         ; by
+    mov r15d, [rsp + 12]        ; bh
+.sm_y:
+    test r15d, r15d
+    jle .add_mvp
+    mov r8d, [rsp + 0]          ; bx
+    mov r9d, [rsp + 8]          ; bw
+.sm_x:
+    test r9d, r9d
+    jle .sm_yn
+    mov edx, r14d
+    shl edx, 2
+    add edx, r8d
+    mov [r10 + rdx*2], cx
+    inc r8d
+    dec r9d
+    jmp .sm_x
+.sm_yn:
+    inc r14d
+    dec r15d
+    jmp .sm_y
+
+.add_mvp:
+    ; Add (mvdx, mvdy) to packed_mvp [rsp+16]
+    mov edx, [rsp + 16]
+    movsx ecx, dx               ; mvpx
+    add r13d, ecx               ; mvx
+    sar edx, 16                 ; mvpy
+    add eax, edx                ; mvy
+    shl eax, 16
+    and r13d, 0xFFFF
+    or eax, r13d
+
+    add rsp, 24
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; CABAC Residual Block Decoder (ITU-T H.264 Section 9.3.3.1.3)
+; h264_cabac_block(rdi=ctx, esi=cat [0..4], edx=bx_or_plane_cx, ecx=by, r8=out_blk)
+; -> eax = num_nonzero (0..16)
+; ============================================================================
+h264_cabac_block:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 56
+    ; [rsp+0]  = cat, [rsp+4] = bx_or_pcx, [rsp+8] = by, [rsp+12] = max_num
+    ; [rsp+16] = out_blk (q)
+    ; [rsp+24] = start_idx (d), [rsp+28] = max_gt1 (d)
+    ; [rsp+32] = sig_off (d), [rsp+36] = last_off (d), [rsp+40] = abs_off (d)
+    ; [rsp+44] = n_sig (d), [rsp+48] = eq1 (d), [rsp+52] = gt1 (d)
+
+    mov rbx, rdi
+    mov [rsp + 0], esi
+    mov [rsp + 4], edx
+    mov [rsp + 8], ecx
+    mov [rsp + 16], r8
+
+    ; Zero output 16-dword block
+    mov rdi, r8
+    mov esi, 64
+    call mem_zero
+
+    ; Load category descriptor
+    mov esi, [rsp + 0]
+    lea r9, [rel cabac_cat_desc]
+    movzx eax, byte [r9 + rsi*8 + 0]
+    mov [rsp + 12], eax         ; max_num
+    movzx eax, byte [r9 + rsi*8 + 1]
+    mov [rsp + 24], eax         ; start_idx
+    movzx r12d, byte [r9 + rsi*8 + 2] ; cbf_off
+    movzx eax, byte [r9 + rsi*8 + 3]
+    mov [rsp + 28], eax         ; max_gt1
+    movzx eax, word [r9 + rsi*8 + 4]
+    mov [rsp + 32], eax         ; sig_off
+    movzx eax, word [r9 + rsi*8 + 6]
+    mov [rsp + 36], eax         ; last_off
+    lea r9, [rel cabac_cat_abs_off]
+    movzx eax, word [r9 + rsi*2]
+    mov [rsp + 40], eax         ; abs_off
+
+    ; 1. Derive coded_block_flag context (condA + 2*condB)
+    mov r13, [rbx + H_CUR_MB_PTR]
+    mov eax, [rbx + H_MB_W]
+    shl rax, MBI_SHIFT
+    mov r14, r13
+    sub r14, rax                ; top MB ptr
+    movzx r15d, byte [r13 + MBI_IS_INTRA] ; default when unavail (1=intra, 0=inter)
+    xor ecx, ecx                ; ctxInc = 0
+
+    mov esi, [rsp + 0]
+    cmp esi, 0
+    je .cbf_cat0
+    cmp esi, 3
+    je .cbf_cat3
+    cmp esi, 4
+    je .cbf_cat4
+
+    ; --- cat 1 (I16 AC) or cat 2 (Luma 4x4) ---
+    mov edx, [rsp + 4]          ; bx
+    mov r8d, [rsp + 8]          ; by
+    ; Left A
+    test edx, edx
+    jnz .cy_ain
+    test dword [rbx + H_MB_AVAIL], 1
+    jz .cy_a_def
+    mov eax, r8d
+    shl eax, 2
+    add eax, 3
+    bt dword [r13 - MBI_SIZE + MBI_CBF_Y], eax
+    adc ecx, 0
+    jmp .cy_b
+.cy_a_def:
+    or ecx, r15d
+    jmp .cy_b
+.cy_ain:
+    mov eax, r8d
+    shl eax, 2
+    lea eax, [eax + edx - 1]
+    bt dword [r13 + MBI_CBF_Y], eax
+    adc ecx, 0
+.cy_b:
+    ; Top B
+    test r8d, r8d
+    jnz .cy_bin
+    test dword [rbx + H_MB_AVAIL], 2
+    jz .cy_b_def
+    lea eax, [edx + 12]
+    bt dword [r14 + MBI_CBF_Y], eax
+    jnc .dec_cbf
+    or ecx, 2
+    jmp .dec_cbf
+.cy_b_def:
+    test r15d, r15d
+    jz .dec_cbf
+    or ecx, 2
+    jmp .dec_cbf
+.cy_bin:
+    lea eax, [r8d - 1]
+    shl eax, 2
+    add eax, edx
+    bt dword [r13 + MBI_CBF_Y], eax
+    jnc .dec_cbf
+    or ecx, 2
+    jmp .dec_cbf
+
+    ; --- cat 0 (I16 Luma DC: bit 16 of MBI_CBF_Y; neighbor must be I_16x16 or I_PCM!) ---
+.cbf_cat0:
+    ; Left A (unavail->1, I_PCM->1, I_16x16->bit16, I_4x4/Inter->0!)
+    test dword [rbx + H_MB_AVAIL], 1
+    jz .c0_a1
+    movzx eax, byte [r13 - MBI_SIZE + MBI_TYPE]
+    cmp eax, 1                  ; I_16x16
+    je .c0_a_chk
+    cmp eax, 2                  ; I_PCM
+    je .c0_a1
+    jmp .c0_b                   ; I_4x4 or Inter -> 0!
+.c0_a_chk:
+    bt dword [r13 - MBI_SIZE + MBI_CBF_Y], 16
+    jnc .c0_b
+.c0_a1:
+    or ecx, 1
+.c0_b:
+    test dword [rbx + H_MB_AVAIL], 2
+    jz .c0_b1
+    movzx eax, byte [r14 + MBI_TYPE]
+    cmp eax, 1
+    je .c0_b_chk
+    cmp eax, 2
+    je .c0_b1
+    jmp .dec_cbf                ; I_4x4 or Inter -> 0!
+.c0_b_chk:
+    bt dword [r14 + MBI_CBF_Y], 16
+    jnc .dec_cbf
+.c0_b1:
+    or ecx, 2
+    jmp .dec_cbf
+
+    ; --- cat 3 (Chroma DC: bit 8=Cb, 9=Cr of MBI_CBF_UV) ---
+.cbf_cat3:
+    mov eax, [rsp + 4]          ; plane (0 or 1)
+    add eax, 8
+    test dword [rbx + H_MB_AVAIL], 1
+    jz .c3_ad
+    bt dword [r13 - MBI_SIZE + MBI_CBF_UV], eax
+    adc ecx, 0
+    jmp .c3_b
+.c3_ad:
+    or ecx, r15d
+.c3_b:
+    test dword [rbx + H_MB_AVAIL], 2
+    jz .c3_bd
+    bt dword [r14 + MBI_CBF_UV], eax
+    jnc .dec_cbf
+    or ecx, 2
+    jmp .dec_cbf
+.c3_bd:
+    test r15d, r15d
+    jz .dec_cbf
+    or ecx, 2
+    jmp .dec_cbf
+
+    ; --- cat 4 (Chroma AC: edx = (plane<<2)|cx, ecx_arg = cy) ---
+.cbf_cat4:
+    mov edx, [rsp + 4]
+    mov r9d, edx
+    and r9d, 4                  ; plane_off (0 or 4)
+    and edx, 1                  ; cx
+    mov r8d, [rsp + 8]          ; cy
+    test edx, edx
+    jnz .c4_ain
+    test dword [rbx + H_MB_AVAIL], 1
+    jz .c4_ad
+    lea eax, [r8d*2 + 1]
+    add eax, r9d
+    bt dword [r13 - MBI_SIZE + MBI_CBF_UV], eax
+    adc ecx, 0
+    jmp .c4_b
+.c4_ad:
+    or ecx, r15d
+    jmp .c4_b
+.c4_ain:
+    lea eax, [r8d*2]
+    add eax, r9d
+    bt dword [r13 + MBI_CBF_UV], eax
+    adc ecx, 0
+.c4_b:
+    test r8d, r8d
+    jnz .c4_bin
+    test dword [rbx + H_MB_AVAIL], 2
+    jz .c4_bd
+    lea eax, [edx + 2]
+    add eax, r9d
+    bt dword [r14 + MBI_CBF_UV], eax
+    jnc .dec_cbf
+    or ecx, 2
+    jmp .dec_cbf
+.c4_bd:
+    test r15d, r15d
+    jz .dec_cbf
+    or ecx, 2
+    jmp .dec_cbf
+.c4_bin:
+    lea eax, [edx + r9d]
+    bt dword [r13 + MBI_CBF_UV], eax
+    jnc .dec_cbf
+    or ecx, 2
+
+.dec_cbf:
+    lea esi, [r12d + ecx]
+    mov rdi, rbx
+    call cabac_dec_bin
+    test eax, eax
+    jz .ret_zero
+
+    ; Record CBF = 1 in MBI_CBF_Y / MBI_CBF_UV
+    mov esi, [rsp + 0]
+    cmp esi, 0
+    je .set_c0
+    cmp esi, 3
+    je .set_c3
+    cmp esi, 4
+    je .set_c4
+    mov eax, [rsp + 8]
+    shl eax, 2
+    add eax, [rsp + 4]
+    bts dword [r13 + MBI_CBF_Y], eax
+    jmp .sig_map
+.set_c0:
+    bts dword [r13 + MBI_CBF_Y], 16
+    jmp .sig_map
+.set_c3:
+    mov eax, [rsp + 4]
+    add eax, 8
+    bts dword [r13 + MBI_CBF_UV], eax
+    jmp .sig_map
+.set_c4:
+    mov eax, [rsp + 4]
+    mov edx, eax
+    and edx, 4
+    and eax, 1
+    mov ecx, [rsp + 8]
+    shl ecx, 1
+    add eax, ecx
+    add eax, edx
+    bts dword [r13 + MBI_CBF_UV], eax
+
+    ; 2. Decode Significance Map (significant_coeff_flag + last_significant_coeff_flag)
+.sig_map:
+    xor r12d, r12d              ; i = 0
+    xor r13d, r13d              ; n_sig = 0
+    mov r14d, [rsp + 12]
+    dec r14d                    ; max_num - 1
+.sm_loop:
+    cmp r12d, r14d
+    jae .sm_last_imp
+    mov rdi, rbx
+    mov esi, [rsp + 32]         ; sig_off
+    add esi, r12d
+    call cabac_dec_bin
+    test eax, eax
+    jz .sm_next
+    mov [rbx + H_CABAC_SIG + r13], r12b
+    inc r13d
+    mov rdi, rbx
+    mov esi, [rsp + 36]         ; last_off
+    add esi, r12d
+    call cabac_dec_bin
+    test eax, eax
+    jnz .levels_init
+.sm_next:
+    inc r12d
+    jmp .sm_loop
+.sm_last_imp:
+    mov [rbx + H_CABAC_SIG + r13], r14b
+    inc r13d
+
+    ; 3. Decode coeff_abs_level_minus1 + sign in reverse order!
+.levels_init:
+    mov [rsp + 44], r13d        ; n_sig
+    mov dword [rsp + 48], 0     ; eq1 = 0
+    mov dword [rsp + 52], 0     ; gt1 = 0
+    mov r12d, r13d              ; k = n_sig down to 1
+.lv_loop:
+    test r12d, r12d
+    jle .ret_nsig
+    dec r12d
+
+    ; ctx1 = (gt1 != 0) ? 0 : min(4, 1 + eq1)
+    xor ecx, ecx
+    cmp dword [rsp + 52], 0
+    jne .lv_b0
+    mov ecx, [rsp + 48]
+    inc ecx
+    cmp ecx, 4
+    jbe .lv_b0
+    mov ecx, 4
+.lv_b0:
+    mov rdi, rbx
+    mov esi, [rsp + 40]         ; abs_off
+    add esi, ecx
+    call cabac_dec_bin
+    test eax, eax
+    jnz .lv_gt1
+    ; abs_level = 1
+    inc dword [rsp + 48]
+    mov r13d, 1
+    jmp .lv_sign
+
+.lv_gt1:
+    ; ctx2 = 5 + min(max_gt1, gt1)
+    mov ecx, [rsp + 52]
+    cmp ecx, [rsp + 28]
+    jbe .lv_c2
+    mov ecx, [rsp + 28]
+.lv_c2:
+    add ecx, 5
+    add ecx, [rsp + 40]
+    mov r14d, ecx               ; ctx2
+    inc dword [rsp + 52]
+    mov r13d, 2                 ; level = 2 (abs_m1 = 1)
+.lv_tu:
+    cmp r13d, 15                ; abs_m1 == 14?
+    jae .lv_eg0
+    mov rdi, rbx
+    mov esi, r14d
+    call cabac_dec_bin
+    test eax, eax
+    jz .lv_sign
+    inc r13d
+    jmp .lv_tu
+
+.lv_eg0:
+    ; UEG0 bypass suffix
+    xor r14d, r14d              ; k = 0
+.eg0_1:
+    cmp r14d, 20
+    jae .eg0_r
+    mov rdi, rbx
+    call cabac_dec_bypass
+    test eax, eax
+    jz .eg0_r
+    mov eax, 1
+    mov ecx, r14d
+    shl eax, cl
+    add r13d, eax
+    inc r14d
+    jmp .eg0_1
+.eg0_r:
+    test r14d, r14d
+    jz .lv_sign
+    dec r14d
+    mov rdi, rbx
+    call cabac_dec_bypass
+    mov ecx, r14d
+    shl eax, cl
+    add r13d, eax
+    jmp .eg0_r
+
+.lv_sign:
+    mov rdi, rbx
+    call cabac_dec_bypass
+    test eax, eax
+    jz .lv_store
+    neg r13d
+.lv_store:
+    movzx eax, byte [rbx + H_CABAC_SIG + r12]
+    cmp dword [rsp + 0], 3      ; Chroma DC 2x2: direct raster index
+    je .lv_put
+    add eax, [rsp + 24]         ; + start_idx
+    lea r8, [rel h264_zigzag4]
+    movzx eax, byte [r8 + rax]
+.lv_put:
+    mov r9, [rsp + 16]
+    mov [r9 + rax*4], r13d
+    jmp .lv_loop
+
+.ret_nsig:
+    mov eax, [rsp + 44]
+    jmp .out
+.ret_zero:
+    xor eax, eax
+.out:
+    add rsp, 56
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; ============================================================================
+; RefPicList Modification (L0 & L1), Weighted Prediction & B-Slice Decoder
+; ============================================================================
+
+; Internal: h264_parse_rplm(rdi=ctx, esi=list_idx [0 or 1]) -> rax (0 ok, -1 err)
+h264_parse_rplm:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rbx, rdi
+    mov r12d, esi               ; 0=L0, 1=L1
+
+    mov rdi, rbx
+    mov esi, 1
+    call bs_read_bits           ; ref_pic_list_modification_flag
+    test eax, eax
+    jz .ok
+
+    xor r13d, r13d              ; refIdx = 0
+    mov r14d, [rbx + H_FRAME_NUM] ; picNumPred
+    mov ecx, [rbx + H_LOG2_MAX_FNUM]
+    mov r15d, 1
+    shl r15d, cl                ; MaxFrameNum
+    dec r15d                    ; mask = MaxFrameNum - 1
+
+.loop:
+    cmp dword [rbx + H_BS_EOF], 0
+    jne .fail
+    mov rdi, rbx
+    call bs_read_ue             ; idc
+    cmp eax, 3
+    je .ok
+    cmp eax, 2
+    je .lt
+    cmp eax, 1
+    ja .ok
+    push rax
+    mov rdi, rbx
+    call bs_read_ue             ; abs_diff_pic_num_minus1
+    inc eax
+    pop rcx
+    test ecx, ecx
+    jnz .add_pn
+    sub r14d, eax
+    jmp .wrap_pn
+.add_pn:
+    add r14d, eax
+.wrap_pn:
+    and r14d, r15d              ; wrap mod MaxFrameNum
+
+    cmp r13d, H264_MAX_REFS
+    jae .loop
+    xor ecx, ecx
+.find:
+    cmp ecx, [rbx + H_DPB_COUNT]
+    jae .inc_idx
+    imul rax, rcx, DPB_SLOT_SIZE
+    cmp dword [rbx + H_DPB_SLOTS + rax + DPB_USED], 0
+    je .fn
+    cmp [rbx + H_DPB_SLOTS + rax + DPB_FRAME_NUM], r14d
+    je .found
+.fn:
+    inc ecx
+    jmp .find
+.found:
+    lea r8, [rbx + H_REF_L0]
+    mov edx, [rbx + H_NUM_REF_L0]
+    test r12d, r12d
+    jz .sh_ok
+    lea r8, [rbx + H_REF_L1]
+    mov edx, [rbx + H_NUM_REF_L1]
+.sh_ok:
+    cmp edx, H264_MAX_REFS - 1
+    jb .sh_l
+    mov edx, H264_MAX_REFS - 1
+.sh_l:
+    cmp edx, r13d
+    jle .put
+    mov eax, [r8 + rdx*4 - 4]
+    mov [r8 + rdx*4], eax
+    dec edx
+    jmp .sh_l
+.put:
+    mov [r8 + r13*4], ecx
+.inc_idx:
+    inc r13d
+    jmp .loop
+.lt:
+    mov rdi, rbx
+    call bs_read_ue
+    jmp .loop
+.ok:
+    ; Ensure active ref list count reflects at least H_NUM_REF_L0/L1 after RPLM (for weighted dup refs!)
+    test r12d, r12d
+    jnz .ok_l1
+    mov eax, [rbx + H_NUM_REF_L0]
+    cmp [rbx + H_REF_L0_CNT], eax
+    jae .ok_ret
+    mov [rbx + H_REF_L0_CNT], eax
+    jmp .ok_ret
+.ok_l1:
+    mov eax, [rbx + H_NUM_REF_L1]
+    cmp [rbx + H_REF_L1_CNT], eax
+    jae .ok_ret
+    mov [rbx + H_REF_L1_CNT], eax
+.ok_ret:
+    xor eax, eax
+    jmp .out
+.fail:
+    mov rax, -1
+.out:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; Internal: h264_parse_pred_weight_table(rdi=ctx)
+h264_parse_pred_weight_table:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+
+    call bs_read_ue             ; luma_log2_weight_denom
+    cmp eax, 7
+    jbe .ld_ok
+    mov eax, 7
+.ld_ok:
+    mov [rbx + H_LUMA_W_DENOM], eax
+    mov rdi, rbx
+    call bs_read_ue             ; chroma_log2_weight_denom
+    cmp eax, 7
+    jbe .cd_ok
+    mov eax, 7
+.cd_ok:
+    mov [rbx + H_CHROMA_W_DENOM], eax
+
+    ; Default weights = (1 << denom), offsets = 0
+    mov ecx, [rbx + H_LUMA_W_DENOM]
+    mov r12d, 1
+    shl r12d, cl
+    mov ecx, [rbx + H_CHROMA_W_DENOM]
+    mov r13d, 1
+    shl r13d, cl
+    xor ecx, ecx
+.def_l:
+    cmp ecx, 16
+    jae .read_l0
+    mov [rbx + H_WL0_Y + rcx*2], r12w
+    mov word [rbx + H_OL0_Y + rcx*2], 0
+    mov [rbx + H_WL0_U + rcx*2], r13w
+    mov word [rbx + H_OL0_U + rcx*2], 0
+    mov [rbx + H_WL0_V + rcx*2], r13w
+    mov word [rbx + H_OL0_V + rcx*2], 0
+    inc ecx
+    jmp .def_l
+
+.read_l0:
+    xor r12d, r12d
+.l0_loop:
+    cmp r12d, [rbx + H_NUM_REF_L0]
+    jae .chk_l1
+    mov rdi, rbx
+    mov esi, 1
+    call bs_read_bits           ; luma_weight_l0_flag
+    test eax, eax
+    jz .l0_c
+    mov dword [rbx + H_W_USE], 1
+    mov rdi, rbx
+    call bs_read_se
+    mov [rbx + H_WL0_Y + r12*2], ax
+    mov rdi, rbx
+    call bs_read_se
+    mov [rbx + H_OL0_Y + r12*2], ax
+.l0_c:
+    mov rdi, rbx
+    mov esi, 1
+    call bs_read_bits           ; chroma_weight_l0_flag
+    test eax, eax
+    jz .l0_n
+    mov dword [rbx + H_W_USE], 1
+    mov rdi, rbx
+    call bs_read_se
+    mov [rbx + H_WL0_U + r12*2], ax
+    mov rdi, rbx
+    call bs_read_se
+    mov [rbx + H_OL0_U + r12*2], ax
+    mov rdi, rbx
+    call bs_read_se
+    mov [rbx + H_WL0_V + r12*2], ax
+    mov rdi, rbx
+    call bs_read_se
+    mov [rbx + H_OL0_V + r12*2], ax
+.l0_n:
+    inc r12d
+    jmp .l0_loop
+
+.chk_l1:
+    cmp dword [rbx + H_SLICE_TYPE], 1
+    jne .done
+    xor r12d, r12d
+.l1_loop:
+    cmp r12d, [rbx + H_NUM_REF_L1]
+    jae .done
+    mov rdi, rbx
+    mov esi, 1
+    call bs_read_bits
+    test eax, eax
+    jz .l1_c
+    mov rdi, rbx
+    call bs_read_se
+    mov rdi, rbx
+    call bs_read_se
+.l1_c:
+    mov rdi, rbx
+    mov esi, 1
+    call bs_read_bits
+    test eax, eax
+    jz .l1_n
+    mov rdi, rbx
+    call bs_read_se
+    mov rdi, rbx
+    call bs_read_se
+    mov rdi, rbx
+    call bs_read_se
+    mov rdi, rbx
+    call bs_read_se
+.l1_n:
+    inc r12d
+    jmp .l1_loop
+.done:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; Internal: h264_weight_plane(rdi=ptr, esi=stride, edx=w, ecx=h, r8d=weight, r9d=offset, [rsp+8]=denom)
+h264_weight_plane:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    mov r10d, [rbp + 16]        ; denom
+    ; Skip if weight == (1<<denom) && offset == 0
+    mov eax, 1
+    push rcx
+    mov ecx, r10d
+    shl eax, cl
+    pop rcx
+    cmp eax, r8d
+    jne .go
+    test r9d, r9d
+    jz .done
+.go:
+    xor r11d, r11d              ; round = denom ? (1 << (denom-1)) : 0
+    test r10d, r10d
+    jz .yloop
+    mov r11d, 1
+    push rcx
+    lea ecx, [r10d - 1]
+    shl r11d, cl
+    pop rcx
+.yloop:
+    test ecx, ecx
+    jle .done
+    xor r12d, r12d
+.xloop:
+    cmp r12d, edx
+    jae .yn
+    movzx eax, byte [rdi + r12]
+    imul eax, r8d
+    add eax, r11d
+    push rcx
+    mov ecx, r10d
+    sar eax, cl
+    pop rcx
+    add eax, r9d
+    test eax, eax
+    jns .hi
+    xor eax, eax
+.hi:
+    cmp eax, 255
+    jle .st
+    mov eax, 255
+.st:
+    mov [rdi + r12], al
+    inc r12d
+    jmp .xloop
+.yn:
+    movsxd rax, esi
+    add rdi, rax
+    dec ecx
+    jmp .yloop
+.done:
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; Internal: h264_apply_p_weight(rdi=ctx, esi=dx, edx=dy, ecx=pw, r8d=ph, r9d=ref_idx)
+h264_apply_p_weight:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rbx, rdi
+    and r9d, 15
+    mov r12d, esi               ; dx
+    mov r13d, edx               ; dy
+    mov r14d, ecx               ; pw
+    mov r15d, r8d               ; ph
+    push r9                     ; save ref_idx
+
+    ; Luma
+    mov eax, [rbx + H_Y_STRIDE]
+    imul rax, r13
+    add rax, r12
+    add rax, [rbx + H_CUR_Y]
+    mov edi, [rbx + H_LUMA_W_DENOM]
+    push rdi
+    mov rdi, rax
+    mov esi, [rbx + H_Y_STRIDE]
+    mov edx, r14d
+    mov ecx, r15d
+    movsx r8d, word [rbx + H_WL0_Y + r9*2]
+    movsx r9d, word [rbx + H_OL0_Y + r9*2]
+    call h264_weight_plane
+    add rsp, 8
+
+    ; Chroma Cb & Cr
+    pop r9
+    shr r12d, 1
+    shr r13d, 1
+    shr r14d, 1
+    shr r15d, 1
+    mov eax, [rbx + H_UV_STRIDE]
+    imul rax, r13
+    add rax, r12
+    push rax
+    push r9
+    mov edi, [rbx + H_CHROMA_W_DENOM]
+    push rdi
+    mov rdi, [rbx + H_CUR_U]
+    add rdi, rax
+    mov esi, [rbx + H_UV_STRIDE]
+    mov edx, r14d
+    mov ecx, r15d
+    movsx r8d, word [rbx + H_WL0_U + r9*2]
+    movsx r9d, word [rbx + H_OL0_U + r9*2]
+    call h264_weight_plane
+    add rsp, 8
+    pop r9
+    pop rax
+    mov edi, [rbx + H_CHROMA_W_DENOM]
+    push rdi
+    mov rdi, [rbx + H_CUR_V]
+    add rdi, rax
+    mov esi, [rbx + H_UV_STRIDE]
+    mov edx, r14d
+    mov ecx, r15d
+    movsx r8d, word [rbx + H_WL0_V + r9*2]
+    movsx r9d, word [rbx + H_OL0_V + r9*2]
+    call h264_weight_plane
+    add rsp, 8
+
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; Internal: h264_sort_poc_range(rdi=ctx, esi=start, edx=end, ecx=asc [0=desc, 1=asc])
+h264_sort_poc_range:
+    push r12
+    lea r12d, [esi + 1]
+.so:
+    cmp r12d, edx
+    jae .done
+    mov r8d, r12d
+.si:
+    cmp r8d, esi
+    jle .sn
+    mov r9d, [rdi + H_REF_L0 + r8*4 - 4]
+    mov r10d, [rdi + H_REF_L0 + r8*4]
+    imul rax, r9, DPB_SLOT_SIZE
+    imul r11, r10, DPB_SLOT_SIZE
+    mov eax, [rdi + H_DPB_SLOTS + rax + DPB_POC]
+    test ecx, ecx
+    jz .desc
+    cmp eax, [rdi + H_DPB_SLOTS + r11 + DPB_POC]
+    jle .sn
+    jmp .swp
+.desc:
+    cmp eax, [rdi + H_DPB_SLOTS + r11 + DPB_POC]
+    jge .sn
+.swp:
+    mov [rdi + H_REF_L0 + r8*4 - 4], r10d
+    mov [rdi + H_REF_L0 + r8*4], r9d
+    dec r8d
+    jmp .si
+.sn:
+    inc r12d
+    jmp .so
+.done:
+    pop r12
+    ret
+
+; Internal: h264_build_ref_lists_b(rdi=ctx)
+; ITU-T Section 8.2.4.2.3: POC-sorted RefPicList0 & RefPicList1 for B-slices.
+h264_build_ref_lists_b:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rbx, rdi
+    mov r14d, [rbx + H_CUR_POC]
+
+    xor r12d, r12d
+    xor ecx, ecx
+.l0_p:
+    cmp ecx, [rbx + H_DPB_COUNT]
+    jae .l0_sp
+    imul rax, rcx, DPB_SLOT_SIZE
+    cmp dword [rbx + H_DPB_SLOTS + rax + DPB_USED], 0
+    je .l0_pn
+    cmp [rbx + H_DPB_SLOTS + rax + DPB_POC], r14d
+    jge .l0_pn
+    mov [rbx + H_REF_L0 + r12*4], ecx
+    inc r12d
+.l0_pn:
+    inc ecx
+    jmp .l0_p
+.l0_sp:
+    mov rdi, rbx
+    xor esi, esi
+    mov edx, r12d
+    xor ecx, ecx                ; descending
+    call h264_sort_poc_range
+
+    mov r13d, r12d
+    xor ecx, ecx
+.l0_fc:
+    cmp ecx, [rbx + H_DPB_COUNT]
+    jae .l0_sf
+    imul rax, rcx, DPB_SLOT_SIZE
+    cmp dword [rbx + H_DPB_SLOTS + rax + DPB_USED], 0
+    je .l0_fn
+    cmp [rbx + H_DPB_SLOTS + rax + DPB_POC], r14d
+    jl .l0_fn
+    mov [rbx + H_REF_L0 + r12*4], ecx
+    inc r12d
+.l0_fn:
+    inc ecx
+    jmp .l0_fc
+.l0_sf:
+    mov rdi, rbx
+    mov esi, r13d
+    mov edx, r12d
+    mov ecx, 1                  ; ascending
+    call h264_sort_poc_range
+
+.l0_done:
+    mov [rbx + H_REF_L0_CNT], r12d
+    ; --- Build L1: future part L0[r13..r12-1] FIRST, then past part L0[0..r13-1]! ---
+    xor r15d, r15d
+    mov ecx, r13d
+.l1_f:
+    cmp ecx, r12d
+    jae .l1_p_init
+    mov eax, [rbx + H_REF_L0 + rcx*4]
+    mov [rbx + H_REF_L1 + r15*4], eax
+    inc r15d
+    inc ecx
+    jmp .l1_f
+.l1_p_init:
+    xor ecx, ecx
+.l1_p:
+    cmp ecx, r13d
+    jae .l1_done
+    mov eax, [rbx + H_REF_L0 + rcx*4]
+    mov [rbx + H_REF_L1 + r15*4], eax
+    inc r15d
+    inc ecx
+    jmp .l1_p
+.l1_done:
+    mov [rbx + H_REF_L1_CNT], r15d
+
+    ; If cnt > 1 and L1 == L0 element-by-element, swap L1[0] and L1[1]
+    cmp r15d, 1
+    jle .chk_empty
+    xor ecx, ecx
+.cmp_l:
+    cmp ecx, r15d
+    jae .do_swap
+    mov eax, [rbx + H_REF_L0 + rcx*4]
+    cmp eax, [rbx + H_REF_L1 + rcx*4]
+    jne .chk_empty
+    inc ecx
+    jmp .cmp_l
+.do_swap:
+    mov eax, [rbx + H_REF_L1]
+    mov edx, [rbx + H_REF_L1 + 4]
+    mov [rbx + H_REF_L1], edx
+    mov [rbx + H_REF_L1 + 4], eax
+
+.chk_empty:
+    test r12d, r12d
+    jnz .done
+    mov dword [rbx + H_REF_L0], 0
+    mov dword [rbx + H_REF_L0_CNT], 1
+    mov dword [rbx + H_REF_L1], 0
+    mov dword [rbx + H_REF_L1_CNT], 1
+.done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; Internal: h264_bipred_blend(rdi=dst_p0, rsi=dst_stride, rdx=src_p1, ecx=src_stride,
+;                             r8d=w, r9d=h, [rbp+16]=w0_w1 [lo16=w0, hi16=w1])
+; Blends dst = clip((w0*p0 + w1*p1 + 32) >> 6), or (p0 + p1 + 1) >> 1 if w0==32 && w1==32.
+h264_bipred_blend:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    mov r10d, [rbp + 16]
+    movsx r11d, r10w            ; w0
+    sar r10d, 16                ; w1
+    movsxd rsi, esi
+    movsxd rcx, ecx
+
+    cmp r11d, 32
+    jne .w_y
+    cmp r10d, 32
+    jne .w_y
+    ; Fast equal-weight average: (p0 + p1 + 1) >> 1
+.eq_y:
+    test r9d, r9d
+    jle .done
+    xor r12d, r12d
+.eq_x:
+    cmp r12d, r8d
+    jae .eq_yn
+    movzx eax, byte [rdi + r12]
+    movzx ebx, byte [rdx + r12]
+    lea eax, [eax + ebx + 1]
+    shr eax, 1
+    mov [rdi + r12], al
+    inc r12d
+    jmp .eq_x
+.eq_yn:
+    add rdi, rsi
+    add rdx, rcx
+    dec r9d
+    jmp .eq_y
+
+    ; Implicit weighted average: clip((w0*p0 + w1*p1 + 32) >> 6)
+.w_y:
+    test r9d, r9d
+    jle .done
+    xor r12d, r12d
+.w_x:
+    cmp r12d, r8d
+    jae .w_yn
+    movzx eax, byte [rdi + r12]
+    imul eax, r11d
+    movzx ebx, byte [rdx + r12]
+    imul ebx, r10d
+    lea eax, [eax + ebx + 32]
+    sar eax, 6
+    test eax, eax
+    jns .w_hi
+    xor eax, eax
+.w_hi:
+    cmp eax, 255
+    jle .w_st
+    mov eax, 255
+.w_st:
+    mov [rdi + r12], al
+    inc r12d
+    jmp .w_x
+.w_yn:
+    add rdi, rsi
+    add rdx, rcx
+    dec r9d
+    jmp .w_y
+.done:
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; Internal: h264_mc_b_partition(rdi=ctx, esi=bx, edx=by, ecx=bw, r8d=bh, r9d=pred_flags [1=L0,2=L1,3=Bi],
+;                               [rbp+16]=refs [lo16=ref0, hi16=ref1], [rbp+24]=mv0, [rbp+32]=mv1)
+h264_mc_b_partition:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 40
+    ; [rsp+0]=bx, [rsp+4]=by, [rsp+8]=bw, [rsp+12]=bh, [rsp+16]=pred_flags, [rsp+20]=w0_w1
+    mov rbx, rdi
+    mov [rsp + 0], esi
+    mov [rsp + 4], edx
+    mov [rsp + 8], ecx
+    mov [rsp + 12], r8d
+    mov [rsp + 16], r9d
+
+    cmp r9d, 1
+    je .only_l0
+    cmp r9d, 2
+    je .only_l1
+
+    ; --- Bi-prediction (L0 into cur frame, L1 into H_B_MC_Y/U/V, then blend!) ---
+    mov dword [rbx + H_CUR_MV_LIST], 0
+    mov eax, [rbp + 16]
+    movsx r9d, ax               ; ref0
+    mov eax, [rbp + 24]         ; mv0
+    push rax
+    mov rdi, rbx
+    call h264_mc_partition
+    add rsp, 8
+
+    ; Compute L1 ref base ptr
+    mov eax, [rbp + 16]
+    sar eax, 16                 ; ref1
+    test eax, eax
+    jns .r1_lo
+    xor eax, eax
+.r1_lo:
+    cmp eax, [rbx + H_REF_L1_CNT]
+    jb .r1_ok
+    xor eax, eax
+.r1_ok:
+    mov r12d, [rbx + H_REF_L1 + rax*4] ; dpb_slot1
+    imul rax, r12, DPB_SLOT_SIZE
+    mov r14, [rbx + H_DPB_SLOTS + rax + DPB_BASE]
+    test r14, r14
+    jz .done
+
+    ; Compute implicit bipred weights (w0, w1) if weighted_bipred_idc == 2
+    mov dword [rsp + 20], (32 << 16) | 32
+    cmp dword [rbx + H_WEIGHTED_BIPRED], 2
+    jne .do_l1_mc
+    mov eax, [rbp + 16]
+    movsx eax, ax
+    cmp eax, [rbx + H_REF_L0_CNT]
+    jb .r0_w
+    xor eax, eax
+.r0_w:
+    mov eax, [rbx + H_REF_L0 + rax*4]
+    imul rax, DPB_SLOT_SIZE
+    mov r10d, [rbx + H_DPB_SLOTS + rax + DPB_POC] ; poc0
+    imul rax, r12, DPB_SLOT_SIZE
+    mov r11d, [rbx + H_DPB_SLOTS + rax + DPB_POC] ; poc1
+    mov ecx, r11d
+    sub ecx, r10d               ; td = poc1 - poc0
+    cmp ecx, -128
+    jge .td_lo
+    mov ecx, -128
+.td_lo:
+    cmp ecx, 127
+    jle .td_hi
+    mov ecx, 127
+.td_hi:
+    test ecx, ecx
+    jz .do_l1_mc
+    mov eax, ecx
+    sar eax, 1
+    test eax, eax
+    jns .td_abs
+    neg eax
+.td_abs:
+    add eax, 16384
+    cdq
+    idiv ecx                    ; tx = (16384 + abs(td>>1)) / td
+    mov r8d, [rbx + H_CUR_POC]
+    sub r8d, r10d               ; tb = cur_poc - poc0
+    cmp r8d, -128
+    jge .tb_lo
+    mov r8d, -128
+.tb_lo:
+    cmp r8d, 127
+    jle .tb_hi
+    mov r8d, 127
+.tb_hi:
+    imul eax, r8d
+    add eax, 32
+    sar eax, 6                  ; distScaleFactor
+    cmp eax, -1024
+    jge .ds_lo
+    mov eax, -1024
+.ds_lo:
+    cmp eax, 1023
+    jle .ds_hi
+    mov eax, 1023
+.ds_hi:
+    sar eax, 2                  ; w1
+    cmp eax, -64
+    jl .do_l1_mc
+    cmp eax, 128
+    jg .do_l1_mc
+    mov edx, 64
+    sub edx, eax                ; w0 = 64 - w1
+    shl eax, 16
+    and edx, 0xFFFF
+    or eax, edx
+    mov [rsp + 20], eax
+
+.do_l1_mc:
+    ; Temporarily set H_Y_STRIDE=16, H_UV_STRIDE=8? NO! h264_mc_luma/chroma use H_Y_STRIDE for BOTH ref & dst!
+    ; Even cleaner: save 16x16 cur_y (and 8x8 cur_u, cur_v) of this partition into H_B_MC_Y/U/V,
+    ; then run standard h264_mc_partition for L1 straight into cur_y/u/v, then blend H_B_MC (L0) with cur (L1)!
+    mov r12d, [rbx + H_CUR_MB_X]
+    shl r12d, 4
+    mov eax, [rsp + 0]
+    lea r12d, [r12d + eax*4]    ; dst_x
+    mov r13d, [rbx + H_CUR_MB_Y]
+    shl r13d, 4
+    mov eax, [rsp + 4]
+    lea r13d, [r13d + eax*4]    ; dst_y
+    mov [rsp + 24], r12d
+    mov [rsp + 28], r13d
+
+    ; Copy L0 luma partition (pw x ph) from cur_y -> H_B_MC_Y (stride 16)
+    mov eax, [rbx + H_Y_STRIDE]
+    imul rax, r13
+    add rax, r12
+    add rax, [rbx + H_CUR_Y]
+    mov r14, rax                ; cur_y_part
+    lea r15, [rbx + H_B_MC_Y]
+    mov ecx, [rsp + 12]
+    shl ecx, 2                  ; ph
+    mov r8d, [rsp + 8]
+    shl r8d, 2                  ; pw
+    movsxd r9, dword [rbx + H_Y_STRIDE]
+.cp_ly:
+    test ecx, ecx
+    jle .cp_uv
+    xor edx, edx
+.cp_lx:
+    cmp edx, r8d
+    jae .cp_lyn
+    mov al, [r14 + rdx]
+    mov [r15 + rdx], al
+    inc edx
+    jmp .cp_lx
+.cp_lyn:
+    add r14, r9
+    add r15, 16
+    dec ecx
+    jmp .cp_ly
+
+.cp_uv:
+    ; Copy L0 Cb & Cr partitions (pw/2 x ph/2) -> H_B_MC_U / H_B_MC_V (stride 8)
+    mov eax, r13d
+    shr eax, 1
+    imul eax, [rbx + H_UV_STRIDE]
+    mov ecx, r12d
+    shr ecx, 1
+    add rax, rcx
+    mov [rsp + 32], rax         ; uv_part_off
+    mov r14, [rbx + H_CUR_U]
+    add r14, rax
+    mov r10, [rbx + H_CUR_V]
+    add r10, rax
+    lea r15, [rbx + H_B_MC_U]
+    lea r11, [rbx + H_B_MC_V]
+    mov ecx, [rsp + 12]
+    shl ecx, 1                  ; ch = ph/2
+    mov r8d, [rsp + 8]
+    shl r8d, 1                  ; cw = pw/2
+    movsxd r9, dword [rbx + H_UV_STRIDE]
+.cp_uy:
+    test ecx, ecx
+    jle .run_l1
+    xor edx, edx
+.cp_ux:
+    cmp edx, r8d
+    jae .cp_uyn
+    mov al, [r14 + rdx]
+    mov [r15 + rdx], al
+    mov al, [r10 + rdx]
+    mov [r11 + rdx], al
+    inc edx
+    jmp .cp_ux
+.cp_uyn:
+    add r14, r9
+    add r10, r9
+    add r15, 8
+    add r11, 8
+    dec ecx
+    jmp .cp_uy
+
+.run_l1:
+    ; Run L1 MC directly into cur_y/u/v!
+    mov dword [rbx + H_CUR_MV_LIST], 1
+    mov eax, [rbp + 16]
+    sar eax, 16
+    mov r9d, eax                ; ref1
+    mov eax, [rbp + 32]         ; mv1
+    push rax
+    mov rdi, rbx
+    mov esi, [rsp + 0 + 8]
+    mov edx, [rsp + 4 + 8]
+    mov ecx, [rsp + 8 + 8]
+    mov r8d, [rsp + 12 + 8]
+    call h264_mc_partition
+    add rsp, 8
+    mov dword [rbx + H_CUR_MV_LIST], 0
+
+    ; Swap w0 & w1 because dst currently holds L1 (p1) and H_B_MC holds L0 (p0)!
+    mov eax, [rsp + 20]         ; lo16=w0, hi16=w1
+    rol eax, 16                 ; lo16=w1 (for dst=p1), hi16=w0 (for src=p0)!
+    mov [rsp + 20], eax
+
+    ; Blend Luma
+    mov eax, [rbx + H_Y_STRIDE]
+    mov ecx, [rsp + 28]
+    imul rax, rcx
+    mov ecx, [rsp + 24]
+    add rax, rcx
+    add rax, [rbx + H_CUR_Y]
+    mov edi, [rsp + 20]
+    push rdi
+    mov rdi, rax
+    mov esi, [rbx + H_Y_STRIDE]
+    lea rdx, [rbx + H_B_MC_Y]
+    mov ecx, 16
+    mov r8d, [rsp + 8 + 8]
+    shl r8d, 2
+    mov r9d, [rsp + 12 + 8]
+    shl r9d, 2
+    call h264_bipred_blend
+    add rsp, 8
+
+    ; Blend Cb
+    mov edi, [rsp + 20]
+    push rdi
+    mov rdi, [rbx + H_CUR_U]
+    add rdi, [rsp + 32 + 8]
+    mov esi, [rbx + H_UV_STRIDE]
+    lea rdx, [rbx + H_B_MC_U]
+    mov ecx, 8
+    mov r8d, [rsp + 8 + 8]
+    shl r8d, 1
+    mov r9d, [rsp + 12 + 8]
+    shl r9d, 1
+    call h264_bipred_blend
+    add rsp, 8
+
+    ; Blend Cr
+    mov edi, [rsp + 20]
+    push rdi
+    mov rdi, [rbx + H_CUR_V]
+    add rdi, [rsp + 32 + 8]
+    mov esi, [rbx + H_UV_STRIDE]
+    lea rdx, [rbx + H_B_MC_V]
+    mov ecx, 8
+    mov r8d, [rsp + 8 + 8]
+    shl r8d, 1
+    mov r9d, [rsp + 12 + 8]
+    shl r9d, 1
+    call h264_bipred_blend
+    add rsp, 8
+    jmp .done
+
+.only_l0:
+    mov dword [rbx + H_CUR_MV_LIST], 0
+    mov eax, [rbp + 16]
+    movsx r9d, ax
+    mov eax, [rbp + 24]
+    push rax
+    mov rdi, rbx
+    call h264_mc_partition
+    add rsp, 8
+    jmp .done
+
+.only_l1:
+    mov dword [rbx + H_CUR_MV_LIST], 1
+    mov eax, [rbp + 16]
+    sar eax, 16
+    mov r9d, eax
+    mov eax, [rbp + 32]
+    push rax
+    mov rdi, rbx
+    call h264_mc_partition
+    add rsp, 8
+    mov dword [rbx + H_CUR_MV_LIST], 0
+
+.done:
+    add rsp, 40
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; Internal: h264_min_pos_ref(edi=rA, esi=rB, edx=rC) -> eax (min >=0, or -1)
+h264_min_pos_ref:
+    mov eax, 127
+    test edi, edi
+    js .b
+    cmp edi, eax
+    jge .b
+    mov eax, edi
+.b:
+    test esi, esi
+    js .c
+    cmp esi, eax
+    jge .c
+    mov eax, esi
+.c:
+    test edx, edx
+    js .fin
+    cmp edx, eax
+    jge .fin
+    mov eax, edx
+.fin:
+    cmp eax, 127
+    jne .ok
+    mov eax, -1
+.ok:
+    ret
+
+; Internal: h264_decode_b_direct(rdi=ctx, esi=bx, edx=by, ecx=bw, r8d=bh)
+; ITU-T Section 8.4.1.2.2 Spatial Direct MV prediction + colocated zero-MV check + MC.
+h264_decode_b_direct:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 48
+    ; [rsp+0]=bx, [rsp+4]=by, [rsp+8]=bw, [rsp+12]=bh
+    ; [rsp+16]=ref0, [rsp+20]=ref1, [rsp+24]=mv0, [rsp+28]=mv1
+    ; [rsp+32]=pred_flags, [rsp+36]=col_mask (u16), [rsp+40]=direct_zero_flag
+    mov rbx, rdi
+    mov [rsp + 0], esi
+    mov [rsp + 4], edx
+    mov [rsp + 8], ecx
+    mov [rsp + 12], r8d
+
+    ; Derive refIdxL0 and refIdxL1 via shared 2-iteration loop over list = 0..1
+    xor r14d, r14d
+.dir_ref_l:
+    cmp r14d, 2
+    jae .dir_ref_done
+    mov [rbx + H_CUR_MV_LIST], r14d
+    mov rdi, rbx
+    mov esi, -1
+    xor edx, edx
+    call h264_get_nb_mv
+    mov r12d, edx               ; rA
+    mov rdi, rbx
+    xor esi, esi
+    mov edx, -1
+    call h264_get_nb_mv
+    mov r13d, edx               ; rB
+    mov rdi, rbx
+    mov esi, 4
+    mov edx, -1
+    call h264_get_nb_mv
+    test ecx, ecx
+    jnz .dir_c_ok
+    mov rdi, rbx
+    mov esi, -1
+    mov edx, -1
+    call h264_get_nb_mv
+.dir_c_ok:
+    mov edi, r12d
+    mov esi, r13d
+    call h264_min_pos_ref
+    mov [rsp + 16 + r14*4], eax
+    inc r14d
+    jmp .dir_ref_l
+.dir_ref_done:
+    mov dword [rbx + H_CUR_MV_LIST], 0
+
+    mov dword [rsp + 24], 0
+    mov dword [rsp + 28], 0
+    mov dword [rsp + 40], 0     ; directZeroPredFlag = 0
+
+    ; If both ref0 < 0 && ref1 < 0 -> directZeroPredFlag = 1, ref0=0, ref1=0, mv0=0, mv1=0
+    mov eax, [rsp + 16]
+    and eax, [rsp + 20]
+    jns .has_ref
+    mov dword [rsp + 40], 1
+    mov dword [rsp + 16], 0
+    mov dword [rsp + 20], 0
+    mov dword [rsp + 32], 3
+    jmp .fetch_col
+
+.has_ref:
+    xor r14d, r14d              ; pred_flags
+    cmp dword [rsp + 16], 0
+    jl .chk_mv1
+    or r14d, 1
+    mov dword [rbx + H_CUR_MV_LIST], 0
+    mov rdi, rbx
+    xor esi, esi
+    xor edx, edx
+    mov ecx, 4
+    mov r8d, [rsp + 16]
+    xor r9d, r9d
+    call h264_predict_mv
+    mov [rsp + 24], eax
+.chk_mv1:
+    cmp dword [rsp + 20], 0
+    jl .set_pf
+    or r14d, 2
+    mov dword [rbx + H_CUR_MV_LIST], 1
+    mov rdi, rbx
+    xor esi, esi
+    xor edx, edx
+    mov ecx, 4
+    mov r8d, [rsp + 20]
+    xor r9d, r9d
+    call h264_predict_mv
+    mov [rsp + 28], eax
+.set_pf:
+    mov dword [rbx + H_CUR_MV_LIST], 0
+    mov [rsp + 32], r14d
+
+.fetch_col:
+    ; Fetch colocated zero-MV 16-bit mask from RefPicList1[0]
+    xor eax, eax
+    mov r8, [rbx + H_COL_ZERO_PTR]
+    test r8, r8
+    jz .col_ok
+    mov ecx, [rbx + H_REF_L1]   ; dpb slot of L1[0]
+    mov edx, [rbx + H_MB_COUNT]
+    imul rcx, rdx
+    add ecx, [rbx + H_CUR_MB_IDX]
+    movzx eax, word [r8 + rcx*2]
+.col_ok:
+    mov [rsp + 36], eax
+
+    ; Run per-8x8 quadrant inside [bx..bx+bw, by..by+bh] (direct_8x8_inference)
+    mov r12d, [rsp + 4]         ; qy = by
+    mov r14d, r12d
+    add r14d, [rsp + 12]        ; by + bh
+.qy_l:
+    cmp r12d, r14d
+    jae .done
+    mov r13d, [rsp + 0]         ; qx = bx
+    mov r15d, r13d
+    add r15d, [rsp + 8]         ; bx + bw
+.qx_l:
+    cmp r13d, r15d
+    jae .qy_n
+    ; Corner 4x4 block in this 8x8 quadrant: ((qx?3:0), (qy?3:0))
+    xor ecx, ecx
+    test r13d, r13d
+    jz .c_y
+    add ecx, 3
+.c_y:
+    test r12d, r12d
+    jz .c_chk
+    add ecx, 12
+.c_chk:
+    mov r8d, [rsp + 24]         ; mv0_q
+    mov r9d, [rsp + 28]         ; mv1_q
+    cmp dword [rsp + 40], 0
+    jne .q_go
+    bt dword [rsp + 36], ecx
+    jnc .q_go
+    cmp dword [rsp + 16], 0
+    jne .cz1
+    xor r8d, r8d
+.cz1:
+    cmp dword [rsp + 20], 0
+    jne .q_go
+    xor r9d, r9d
+.q_go:
+    ; Store L0 and L1 MVs for this 8x8 quadrant
+    push r8
+    push r9
+    test dword [rsp + 32 + 16], 1
+    jz .st_q1
+    mov dword [rbx + H_CUR_MV_LIST], 0
+    mov eax, [rsp + 16 + 16]
+    push rax
+    mov rdi, rbx
+    mov esi, r13d
+    mov edx, r12d
+    mov ecx, 2
+    mov r8d, 2
+    mov r9d, [rsp + 8 + 8]      ; mv0_q
+    call h264_store_part_mv
+    add rsp, 8
+.st_q1:
+    test dword [rsp + 32 + 16], 2
+    jz .mc_q
+    mov dword [rbx + H_CUR_MV_LIST], 1
+    mov eax, [rsp + 20 + 16]
+    push rax
+    mov rdi, rbx
+    mov esi, r13d
+    mov edx, r12d
+    mov ecx, 2
+    mov r8d, 2
+    mov r9d, [rsp + 0 + 8]      ; mv1_q
+    call h264_store_part_mv
+    add rsp, 8
+    mov dword [rbx + H_CUR_MV_LIST], 0
+.mc_q:
+    pop r9                      ; mv1_q
+    pop r8                      ; mv0_q
+    ; Pack refs: lo16=ref0, hi16=ref1
+    mov eax, [rsp + 20]
+    shl eax, 16
+    mov edx, [rsp + 16]
+    and edx, 0xFFFF
+    or eax, edx
+    push r9                     ; mv1
+    push r8                     ; mv0
+    push rax                    ; refs
+    mov rdi, rbx
+    mov esi, r13d
+    mov edx, r12d
+    mov ecx, 2
+    mov r8d, 2
+    mov r9d, [rsp + 32 + 24]    ; pred_flags
+    call h264_mc_b_partition
+    add rsp, 24
+
+    add r13d, 2
+    jmp .qx_l
+.qy_n:
+    add r12d, 2
+    jmp .qy_l
+
+.done:
+    add rsp, 48
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; Internal: h264_decode_b_skip_mb(rdi=ctx)
+h264_decode_b_skip_mb:
+    push rbx
+    mov rbx, rdi
+    mov r8, [rbx + H_CUR_MB_PTR]
+    mov byte [r8 + MBI_TYPE], 8
+    mov byte [r8 + MBI_IS_INTRA], 0
+    mov byte [r8 + MBI_IS_SKIP], 1
+    mov byte [r8 + MBI_IS_DIRECT], 1
+    mov dword [rbx + H_LAST_QP_DELTA], 0
+    mov eax, [rbx + H_CUR_QP]
+    mov [r8 + MBI_QP], al
+    mov rdi, rbx
+    xor esi, esi
+    xor edx, edx
+    mov ecx, 4
+    mov r8d, 4
+    call h264_decode_b_direct
+    pop rbx
+    ret
+
+; Internal: h264_decode_b_mb(rdi=ctx, esi=b_mb_type) -> rax (0 ok, -1 err)
+h264_decode_b_mb:
+    cmp esi, 23
+    jb .is_b_inter
+    sub esi, 23
+    jmp h264_decode_intra_mb
+
+.is_b_inter:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 64
+    ; [rsp+0]=b_type, [rsp+4]=shape, [rsp+8]=dir0, [rsp+12]=dir1
+    ; [rsp+16]=ref0_0, [rsp+20]=ref0_1, [rsp+24]=ref1_0, [rsp+28]=ref1_1
+    ; [rsp+32]=mv0_0,  [rsp+36]=mv0_1,  [rsp+40]=mv1_0,  [rsp+44]=mv1_1
+    ; [rsp+48]=max_ref0, [rsp+52]=max_ref1, [rsp+56]=cbp_l, [rsp+60]=cbp_c
+
+    mov rbx, rdi
+    mov [rsp + 0], esi
+    mov r12, [rbx + H_CUR_MB_PTR]
+    mov byte [r12 + MBI_TYPE], 9
+    mov byte [r12 + MBI_IS_INTRA], 0
+
+    mov eax, [rbx + H_NUM_REF_L0]
+    dec eax
+    mov [rsp + 48], eax
+    mov eax, [rbx + H_NUM_REF_L1]
+    dec eax
+    mov [rsp + 52], eax
+
+    lea r8, [rel h264_b_mb_desc]
+    movzx eax, byte [r8 + rsi*2]        ; shape (0..4)
+    mov [rsp + 4], eax
+    movzx ecx, byte [r8 + rsi*2 + 1]
+    mov edx, ecx
+    and edx, 3
+    mov [rsp + 8], edx                  ; dir0
+    shr ecx, 2
+    and ecx, 3
+    mov [rsp + 12], ecx                 ; dir1
+
+    cmp eax, 0
+    je .b_dir16
+    cmp eax, 4
+    je .b_8x8
+
+    ; --- Shapes 1 (16x16), 2 (16x8), 3 (8x16) ---
+    mov qword [rsp + 16], 0     ; ref0_0, ref0_1
+    mov qword [rsp + 24], 0     ; ref1_0, ref1_1
+    mov qword [rsp + 32], 0     ; mv0_0, mv0_1
+    mov qword [rsp + 40], 0     ; mv1_0, mv1_1
+
+    mov r14d, 4                 ; bw
+    mov r15d, 4                 ; bh
+    cmp eax, 2
+    jne .g_chk3
+    mov r15d, 2
+    jmp .b_refs_init
+.g_chk3:
+    cmp eax, 3
+    jne .b_refs_init
+    mov r14d, 2
+
+.b_refs_init:
+    ; Unified loop: list = 0..1, part = 0..(shape>=2 ? 1 : 0)
+    xor r13d, r13d              ; list = 0 then 1
+.b_ref_list:
+    cmp r13d, 2
+    jae .b_mvs_init
+    mov [rbx + H_CUR_MV_LIST], r13d
+    xor ebp, ebp                ; part = 0..1
+.b_ref_part:
+    test ebp, ebp
+    jz .brp_go
+    cmp dword [rsp + 4], 1
+    je .b_ref_ln
+.brp_go:
+    mov eax, [rsp + 8 + rbp*4]  ; dir_p
+    mov ecx, r13d
+    inc ecx                     ; mask: 1 (L0) or 2 (L1)
+    test eax, ecx
+    jz .b_ref_pn
+    ; Compute (bx, by) for part p
+    xor esi, esi
+    xor edx, edx
+    test ebp, ebp
+    jz .brp_rd
+    cmp dword [rsp + 4], 2
+    je .brp_168
+    mov esi, 2
+    jmp .brp_rd
+.brp_168:
+    mov edx, 2
+.brp_rd:
+    xor eax, eax
+    cmp dword [rsp + 48 + r13*4], 0
+    jle .brp_st
+    push rsi
+    push rdx
+    mov rdi, rbx
+    mov ecx, [rsp + 48 + 16 + r13*4]
+    call h264_read_ref_idx
+    pop rdx
+    pop rsi
+.brp_st:
+    lea ecx, [r13d*2 + ebp]
+    mov [rsp + 16 + rcx*4], eax
+    mov rdi, rbx
+    mov ecx, r14d
+    mov r8d, r15d
+    mov r9d, eax
+    call h264_fill_part_ref
+.b_ref_pn:
+    inc ebp
+    cmp ebp, 2
+    jb .b_ref_part
+.b_ref_ln:
+    inc r13d
+    jmp .b_ref_list
+
+.b_mvs_init:
+    ; Unified loop: list = 0..1, part = 0..(shape>=2 ? 1 : 0)
+    xor r13d, r13d              ; list = 0..1
+.b_mv_list:
+    cmp r13d, 2
+    jae .run_b_mc
+    mov [rbx + H_CUR_MV_LIST], r13d
+    xor ebp, ebp                ; part = 0..1
+.b_mv_part:
+    test ebp, ebp
+    jz .bmp_go
+    cmp dword [rsp + 4], 1
+    je .b_mv_ln
+.bmp_go:
+    mov eax, [rsp + 8 + rbp*4]  ; dir_p
+    mov ecx, r13d
+    inc ecx
+    test eax, ecx
+    jz .b_mv_pn
+    ; Compute (bx, by, dir_mode) for (shape, part)
+    xor esi, esi
+    xor edx, edx
+    xor r9d, r9d
+    mov eax, [rsp + 4]
+    cmp eax, 2
+    je .bmp_168
+    cmp eax, 3
+    jne .bmp_pred
+    mov r9d, 3
+    test ebp, ebp
+    jz .bmp_pred
+    mov esi, 2
+    mov r9d, 4
+    jmp .bmp_pred
+.bmp_168:
+    mov r9d, 1
+    test ebp, ebp
+    jz .bmp_pred
+    mov edx, 2
+    mov r9d, 2
+.bmp_pred:
+    lea eax, [r13d*2 + ebp]
+    push rax                    ; [rsp+16] = idx
+    push rsi                    ; [rsp+8]  = bx
+    push rdx                    ; [rsp+0]  = by
+    mov rdi, rbx
+    mov ecx, r14d
+    mov r8d, [rsp + 16 + 24 + rax*4] ; ref
+    call h264_predict_mv
+    mov r9d, eax
+    mov rdx, [rsp + 0]
+    mov rsi, [rsp + 8]
+    mov rdi, rbx
+    mov ecx, r14d
+    mov r8d, r15d
+    call h264_read_mvd_part
+    pop rdx
+    pop rsi
+    pop r10                     ; idx
+    mov [rsp + 32 + r10*4], eax
+    mov r9d, eax
+    mov eax, [rsp + 16 + r10*4] ; ref
+    push rax
+    mov rdi, rbx
+    mov ecx, r14d
+    mov r8d, r15d
+    call h264_store_part_mv
+    add rsp, 8
+.b_mv_pn:
+    inc ebp
+    cmp ebp, 2
+    jb .b_mv_part
+.b_mv_ln:
+    inc r13d
+    jmp .b_mv_list
+
+.run_b_mc:
+    mov dword [rbx + H_CUR_MV_LIST], 0
+    xor ebp, ebp                ; part = 0..1
+.b_mc_part:
+    test ebp, ebp
+    jz .bmc_go
+    cmp dword [rsp + 4], 1
+    je .b_res
+.bmc_go:
+    xor esi, esi
+    xor edx, edx
+    test ebp, ebp
+    jz .bmc_call
+    cmp dword [rsp + 4], 2
+    je .bmc_168
+    mov esi, 2
+    jmp .bmc_call
+.bmc_168:
+    mov edx, 2
+.bmc_call:
+    mov eax, [rsp + 24 + rbp*4] ; ref1
+    shl eax, 16
+    mov r10d, [rsp + 16 + rbp*4] ; ref0
+    and r10d, 0xFFFF
+    or eax, r10d
+    mov ecx, [rsp + 40 + rbp*4] ; mv1
+    push rcx
+    mov ecx, [rsp + 32 + 8 + rbp*4] ; mv0
+    push rcx
+    push rax
+    mov rdi, rbx
+    mov ecx, r14d
+    mov r8d, r15d
+    mov r9d, [rsp + 8 + 24 + rbp*4] ; dir
+    call h264_mc_b_partition
+    add rsp, 24
+    inc ebp
+    cmp ebp, 2
+    jb .b_mc_part
+    jmp .b_res
+
+    ; --- B_Direct_16x16 (type 0) ---
+.b_dir16:
+    mov byte [r12 + MBI_IS_DIRECT], 1
+    mov rdi, rbx
+    xor esi, esi
+    xor edx, edx
+    mov ecx, 4
+    mov r8d, 4
+    call h264_decode_b_direct
+    jmp .b_res
+
+    ; --- B_8x8 (type 22) ---
+.b_8x8:
+    ; 1. Read 4 B sub_mb_types
+    xor r13d, r13d
+.b8_st:
+    cmp r13d, 4
+    jae .b8_r0_init
+    mov rdi, rbx
+    cmp dword [rbx + H_ENTROPY_MODE], 0
+    jne .b8_st_cab
+    call bs_read_ue
+    jmp .b8_st_ok
+.b8_st_cab:
+    call cabac_dec_b_sub_mb_type
+.b8_st_ok:
+    cmp eax, 12
+    ja .fail
+    mov [rbx + H_SUB_TYPES + r13*4], eax
+    test eax, eax
+    jnz .b8_stn
+    bts dword [r12 + MBI_DIRECT_8X8], r13d
+.b8_stn:
+    inc r13d
+    jmp .b8_st
+
+.b8_r0_init:
+    ; 2. Unified L0 & L1 ref_idx loop for B_8x8
+    xor r14d, r14d              ; list = 0..1
+.b8_rl:
+    cmp r14d, 2
+    jae .b8_mv0_init
+    mov [rbx + H_CUR_MV_LIST], r14d
+    xor r13d, r13d
+.b8_rs:
+    cmp r13d, 4
+    jae .b8_rln
+    lea r9, [rbx + H_SUB_REFS]
+    test r14d, r14d
+    jz .b8_rp
+    lea r9, [rbx + H_SUB_REFS1]
+.b8_rp:
+    mov dword [r9 + r13*4], 0
+    mov eax, [rbx + H_SUB_TYPES + r13*4]
+    lea r8, [rel h264_b_sub_desc]
+    movzx eax, byte [r8 + rax]
+    mov ecx, r14d
+    inc ecx
+    test eax, ecx
+    jz .b8_rsn
+    xor eax, eax
+    cmp dword [rsp + 48 + r14*4], 0
+    jle .b8_rf
+    mov esi, r13d
+    and esi, 1
+    shl esi, 1
+    mov edx, r13d
+    and edx, 2
+    mov rdi, rbx
+    mov ecx, [rsp + 48 + r14*4]
+    push r9
+    call h264_read_ref_idx
+    pop r9
+.b8_rf:
+    mov [r9 + r13*4], eax
+    mov esi, r13d
+    and esi, 1
+    shl esi, 1
+    mov edx, r13d
+    and edx, 2
+    mov rdi, rbx
+    mov ecx, 2
+    mov r8d, 2
+    mov r9d, eax
+    call h264_fill_part_ref
+.b8_rsn:
+    inc r13d
+    jmp .b8_rs
+.b8_rln:
+    inc r14d
+    jmp .b8_rl
+
+.b8_mv0_init:
+    ; 3b. Derive & store MVs/refs + MC for all B_Direct_8x8 sub-MBs FIRST
+    ; so subsequent L0/L1 sub-MBs can predict MVs from them!
+    mov dword [rbx + H_CUR_MV_LIST], 0
+    xor r13d, r13d
+.b8_dir_pre:
+    cmp r13d, 4
+    jae .b8_mv_go
+    cmp dword [rbx + H_SUB_TYPES + r13*4], 0
+    jne .b8_dp_n
+    mov esi, r13d
+    and esi, 1
+    shl esi, 1
+    mov edx, r13d
+    and edx, 2
+    mov rdi, rbx
+    mov ecx, 2
+    mov r8d, 2
+    call h264_decode_b_direct
+.b8_dp_n:
+    inc r13d
+    jmp .b8_dir_pre
+
+.b8_mv_go:
+    ; 4. Read ALL L0 MVDs (list=0) then ALL L1 MVDs (list=1) across sub-MBs 0..3!
+    xor r14d, r14d              ; list = 0 then 1
+.b8_list:
+    cmp r14d, 2
+    jae .b8_mc_init
+    mov [rbx + H_CUR_MV_LIST], r14d
+    xor r13d, r13d              ; sub = 0..3
+.b8_sub_mv:
+    cmp r13d, 4
+    jae .b8_list_n
+    mov eax, [rbx + H_SUB_TYPES + r13*4]
+    lea r8, [rel h264_b_sub_desc]
+    movzx eax, byte [r8 + rax]
+    mov ecx, r14d
+    inc ecx                     ; mask = 1 (L0) or 2 (L1)
+    test eax, ecx
+    jz .b8_sub_mvn
+    shr eax, 2                  ; shape: 1=8x8(1), 2=8x4(2), 3=4x8(2), 4=4x4(4)
+    mov [rsp + 4], eax
+    mov r15d, 1
+    cmp eax, 1
+    je .b8_p_init
+    mov r15d, 2
+    cmp eax, 4
+    jb .b8_p_init
+    mov r15d, 4
+.b8_p_init:
+    xor ebp, ebp                ; p = 0..r15d-1
+.b8_p:
+    cmp ebp, r15d
+    jae .b8_sub_mvn
+    mov esi, r13d
+    and esi, 1
+    shl esi, 1                  ; px
+    mov edx, r13d
+    and edx, 2                  ; py
+    mov ecx, 2                  ; bw
+    mov r8d, 2                  ; bh
+    mov eax, [rsp + 4]
+    cmp eax, 1
+    je .b8_pgo
+    cmp eax, 2
+    je .b8_84
+    cmp eax, 3
+    je .b8_48
+    mov ecx, 1
+    mov r8d, 1
+    mov eax, ebp
+    and eax, 1
+    add esi, eax
+    mov eax, ebp
+    shr eax, 1
+    add edx, eax
+    jmp .b8_pgo
+.b8_84:
+    mov r8d, 1
+    add edx, ebp
+    jmp .b8_pgo
+.b8_48:
+    mov ecx, 1
+    add esi, ebp
+.b8_pgo:
+    push rsi
+    push rdx
+    push rcx
+    push r8
+    mov r8d, [rbx + H_SUB_REFS + r13*4]
+    test r14d, r14d
+    jz .b8_pr
+    mov r8d, [rbx + H_SUB_REFS1 + r13*4]
+.b8_pr:
+    xor r9d, r9d
+    mov rdi, rbx
+    call h264_predict_mv
+    mov r9d, eax
+    mov r8,  [rsp + 0]
+    mov rcx, [rsp + 8]
+    mov rdx, [rsp + 16]
+    mov rsi, [rsp + 24]
+    mov rdi, rbx
+    call h264_read_mvd_part
+    mov r9d, eax
+    pop r8
+    pop rcx
+    pop rdx
+    pop rsi
+    mov eax, [rbx + H_SUB_REFS + r13*4]
+    test r14d, r14d
+    jz .b8_sr
+    mov eax, [rbx + H_SUB_REFS1 + r13*4]
+.b8_sr:
+    push rax
+    mov rdi, rbx
+    call h264_store_part_mv
+    add rsp, 8
+    inc ebp
+    jmp .b8_p
+.b8_sub_mvn:
+    inc r13d
+    jmp .b8_sub_mv
+.b8_list_n:
+    inc r14d
+    jmp .b8_list
+
+.b8_mc_init:
+    ; 5. Run MC for all 4 8x8 sub-MBs (Direct8x8 or per-4x4 from stored MBI_MV/MV1!)
+    mov dword [rbx + H_CUR_MV_LIST], 0
+    xor r13d, r13d
+.b8_mc:
+    cmp r13d, 4
+    jae .b_res
+    mov esi, r13d
+    and esi, 1
+    shl esi, 1                  ; sbx
+    mov edx, r13d
+    and edx, 2                  ; sby
+    mov eax, [rbx + H_SUB_TYPES + r13*4]
+    test eax, eax
+    jz .b8_mc_n                 ; B_Direct_8x8 already MC'd in .b8_dir_pre
+.b8_mc_sub:
+    ; Execute MC on each 4x4 block of this 8x8 sub-MB using stored MBI_MV/MV1/REF/REF1
+    lea r8, [rel h264_b_sub_desc]
+    movzx r14d, byte [r8 + rax]
+    and r14d, 3                 ; pred_flags (1, 2, or 3)
+    xor r15d, r15d              ; k = 0..3
+.b8_m4:
+    cmp r15d, 4
+    jae .b8_mc_n
+    mov esi, r13d
+    and esi, 1
+    shl esi, 1
+    mov eax, r15d
+    and eax, 1
+    add esi, eax                ; bx
+    mov edx, r13d
+    and edx, 2
+    mov eax, r15d
+    shr eax, 1
+    add edx, eax                ; by
+    mov ecx, edx
+    shl ecx, 2
+    add ecx, esi                ; ras
+    movsx eax, byte [r12 + MBI_REF1 + rcx]
+    shl eax, 16
+    movsx r8d, byte [r12 + MBI_REF + rcx]
+    and r8d, 0xFFFF
+    or eax, r8d                 ; refs
+    mov r8d, [r12 + MBI_MV1 + rcx*4]
+    push r8                     ; mv1
+    mov r8d, [r12 + MBI_MV + rcx*4]
+    push r8                     ; mv0
+    push rax                    ; refs
+    mov rdi, rbx
+    mov ecx, 1
+    mov r8d, 1
+    mov r9d, r14d
+    call h264_mc_b_partition
+    add rsp, 24
+    inc r15d
+    jmp .b8_m4
+.b8_mc_n:
+    inc r13d
+    jmp .b8_mc
+
+    ; --- B-MB Inter Residual (CBP + optional mb_qp_delta + Luma + Chroma) ---
+.b_res:
+    mov rdi, rbx
+    xor esi, esi
+    call h264_read_cbp
+    test eax, eax
+    js .fail
+    mov ecx, eax
+    and ecx, 15
+    mov [rsp + 56], ecx
+    shr eax, 4
+    mov [rsp + 60], eax
+    mov [r12 + MBI_CBP_L], cl
+    mov [r12 + MBI_CBP_C], al
+
+    or ecx, eax
+    jz .br_qp0
+    mov rdi, rbx
+    call h264_update_qp
+    jmp .br_qpd
+.br_qp0:
+    mov dword [rbx + H_LAST_QP_DELTA], 0
+.br_qpd:
+    mov eax, [rbx + H_CUR_QP]
+    mov [r12 + MBI_QP], al
+
+    mov rdi, rbx
+    mov esi, [rsp + 56]
+    call h264_decode_inter_luma_residual
+
+    mov rdi, rbx
+    mov esi, [rsp + 60]
+    call h264_decode_chroma_residual
+
+    xor eax, eax
+    jmp .out
+.fail:
+    mov rax, -1
+.out:
+    add rsp, 64
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+%ifidn __OUTPUT_FORMAT__, elf64
+section .note.GNU-stack noalloc noexec nowrite progbits
+%endif

@@ -5,12 +5,13 @@
 %include "abi.inc"
 
 extern dom_get_attr, dom_tag_from_name, data_uri_decode
+extern dom_get_shadow_root, dom_get_shadow_host
 extern mem_alloc_pages, mem_free_pages
 extern arena_strdup, arena_alloc, arena_alloc_unaligned, mem_copy, mem_zero
 extern str_casecmp, str_eq, str_eq_ci, str_find_substr_ci, dec_to_i64, hex_to_u64
 
-; Reserved slot in DomDoc (bytes 136..255) tracking external stylesheet rules
-%define DOC_EXT_CSS_COUNT   136
+; Reserved slot in DomDoc (bytes 152..255, after DOC_SHADOW_MAP_PTR/DOC_SHADOW_HOST_PTR)
+%define DOC_EXT_CSS_COUNT   152
 
 ; CssRule struct (96 bytes each, stored in DOC_CSS_RULES_PTR, up to DOM_MAX_CSS_RULES=16384)
 %define RULE_SEL_PTR        0       ; qword
@@ -102,6 +103,8 @@ g_css_cur_node_ptr: resq 1
 g_css_cur_ext:      resq 1
 g_css_cur_parent:   resq 1
 g_css_cur_pext:     resq 1
+g_css_rule_start:   resd 1
+g_css_shadow_host:  resd 1
 g_css_vp_width:     resd 1
 g_css_vp_height:    resd 1
 g_css_root_font_px: resd 1
@@ -537,6 +540,7 @@ cv_ps_ltype:        db "last-of-type", 0
 cv_ps_otype:        db "only-of-type", 0
 cv_ps_nth_type:     db "nth-of-type", 0
 cv_ps_root:         db "root", 0
+cv_ps_host:         db "host", 0
 cv_ps_empty:        db "empty", 0
 cv_ps_checked:      db "checked", 0
 cv_ps_disabled:     db "disabled", 0
@@ -17482,13 +17486,33 @@ css_match_compound:
     pop r9
     pop r8
     test eax, eax
-    jz .ps_chk_empty
+    jz .ps_chk_host
     mov eax, [r14 + NODE_PARENT]
     test eax, eax
     js .parts
     mov rcx, [rbx + DOC_NODES_PTR]
     shl rax, 7
     cmp dword [rcx + rax + NODE_TYPE], NODE_DOCUMENT
+    je .parts
+    jmp .no
+
+.ps_chk_host:
+    ; :host matches only the active Shadow DOM host node during shadow style cascade!
+    push r8
+    push r9
+    lea rdi, [r12 + r8]
+    mov rsi, r9
+    lea rdx, [rel cv_ps_host]
+    mov ecx, 4
+    call str_eq_ci
+    pop r9
+    pop r8
+    test eax, eax
+    jz .ps_chk_empty
+    mov eax, [rel g_css_shadow_host]
+    test eax, eax
+    js .no
+    cmp eax, [rsp + 16]
     je .parts
     jmp .no
 
@@ -17905,6 +17929,30 @@ css_match_compound:
     test eax, eax
     jnz .do_is_where
 
+    ; :host(compound-selector)
+    push r8
+    push r9
+    push r10
+    push r11
+    lea rdi, [r12 + r8]
+    mov rsi, r9
+    lea rdx, [rel cv_ps_host]
+    mov ecx, 4
+    call str_eq_ci
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    test eax, eax
+    jz .ps_fn_chk_not
+    mov eax, [rel g_css_shadow_host]
+    test eax, eax
+    js .no
+    cmp eax, [rsp + 16]
+    jne .no
+    jmp .do_is_where
+
+.ps_fn_chk_not:
     ; :not(...)
     push r8
     push r9
@@ -18551,6 +18599,10 @@ css_apply_ua_defaults:
     je .ua_none
     cmp eax, TAG_SOURCE
     je .ua_none
+    cmp eax, TAG_NOSCRIPT
+    je .ua_none
+    cmp eax, TAG_SLOT
+    je .ua_slot
 
     ; <dialog> without open attribute -> DISPLAY_NONE
     cmp eax, TAG_DIALOG
@@ -18654,6 +18706,10 @@ css_apply_ua_defaults:
 .ua_none:
     mov byte [r13 + NODE_STYLE_DISPLAY], DISPLAY_NONE
     jmp .done
+
+.ua_slot:
+    mov byte [r13 + NODE_STYLE_DISPLAY], DISPLAY_CONTENTS
+    jmp .chk_hidden_attr
 
 .ua_inline:
     mov byte [r13 + NODE_STYLE_DISPLAY], DISPLAY_INLINE
@@ -19205,8 +19261,9 @@ css_style_subtree:
     call css_apply_ua_defaults
 
     ; 3. Collect ALL matching rules in a single fast-filtered pass!
-    cmp dword [rbx + DOC_CSS_RULE_COUNT], 0
-    je .after_rules
+    mov eax, [rbx + DOC_CSS_RULE_COUNT]
+    cmp eax, [rel g_css_rule_start]
+    jbe .after_rules
 
     mov eax, [r14 + NODE_TAG_ID]
     mov [rsp + 56], eax
@@ -19224,7 +19281,7 @@ css_style_subtree:
     mov [rsp + 44], eax         ; node_has_id
 
     mov r15, [rbx + DOC_CSS_RULES_PTR]
-    xor ecx, ecx                ; rule_idx = 0
+    mov ecx, [rel g_css_rule_start] ; rule_idx = g_css_rule_start
 .collect_loop:
     cmp ecx, [rbx + DOC_CSS_RULE_COUNT]
     jae .sort_matched
@@ -19673,6 +19730,22 @@ css_style_subtree:
     jmp .done
 
 .recurse:
+    ; If this element hosts a ShadowRoot, parse its scoped <style> rules, apply :host / :host(...)
+    ; to this host node, and cascade the shadow subtree BEFORE walking light-DOM children!
+    cmp dword [r14 + NODE_TYPE], NODE_ELEMENT
+    jne .rec_children
+    mov rdi, rbx
+    mov esi, r12d
+    call dom_get_shadow_root
+    test eax, eax
+    js .rec_children
+    mov rdi, rbx
+    mov esi, r12d
+    mov edx, eax
+    mov ecx, [rsp + 32]
+    call _css_style_shadow_root
+
+.rec_children:
     mov r15d, [r14 + NODE_FIRST_CHILD]
 .cloop:
     test r15d, r15d
@@ -19801,6 +19874,8 @@ css_apply_document:
     mov dword [rel g_css_cur_node], -1
     mov qword [rel g_css_cur_node_ptr], 0
     mov qword [rel g_css_cur_ext], 0
+    mov dword [rel g_css_rule_start], 0
+    mov dword [rel g_css_shadow_host], -1
     mov dword [rel g_cur_layer], CSS_LAYER_UNLAYERED
 
     ; Zero only touched CssExt pages (min(node_count, CSS_EXT_MAX_NODES) * CE_SIZE)
@@ -19846,10 +19921,29 @@ css_apply_document:
     jne .style_next
     mov edx, [rax + rcx + NODE_TAG_ID]
     cmp edx, TAG_STYLE
-    je .do_style_tag
+    je .chk_sh_style
     cmp edx, TAG_LINK
-    je .do_link_data_css
+    je .chk_sh_link
     jmp .style_next
+
+.chk_sh_style:
+    mov rdi, rbx
+    mov esi, r13d
+    call _css_node_in_shadow
+    test eax, eax
+    jnz .style_next
+    mov rax, [rbx + DOC_NODES_PTR]
+    mov rcx, r13
+    shl rcx, 7
+    jmp .do_style_tag
+
+.chk_sh_link:
+    mov rdi, rbx
+    mov esi, r13d
+    call _css_node_in_shadow
+    test eax, eax
+    jnz .style_next
+    jmp .do_link_data_css
 
 .do_link_data_css:
     mov rdi, rbx
@@ -19945,3 +20039,234 @@ css_apply_document:
     pop r12
     pop rbx
     ret
+
+; ============================================================================
+; Internal: _css_node_in_shadow(rdi=doc, esi=node_idx) -> eax=1 if inside ShadowRoot, 0 else
+; Fast 1-check exit when page uses no Shadow DOM.
+; ============================================================================
+_css_node_in_shadow:
+    cmp qword [rdi + DOC_SHADOW_HOST_PTR], 0
+    je .no
+    mov r8, [rdi + DOC_NODES_PTR]
+    mov ecx, esi
+    mov edx, 128
+.walk:
+    test ecx, ecx
+    js .no
+    test edx, edx
+    jz .no
+    push rdi
+    push rcx
+    push rdx
+    push r8
+    mov esi, ecx
+    call dom_get_shadow_host
+    pop r8
+    pop rdx
+    pop rcx
+    pop rdi
+    test eax, eax
+    jns .yes
+    movsxd rax, ecx
+    shl rax, 7
+    mov ecx, [r8 + rax + NODE_PARENT]
+    dec edx
+    jmp .walk
+.yes:
+    mov eax, 1
+    ret
+.no:
+    xor eax, eax
+    ret
+
+; ============================================================================
+; Internal: _css_parse_shadow_styles(rdi=doc, esi=node_idx)
+; Recursively parses all <style> elements inside a ShadowRoot subtree.
+; ============================================================================
+_css_parse_shadow_styles:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov r12d, esi
+    test r12d, r12d
+    js .done
+    cmp r12d, [rbx + DOC_NODE_COUNT]
+    jae .done
+
+    mov rax, [rbx + DOC_NODES_PTR]
+    movsxd rcx, r12d
+    shl rcx, 7
+    cmp dword [rax + rcx + NODE_TYPE], NODE_ELEMENT
+    jne .walk_ch
+    cmp dword [rax + rcx + NODE_TAG_ID], TAG_STYLE
+    jne .walk_ch
+
+    mov r13d, [rax + rcx + NODE_FIRST_CHILD]
+.st_l:
+    test r13d, r13d
+    js .done
+    mov rax, [rbx + DOC_NODES_PTR]
+    movsxd rcx, r13d
+    shl rcx, 7
+    cmp dword [rax + rcx + NODE_TYPE], NODE_TEXT
+    jne .st_n
+    mov rdi, rbx
+    mov rsi, [rax + rcx + NODE_TEXT_PTR]
+    mov edx, [rax + rcx + NODE_TEXT_LEN]
+    call css_parse_stylesheet
+.st_n:
+    mov rax, [rbx + DOC_NODES_PTR]
+    movsxd rcx, r13d
+    shl rcx, 7
+    mov r13d, [rax + rcx + NODE_NEXT_SIBLING]
+    jmp .st_l
+
+.walk_ch:
+    mov r13d, [rax + rcx + NODE_FIRST_CHILD]
+.ch_l:
+    test r13d, r13d
+    js .done
+    mov rdi, rbx
+    mov esi, r13d
+    call _css_parse_shadow_styles
+    mov rax, [rbx + DOC_NODES_PTR]
+    movsxd rcx, r13d
+    shl rcx, 7
+    mov r13d, [rax + rcx + NODE_NEXT_SIBLING]
+    jmp .ch_l
+.done:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; Internal: _css_style_shadow_root(rdi=doc, esi=host_idx, edx=sr_idx, ecx=depth)
+; Parses shadow-scoped <style> rules, applies :host / :host(...) rules to host,
+; cascades shadow root subtree with scoped rules, then restores outer rule set.
+; ============================================================================
+_css_style_shadow_root:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    ; [rsp+0]=saved_rc, [rsp+4]=saved_rstart, [rsp+8]=saved_shost, [rsp+12]=depth
+    ; [rsp+16]=host_node_ptr, [rsp+24]=new_rc
+    sub rsp, 40
+    mov rbx, rdi
+    mov r12d, esi               ; host_idx
+    mov r13d, edx               ; sr_idx
+    mov [rsp + 12], ecx
+
+    mov eax, [rbx + DOC_CSS_RULE_COUNT]
+    mov [rsp + 0], eax          ; saved_rc
+    mov ecx, [rel g_css_rule_start]
+    mov [rsp + 4], ecx
+    mov edx, [rel g_css_shadow_host]
+    mov [rsp + 8], edx
+
+    mov [rel g_css_rule_start], eax
+    mov [rel g_css_shadow_host], r12d
+
+    ; 1. Parse all <style> elements inside the shadow root
+    mov rdi, rbx
+    mov esi, r13d
+    call _css_parse_shadow_styles
+
+    ; 2. Apply any matching :host / :host(...) shadow rules to the host element
+    mov eax, [rbx + DOC_CSS_RULE_COUNT]
+    mov [rsp + 24], eax
+    cmp eax, [rsp + 0]
+    jbe .cascade_sr
+
+    mov rax, [rbx + DOC_NODES_PTR]
+    movsxd rcx, r12d
+    shl rcx, 7
+    lea r14, [rax + rcx]
+    mov [rsp + 16], r14
+    mov [rel g_css_cur_node], r12d
+    mov [rel g_css_cur_node_ptr], r14
+    mov edi, r12d
+    call css_get_ext
+    mov [rel g_css_cur_ext], rax
+
+    mov r15d, [rsp + 0]         ; rule_idx = saved_rc
+.host_loop:
+    cmp r15d, [rsp + 24]
+    jae .host_fin
+    mov rax, [rbx + DOC_CSS_RULES_PTR]
+    imul rcx, r15, RULE_SIZE
+    lea r8, [rax + rcx]
+    ; Quick skip if selector doesn't contain ':' (cannot be :host)
+    push r8
+    mov rdi, rbx
+    mov esi, r12d
+    mov rdx, [r8 + RULE_SEL_PTR]
+    mov ecx, [r8 + RULE_SEL_LEN]
+    call css_selector_matches
+    pop r8
+    test eax, eax
+    jz .host_next
+    ; Apply custom properties (--*), normal declarations, and !important
+    push r8
+    mov rdi, r14
+    mov rsi, [r8 + RULE_DECL_PTR]
+    mov edx, [r8 + RULE_DECL_LEN]
+    mov ecx, 3
+    call css_apply_decls_mode
+    mov r8, [rsp]
+    mov rdi, r14
+    mov rsi, [r8 + RULE_DECL_PTR]
+    mov edx, [r8 + RULE_DECL_LEN]
+    xor ecx, ecx
+    call css_apply_decls_mode
+    pop r8
+    test dword [r8 + RULE_FLAGS], RFLAG_HAS_IMP
+    jz .host_next
+    mov rdi, r14
+    mov rsi, [r8 + RULE_DECL_PTR]
+    mov edx, [r8 + RULE_DECL_LEN]
+    mov ecx, 1
+    call css_apply_decls_mode
+.host_next:
+    inc r15d
+    jmp .host_loop
+
+.host_fin:
+    cmp byte [r14 + NODE_STYLE_DISPLAY], DISPLAY_NONE
+    jne .cascade_sr
+    or dword [r14 + NODE_FLAGS], NFLAG_HIDDEN
+
+.cascade_sr:
+    ; 3. Style shadow root subtree with shadow-scoped rules & host inheritance
+    mov rdi, rbx
+    mov esi, r13d
+    mov edx, r12d               ; inherit from shadow host!
+    mov ecx, [rsp + 12]
+    inc ecx
+    call css_style_subtree
+
+    ; 4. Restore outer document stylesheet state
+    mov eax, [rsp + 0]
+    mov [rbx + DOC_CSS_RULE_COUNT], eax
+    mov eax, [rsp + 4]
+    mov [rel g_css_rule_start], eax
+    mov eax, [rsp + 8]
+    mov [rel g_css_shadow_host], eax
+
+    add rsp, 40
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+%ifidn __OUTPUT_FORMAT__, elf64
+section .note.GNU-stack noalloc noexec nowrite progbits
+%endif

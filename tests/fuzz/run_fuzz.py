@@ -39,6 +39,10 @@ TARGETS = [
     ("extensions_mv3", 5000),
     ("vp8_enc", 4000),
     ("pdf_view", 5000),
+    ("aac_lc", 8000),
+    ("mse_fmp4", 6000),
+    ("proxy_cookies", 6000),
+    ("shadow_dom", 5000),
     ("ttf", 6000),
     ("woff_woff2", 6000),
     ("brotli", 8000),
@@ -67,9 +71,13 @@ DRIVER_C = r'''
 #include <ucontext.h>
 #include <unistd.h>
 
-/* Stub required only by cdp.o / mcp.o (excluded main.o) */
+/* Stubs required only by cdp.o / mcp.o (excluded main.o) */
 int browser_navigate(void* bs, const char* url, size_t len) {
     (void)bs; (void)url; (void)len;
+    return -1;
+}
+int browser_submit_form(void* bs, int node_idx) {
+    (void)bs; (void)node_idx;
     return -1;
 }
 
@@ -166,6 +174,14 @@ extern int64_t vp8_encode_keyframe(const uint8_t* bgra, int32_t w, int32_t h, ui
 extern int32_t pdf_view_load(const uint8_t* data, size_t len, const char* title, int32_t tlen);
 extern int32_t pdf_view_render_page(void* fb, int32_t vp_y0, int32_t vp_h, int32_t scroll_y);
 extern void    pdf_view_close(void);
+extern int64_t aac_decode_adts(const uint8_t* ptr, size_t len, void** out_pcm, uint32_t* out_samples, uint32_t* out_rate, uint32_t* out_ch);
+extern int64_t mse_create(void);
+extern int64_t mse_append_buffer(int id, const uint8_t* ptr, size_t len);
+extern void    mse_close(int id);
+extern void    mse_reset_all(void);
+extern int64_t http_set_proxy(const char* url);
+extern int64_t http_cookie_set(const char* host, size_t hlen, const char* hdr, size_t hdr_len);
+extern int64_t dom_attach_shadow(void* doc, int host_idx, int mode);
 
 /* Mirror key ABI structs */
 typedef struct {
@@ -809,6 +825,36 @@ static int run_target_worker(const char* target, uint32_t count, uint32_t start_
                 pdf_view_render_page(&fb, 0, 64, 0);
             }
             pdf_view_close();
+        } else if (strcmp(target, "aac_lc") == 0) {
+            void* pcm = NULL;
+            uint32_t nsamp = 0, rate = 0, ch = 0;
+            if (aac_decode_adts(ptr, len > 32768 ? 32768 : len, &pcm, &nsamp, &rate, &ch) == 0 && pcm) {
+                size_t bytes = ((size_t)nsamp * 2 + 4095) & ~(size_t)4095;
+                if (bytes > 0) mem_free_pages(pcm, bytes);
+            }
+        } else if (strcmp(target, "mse_fmp4") == 0) {
+            int mid = (int)mse_create();
+            if (mid >= 0) {
+                mse_append_buffer(mid, ptr, len > 65536 ? 65536 : len);
+                mse_close(mid);
+            }
+            mse_reset_all();
+        } else if (strcmp(target, "proxy_cookies") == 0) {
+            char tmp_url[512];
+            size_t clen = len < 511 ? len : 511;
+            memcpy(tmp_url, ptr, clen);
+            tmp_url[clen] = 0;
+            http_set_proxy(tmp_url);
+            http_set_proxy("");
+            http_cookie_set("example.com", 11, (const char*)ptr, len > 512 ? 512 : len);
+        } else if (strcmp(target, "shadow_dom") == 0) {
+            dom_reset(doc);
+            html_parse(doc, ptr, len > 16384 ? 16384 : len);
+            int sr = (int)dom_attach_shadow(doc, 0, 1);
+            if (sr >= 0) {
+                html_parse_fragment(doc, sr, ptr, len > 4096 ? 4096 : len);
+            }
+            css_apply_document(doc);
         }
 
         disarm_timer();

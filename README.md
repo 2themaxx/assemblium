@@ -4,17 +4,18 @@
 
 <br><br>
 
-**A real, working modern web browser authored 100% directly in pure x86-64 NASM assembly — `< 1 MB` static binary, zero libc, zero C/C++/Rust, zero external libraries — shipping natively for Linux, Windows, and macOS.**
+**A real, working modern web &amp; AI-agent browser authored 100% directly in pure x86-64 NASM assembly — `< 1 MB` static binary, zero libc, zero C/C++/Rust, zero external libraries — shipping natively for Linux, Windows, and macOS.**
 
-[![Binary Size](https://img.shields.io/badge/Linux%20ELF-805.8%20KB-0ea5e9?style=for-the-badge)](BENCHMARKS.md)
+[![Binary Size](https://img.shields.io/badge/Linux%20ELF-896.1%20KB-0ea5e9?style=for-the-badge)](BENCHMARKS.md)
 [![Dependencies](https://img.shields.io/badge/Shared%20Libs-0-10b981?style=for-the-badge)](#verify-zero-dependencies)
 [![Platforms](https://img.shields.io/badge/OS-Linux%20%7C%20Windows%20%7C%20macOS-6366f1?style=for-the-badge)](#quick-start)
 [![WASM Spec](https://img.shields.io/badge/WASM%20Spec-99.87%25-22d3ee?style=for-the-badge)](#verified-third-party-proofs)
-[![Fuzzing](https://img.shields.io/badge/Fuzz%20Suite-160k%20Inputs%20%C2%B7%200%20Faults-f59e0b?style=for-the-badge)](#security-fuzzing--wx-verification)
+[![Fuzzing](https://img.shields.io/badge/Fuzz%20Suite-185k%20Inputs%20%C2%B7%200%20Faults-f59e0b?style=for-the-badge)](#security-fuzzing--wx-verification)
 
 <p>
   <a href="#live-demo">Demo</a> &middot;
   <a href="#assemblium-vs-headless-chromium">Benchmarks</a> &middot;
+  <a href="#ai-agent--scraping-superpowers">AI Agents &amp; Scraping</a> &middot;
   <a href="#what-fits-in-under-1-mb">Features</a> &middot;
   <a href="#quick-start">Quick Start</a> &middot;
   <a href="#full-screenshot-gallery">Gallery</a> &middot;
@@ -28,22 +29,22 @@
 ## Live Demo
 
 <div align="center">
-  <img src="demo/assemblium-demo.gif" alt="Assemblium v0.9.1 Live Demo" width="100%">
+  <img src="demo/assemblium-demo.gif" alt="Assemblium v0.10.0 Live Demo" width="100%">
 </div>
 
 <br>
 
-Everything below was fetched, parsed, laid out, rasterized, and encoded into PNG **entirely by an 805.8 KB pure x86-64 assembly executable** — zero Chromium, zero WebKit, zero FreeType, zero OpenSSL, zero libc:
+Everything below was fetched, parsed, laid out, rasterized, and encoded into PNG **entirely by an 896.1 KB pure x86-64 assembly executable** — zero Chromium, zero WebKit, zero FreeType, zero OpenSSL, zero FFmpeg, zero libc:
 
 <table>
   <tr>
     <td width="50%" align="center">
       <img src="demo/screenshots/spa_github_linux.png" alt="GitHub torvalds/linux rendered by Assemblium"><br>
-      <sub><b>Live GitHub (<code>torvalds/linux</code>)</b> &mdash; CSS Grid, Flexbox, SVG masks &amp; TrueType AA</sub>
+      <sub><b>Live GitHub (<code>torvalds/linux</code>)</b> &mdash; Parallel H2/H3 fetch, CSS Grid, Flexbox &amp; SVG masks</sub>
     </td>
     <td width="50%" align="center">
-      <img src="demo/screenshots/wiki_pq_h3.png" alt="Wikipedia x86-64 rendered by Assemblium"><br>
-      <sub><b>Live Wikipedia (<code>x86-64</code>)</b> &mdash; 3-column Vector 2022 layout &amp; inline photos</sub>
+      <img src="demo/screenshots/som_agent.png" alt="Set-of-Mark AI Agent Visual Grounding Screenshot"><br>
+      <sub><b>AI-Agent Set-of-Mark (<code>--screenshot-som</code>)</b> &mdash; Deterministic <code>[1]..[N]</code> bounding badges + <code>--a11y</code> refs</sub>
     </td>
   </tr>
   <tr>
@@ -52,8 +53,8 @@ Everything below was fetched, parsed, laid out, rasterized, and encoded into PNG
       <sub><b>Real Unmodified DOOM (<code>doomgeneric.wasm</code>)</b> &mdash; 1,628 FPS on W^X WASM JIT</sub>
     </td>
     <td width="50%" align="center">
-      <img src="demo/screenshots/webgpu_avx2_jit.png" alt="WebGPU 3D SDF Raymarcher with live AVX2 JIT disassembly"><br>
-      <sub><b>WebGPU 3D SDF + <code>F12</code> DevTools</b> &mdash; WGSL &rarr; live 8-wide AVX2/FMA3 JIT</sub>
+      <img src="demo/screenshots/webcomponents_mse_video.png" alt="Shadow DOM Web Components and H.264 Main CABAC + AAC-LC MSE Video"><br>
+      <sub><b>Web Components + MSE Video</b> &mdash; Shadow DOM <code>&lt;slot&gt;</code>, <code>:host</code> CSS, H.264 Main CABAC + AAC-LC</sub>
     </td>
   </tr>
 </table>
@@ -68,32 +69,44 @@ Everything below was fetched, parsed, laid out, rasterized, and encoded into PNG
   <img src="benchmarks/charts/hero_summary.png" alt="Assemblium vs Headless Chromium Live Scorecard" width="100%">
 </div>
 
-| Benchmark (All 100% Live-Measured) | Assemblium v0.9.1 | Headless Chrome 158 | Result |
+| Benchmark (All 100% Live-Measured) | Assemblium v0.10.0 | Headless Chrome 158 | Result |
 |---|---:|---:|---:|
-| **Binary Size (ELF / Runtime Dir)** | **`805.8 KB`** (`0` `.so`) | `295.3 MB` (`458.3 MB` dir, `80` `.so`) | **`375×` / `582×` smaller** |
-| **Cold Start (`--version`, p50)** | **`0.13 ms`** | `22.49 ms` | **`174×` faster** |
-| **Cold-Start &rarr; 1280&times;800 PNG (p50)** | **`7.83 ms`** (`12.8 MB`) | `296.99 ms` (`299.1 MB`) | **`38.0×` faster &middot; `23.3×` less RAM** |
-| **1,000-Page Warm CDP Crawl (1 Worker)** | **`1.39 s`** (`718 p/s`, `6.5 MB`, `1.2 s` CPU) | `19.22 s` (`52 p/s`, `575 MB`, `52.1 s` CPU) | **`13.8×` faster &middot; `88.5×` less RAM &middot; `43×` less CPU** |
-| **50-Step Warm CDP Loop (Nav+Eval+PNG)** | **`0.71 s`** (`14.2 ms/op`, `13.2 MB`) | `3.70 s` (`69.4 ms/op`, `434.8 MB`) | **`5.2×` faster &middot; `32.9×` less RAM** |
-| **12,000-Row Table Extract (`108k` Nodes)** | **`15.8 ms`** cold (`54.2 ms` warm CDP) | `1,170 ms` cold (`1,116 ms` warm CDP) | **`74.0×` faster cold &middot; `20.6×` warm** |
-| **Concurrent Isolated Agents / 16 GB RAM** | **`~3,648`** (`4.49 MB/inst`, `N=100` live) | `~89` (`183.1 MB/inst`, `N=15` live) | **`40.8×` higher density** |
-| **WASM Mandelbrot Warm (Honest V8 Check)** | `33.4 ms` (single-pass W^X baseline JIT) | **`3.7 ms`** (V8 TurboFan) | **Chrome V8 `9.0×` faster warm** |
+| **Binary Size (ELF / Runtime Dir)** | **`896.1 KB`** (`0` `.so`) | `295.3 MB` (`458.3 MB` dir, `80` `.so`) | **`337×` / `524×` smaller** |
+| **Cold Start (`--version`, p50)** | **`0.21 ms`** | `31.35 ms` | **`148×` faster** |
+| **Cold-Start &rarr; 1280&times;800 PNG (p50)** | **`10.60 ms`** (`12.6 MB`) | `409.73 ms` (`370.8 MB`) | **`38.7×` faster &middot; `29.5×` less RAM** |
+| **1,000-Page Warm CDP Crawl (1 Worker)** | **`1.27 s`** (`784 p/s`, `6.4 MB`, `1.13 s` CPU) | `23.53 s` (`42 p/s`, `576 MB`, `54.0 s` CPU) | **`18.4×` faster &middot; `90.0×` less RAM &middot; `48×` less CPU** |
+| **50-Step Warm CDP Loop (Nav+Eval+PNG)** | **`0.53 s`** (`10.2 ms/op`, `13.0 MB`) | `3.72 s` (`68.7 ms/op`, `421.1 MB`) | **`7.0×` faster &middot; `32.4×` less RAM** |
+| **12,000-Row Table Extract (`108k` Nodes)** | **`14.6 ms`** cold (`19.2 ms` warm CDP) | `820 ms` cold (`633 ms` warm CDP) | **`56.1×` faster cold &middot; `32.9×` warm** |
+| **Concurrent Isolated Agents / 16 GB RAM** | **`~3,640`** (`4.50 MB/inst`, `N=100` live) | `~89` (`182.5 MB/inst`, `N=15` live) | **`40.6×` higher density** |
+| **WASM Mandelbrot Warm (Honest V8 Check)** | `20.5 ms` (single-pass W^X baseline JIT) | **`3.3 ms`** (V8 TurboFan) | **Chrome V8 `6.2×` faster warm** |
 
 > **Full 8-suite report, all 4 charts, raw `results.json`, and candid Chrome/V8 scope caveats:** [**Read `BENCHMARKS.md`**](BENCHMARKS.md) (reproduce locally with `make bench-chromium`).
 
 ---
 
+## AI-Agent &amp; Scraping Superpowers
+
+Built directly into the `< 1 MB` binary (with **sandbox-by-default** `seccomp-bpf` + Landlock on headless/MCP/serve):
+
+- **Token-Efficient Accessibility Ref Tree (`--a11y`) &amp; Set-of-Mark (`--screenshot-som`):** Assigns deterministic `[e1]..[eN]` refs with roles, accessible names, values, and bounding boxes — and optionally paints high-contrast `[1]`, `[2]` badges directly onto PNG screenshots for vision models.
+- **10-Tool Stateful MCP Server (`--mcp`):** `assemblium_fetch`, `assemblium_links`, `assemblium_screenshot` (supports `som: true`), `assemblium_eval`, `assemblium_snapshot`, `assemblium_click`, `assemblium_type`, `assemblium_scroll`, `assemblium_wait`, and `assemblium_navigate` (URL / `back` / `forward`).
+- **Interactive Stock Playwright (`connectOverCDP`):** Full `Input.dispatchMouseEvent`, `Input.dispatchKeyEvent`, `Input.insertText`, `DOM.getBoxModel`, `Accessibility.getFullAXTree`, `Emulation.setDeviceMetricsOverride`, `Network.*Cookies`, and multi-tab `Target.createTarget` / `closeTarget`.
+- **Warm JSON REST Daemon (`assemblium serve --port 8080`):** Persistent zero-cold-start HTTP microservice (`GET /health`, `POST /v1/fetch`, `/v1/markdown`, `/v1/screenshot`, `/v1/a11y`, `/v1/extract`).
+- **Real Scraping Networking:** `--proxy` (`http://` + `HTTPS CONNECT` + Basic Auth, `socks5://` / `socks5h://` RFC 1928/1929 auth, `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`), `--header`, `--user-agent`, `--timeout`, persistent **RFC 6265 Cookie Jar** (`Set-Cookie` + `document.cookie`), parallel subresource fetching (`http_fetch_parallel` — cut live GitHub load time **-40%** and Wikipedia **-37%**!), `--main-only` Readability mode, `--select "<css>"`, `--json`, `--block-assets`, `--wait-for "<css>"`, and `--wait-network-idle <ms>`.
+
+---
+
 ## What Fits in Under 1 MB?
 
-Everything below is built from **51 shared pure-NASM core modules** + native OS backends — zero external libraries:
+Everything below is built from **54 shared pure-NASM core modules** + native OS backends — zero external libraries:
 
 | Category | What's Inside `< 1 MB` |
 |---|---|
-| **Modern Web & CSS** | HTML5 parser, CSS4 cascade (`@layer`, `@supports`, nesting, CSS variables, `calc()`/`clamp()`, `oklch()`), Flexbox, CSS Grid, Floats, SVG + `mask-image`, canonical **W3C Acid1 & Acid2 (`0` red pixels)**, TrueType Bezier rasterizer (no FreeType), WOFF/WOFF2, BiDi/RTL Arabic & CJK shaping. |
-| **Encrypted Networking** | **Post-Quantum Hybrid TLS 1.3** (`X25519MLKEM768`, FIPS 203), fail-closed X.509 certificate verification (ECDSA P-256 + RSA), **QUIC v1 / HTTP/3**, **HTTP/2**, RFC 7932 **Brotli** + gzip/DEFLATE, live WebRTC DTLS-SRTP video calls. |
-| **JS, WASM & Triple W^X JITs** | ES2022+ JS engine (**React 18**, **Preact**, **htmx**, `173/200` Test262), **WebAssembly + WASI** (**99.87%** Core Spec — runs unmodified **DOOM** at 1,628 FPS & **SQLite 3.55.0**), plus 3 strict **W^X** (`0` RWX) native compilers: JS &rarr; x86-64, WASM &rarr; x86-64, and **WebGPU WGSL &rarr; 8-wide AVX2/FMA3**. |
-| **Media, PDF & Extensions** | Pure-ASM **H.264/AVC MP4 `<video>`** (`45–46 dB PSNR`), VP8 WebP/WebM, PNG/JPEG/GIF, synced audio (`<audio>`), built-in **PDF 1.4–1.7 viewer** + Print-to-PDF, and **Chrome Manifest V3 Extensions** (`--load-extension`, `declarativeNetRequest` in `< 0.1 µs/req`). |
-| **DevTools, Automation & AI** | Multi-tab GUI (raw X11/Wayland, Win32 GDI, macOS AppKit), interactive **`F12` DevTools** (box-model inspector, live CSS editor, live JIT x86-64/AVX2 disassembler, Perf flamegraph), **stock Playwright `connectOverCDP()`**, and built-in **stdio MCP Server (`--mcp`)**. |
+| **Modern Web, Shadow DOM &amp; CSS4** | HTML5 parser, CSS4 cascade (`@layer`, `@supports`, nesting, CSS variables, `calc()`/`clamp()`, `oklch()`), Flexbox, CSS Grid, Floats, SVG + `mask-image`, **Web Components (Custom Elements v1 + Shadow DOM v1 + `<slot>` + `:host` CSS)**, canonical **W3C Acid1 &amp; Acid2 (`0` red pixels)**, TrueType Bezier rasterizer (no FreeType), WOFF/WOFF2, BiDi/RTL Arabic &amp; CJK shaping. |
+| **Encrypted Networking &amp; Scraping** | **Post-Quantum Hybrid TLS 1.3** (`X25519MLKEM768`, FIPS 203), fail-closed X.509 certificate verification (ECDSA P-256 + RSA), **QUIC v1 / HTTP/3**, **HTTP/2**, RFC 7932 **Brotli** + gzip/DEFLATE, HTTP/SOCKS5 proxies, RFC 6265 cookies, parallel subresource pool, warm `serve` HTTP API, live WebRTC DTLS-SRTP video calls. |
+| **JS, WASM &amp; Triple W^X JITs** | ES2022+ JS engine (**React 18**, **Preact**, **htmx**, `173/200` Test262, `ResizeObserver`/`IntersectionObserver`/`TextEncoder`/`structuredClone`/`trustedTypes`), **WebAssembly + WASI** (**99.87%** Core Spec — runs unmodified **DOOM** at 1,628 FPS &amp; **SQLite 3.55.0**), plus 3 strict **W^X** (`0` RWX) native compilers: JS &rarr; x86-64, WASM &rarr; x86-64, and **WebGPU WGSL &rarr; 8-wide AVX2/FMA3**. |
+| **Real Web Media, PDF &amp; Extensions** | Pure-ASM **H.264/AVC Main Profile (CABAC + B-frames) &amp; Baseline MP4**, **ISO/IEC 14496-3 AAC-LC audio decoder** (`74.7–79.4 dB SNR`, `1.000000` Pearson correlation vs FFmpeg), **Fragmented MP4 (`moof`/`trun`) + `MediaSource` (MSE)**, VP8 WebP/WebM, PNG/JPEG/GIF, built-in **PDF 1.4–1.7 viewer** + Print-to-PDF, and **Chrome Manifest V3 Extensions** (`--load-extension`). |
+| **AI Agents, DevTools &amp; Desktop GUI** | Multi-tab GUI (raw X11/Wayland, Win32 GDI, macOS AppKit), interactive **`F12` DevTools** (box-model inspector, live CSS editor, live JIT x86-64/AVX2 disassembler, Perf flamegraph), **`--a11y` + `--screenshot-som`**, **10-tool stateful MCP (`--mcp`)**, and **interactive stock Playwright `connectOverCDP()`**. |
 
 ---
 
@@ -111,14 +124,16 @@ curl -fsSL https://raw.githubusercontent.com/abedelez/assemblium/main/scripts/in
 irm https://raw.githubusercontent.com/abedelez/assemblium/main/scripts/install.ps1 | iex
 ```
 
-### Everyday CLI & Headless Usage
+### Everyday CLI, Scraping &amp; AI-Agent Usage
 
 ```bash
 ./assemblium                                                    # Launch desktop browser (assemblium://about)
 ./assemblium https://github.com/torvalds/linux                  # Open a live website
-./assemblium --headless --screenshot shot.png https://react.dev # Render 1280x800 PNG in ~8 ms
-./assemblium --headless --markdown https://news.ycombinator.com # Extract clean Markdown to stdout
-./assemblium --load-extension=extensions/assemblium-adblock https://en.wikipedia.org/wiki/X86-64
+./assemblium --headless --screenshot shot.png https://react.dev # Render 1280x800 PNG in ~10 ms
+./assemblium --headless --a11y --screenshot-som som.png https://news.ycombinator.com
+./assemblium --headless --main-only --markdown --block-assets https://en.wikipedia.org/wiki/X86-64
+./assemblium --headless --json --select "h1, a" --proxy socks5h://127.0.0.1:1080 https://example.com
+./assemblium serve --port 8080                                  # Start warm zero-cold-start JSON scraping API
 ```
 
 ### Drive with Stock Playwright (`connectOverCDP`)
@@ -130,14 +145,16 @@ const { chromium } = require("playwright-core");
 const browser = await chromium.connectOverCDP("http://127.0.0.1:9222");
 const page = browser.contexts()[0].pages()[0];
 await page.goto("https://example.com/");
+await page.fill("#q", "pure assembly");
+await page.click("#submit");
 console.log(await page.title(), await page.evaluate("21 * 2"));
 await page.screenshot({ path: "assemblium_pw.png" });
 await browser.close();
 ```
 
-### Use as an 806 KB MCP Server for Claude Code / Cursor / Codex (`--mcp`)
+### Use as an 896 KB Stateful MCP Server for Claude Code / Cursor / Codex (`--mcp`)
 
-Exposes `assemblium_fetch`, `assemblium_links`, `assemblium_screenshot`, and `assemblium_eval` over stdio JSON-RPC 2.0:
+Exposes 10 stdio JSON-RPC 2.0 tools (`fetch`, `links`, `screenshot` w/ `som:true`, `eval`, `snapshot`, `click`, `type`, `scroll`, `wait`, `navigate`):
 
 ```json
 {
@@ -150,12 +167,12 @@ Exposes `assemblium_fetch`, `assemblium_links`, `assemblium_screenshot`, and `as
 }
 ```
 
-### `FROM scratch` Docker Container (`805.8 KB`)
+### `FROM scratch` Docker Container (`896.1 KB`)
 
 ```bash
-docker build -t assemblium:v0.9.1 .
+docker build -t assemblium:v0.10.0 .
 docker run --rm -v /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro \
-  assemblium:v0.9.1 --headless --markdown https://example.com/
+  assemblium:v0.10.0 --headless --markdown https://example.com/
 ```
 
 ---
@@ -165,6 +182,16 @@ docker run --rm -v /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certific
 Every screenshot below was rendered directly by `./assemblium`:
 
 <table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="demo/screenshots/wiki_pq_h3.png" alt="Wikipedia x86-64"><br>
+      <sub><b><code>en.wikipedia.org/wiki/X86-64</code></b> &mdash; 3-column Vector 2022 layout &amp; inline photos</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="demo/screenshots/webgpu_avx2_jit.png" alt="WebGPU 3D SDF Raymarcher with live AVX2 JIT disassembly"><br>
+      <sub><b>WebGPU 3D SDF + <code>F12</code> DevTools</b> &mdash; WGSL &rarr; live 8-wide AVX2/FMA3 JIT</sub>
+    </td>
+  </tr>
   <tr>
     <td width="50%" align="center">
       <img src="demo/screenshots/spa_react_dev.png" alt="react.dev"><br>
@@ -191,14 +218,14 @@ Every screenshot below was rendered directly by `./assemblium`:
       <sub><b><code>news.ycombinator.com</code></b> &mdash; Clean Table Layout</sub>
     </td>
     <td width="50%" align="center">
-      <img src="demo/screenshots/lobsters_gui.png" alt="lobste.rs"><br>
-      <sub><b><code>lobste.rs</code></b> &mdash; Live PQ HTTP/3 Render</sub>
+      <img src="demo/screenshots/youtube_watch.png" alt="Live YouTube watch page SSR shell over PQ HTTP/3"><br>
+      <sub><b>Live <code>youtube.com/watch</code></b> &mdash; Fail-closed PQ <code>X25519MLKEM768</code> + HTTP/3 SSR shell (0 site hacks)</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
       <img src="demo/screenshots/video_h264_mp4.png" alt="Pure-ASM H.264 MP4 Video"><br>
-      <sub><b>HTML5 <code>&lt;video&gt;</code></b> &mdash; Pure-ASM H.264/AVC MP4 (45–46 dB PSNR)</sub>
+      <sub><b>HTML5 <code>&lt;video&gt;</code></b> &mdash; Pure-ASM H.264/AVC Main &amp; Baseline MP4 + AAC-LC</sub>
     </td>
     <td width="50%" align="center">
       <img src="demo/screenshots/extensions_mv3.png" alt="Chrome Manifest V3 Extensions"><br>
@@ -231,7 +258,7 @@ Every screenshot below was rendered directly by `./assemblium`:
       <sub><b>Canonical W3C Acid2</b> &mdash; Exact Upstream HTML, <b>0 Red Pixels</b></sub>
     </td>
     <td width="50%" align="center">
-      <img src="demo/screenshots/about_gui.png" alt="assemblium://about v0.9.1"><br>
+      <img src="demo/screenshots/about_gui.png" alt="assemblium://about v0.10.0"><br>
       <sub><b><code>assemblium://about</code></b> &mdash; Built-In Diagnostics &amp; Launchpad</sub>
     </td>
   </tr>
@@ -250,12 +277,12 @@ $ readelf -d ./assemblium
 
 There is no dynamic section in this file.
 $ wc -c ./assemblium
-825160 ./assemblium
+917640 ./assemblium
 ```
 
 | Platform | Output Format | System Libraries Linked | Build Command |
 |---|---|---|---|
-| **Linux x86-64** | Static ELF (`805.8 KB` / `825,160 B`) | **0 shared libraries** (raw Linux syscalls only) | `make assemblium` |
+| **Linux x86-64** | Static ELF (`896.1 KB` / `917,640 B`) | **0 shared libraries** (raw Linux syscalls only) | `make assemblium` |
 | **Windows x86-64** | Native PE (`< 1.00 MB`, verified on `windows-latest`) | Windows OS DLLs only (`kernel32`, `ws2_32`, `user32`, `gdi32`, `bcrypt`, `crypt32`, `winmm` — **0 `msvcrt`/`ucrt`**) | `make windows` |
 | **macOS x86-64 (Intel & Apple Silicon via Rosetta 2)** | Ad-hoc signed Mach-O (`< 1.00 MB`, verified on `macos-15`) | Apple system frameworks only (`libSystem`, `libobjc`, `AppKit`, `CoreGraphics`, `Foundation`, `AudioToolbox`) | `make macos` |
 
@@ -266,21 +293,21 @@ $ wc -c ./assemblium
 
 Every unmodified third-party proof artifact is fetched into gitignored `build/third_party/` and verified by exact SHA-256 hash (`scripts/fetch_third_party.sh`, `make test`). Zero C code or copyrighted WADs are linked into `./assemblium` or committed to git.
 
-| Artifact | Upstream Source | Exact SHA-256 | Verified Result in Assemblium v0.9.1 |
+| Artifact | Upstream Source | Exact SHA-256 | Verified Result in Assemblium v0.10.0 |
 |---|---|---|---|
-| **W3C Acid1** | `w3.org/Style/CSS/Test/CSS1/current/test5526c.htm` | `6dcacbb4314074283548010682dcb632abe459852f38f18c41abc8a33d321097` | Visual & layout pass (`acid1_real.png`) |
+| **W3C Acid1** | `w3.org/Style/CSS/Test/CSS1/current/test5526c.htm` | `6dcacbb4314074283548010682dcb632abe459852f38f18c41abc8a33d321097` | Visual &amp; layout pass (`acid1_real.png`) |
 | **W3C Acid2** | `webstandards.org/files/acid2/test.html` | `ccffefa07119107ccd77271292c0d23d67b9753402b1176f6f620b0e61840a17` | Iconic yellow smiley face, **`0` red pixels** (`acid2_real.png`) |
 | **DOOM (`doomgeneric.wasm`)** | `github.com/ozkl/doomgeneric` (`wasm32-wasip1`, 774,516 B) | `f21b53e9e9282a9ef0e9c0ba80f224a5da50f8df0e4c73f9ee010bf21ad22608` | **836/836 funcs** W^X JIT (2.0 ms), **1,627.7 FPS** (`--wad` supports `DOOM1.WAD`) |
 | **Freedoom Phase 1 IWAD** | `freedoom/freedoom` v0.13.0 (BSD-3-Clause, 28.8 MB) | `7323bcc168c5a45ff10749b339960e98314740a734c30d4b9f3337001f9e703d` | Loaded via pure-ASM WASI Preview1 |
 | **SQLite 3.55.0 (`sqlite3.wasm`)** | `sqlite.org/2026/sqlite-amalgamation-3550000.zip` (1.41 MB) | `aa2db0c12d96317eaf06ad396c4ae023ebfe9d9ba42e6da258bd6ea0ec8e0e74` | **1,451/1,451 funcs** W^X JIT (8.2 ms), `CREATE`/`INSERT`/`JOIN`/`SUM` in **0.3 ms** |
 | **React 18.3.1** | `unpkg.com/react@18.3.1/umd/react.production.min.js` | `d949f1c3687aedadcedac85261865f29b17cd273997e7f6b2bfc53b2f9d4c4dd` | Fiber `createRoot` + `useState` + delegated click verified |
 | **ReactDOM 18.3.1** | `unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js` | `35f4f974f4b2bcd44da73963347f8952e341f83909e4498227d4e26b98f66f0d` | 131.8 KB unmodified production bundle (`react18_real.png`) |
-| **Preact 10.24.3 + Hooks** | `unpkg.com/preact@10.24.3/dist/preact.umd.js` | `690684b754dba8c5fa319e0961e4720a8b97157cc532ef8fee98dd1783391df5` | Stateful `useState` mount, click & VDOM diff (`Count:1 -> Count:2`) |
+| **Preact 10.24.3 + Hooks** | `unpkg.com/preact@10.24.3/dist/preact.umd.js` | `690684b754dba8c5fa319e0961e4720a8b97157cc532ef8fee98dd1783391df5` | Stateful `useState` mount, click &amp; VDOM diff (`Count:1 -> Count:2`) |
 | **htmx 2.0.4** | `unpkg.com/htmx.org@2.0.4/dist/htmx.min.js` | `e209dda5c8235479f1066defc7750e1dbcd5a5c1808b7792fc2e6733768fb447` | Live `hx-get` XHR + `DOMParser` fragment swap |
 | **WebAssembly Core Spec** | `github.com/WebAssembly/spec` (45 official `.wast` suites) | Official upstream checkout | **14,499 / 14,518 assertions passed (99.87%)** |
 | **TC39 Test262 (200-Test Suite)** | `github.com/tc39/test262` (200 unmodified tests / 22 categories) | Official upstream checkout | **173 / 200 passed (86.5%) &middot; `0` crashes** (15/22 categories at 100%) |
-| **H.264/AVC Baseline MP4** | Real `ffmpeg -c:v libx264 -profile:v baseline` + PCM audio | Generated per test run | **44.92–46.24 dB PSNR** across I-frames & P-frames vs `ffmpeg` |
-| **RFC 7932 Brotli Dict** | Official 122,784-byte RFC 7932 Appendix A dictionary | `20e42eb1b511c21806d4d227d07e5dd06877d8ce7b3a817f378f313653f35c70` | DEFLATE-compressed to 58.1 KB in `.rodata`; 35/35 byte-identical to Node `zlib` |
+| **H.264 Main CABAC + AAC-LC + fMP4 MSE** | Real `ffmpeg -c:v libx264 -profile:v main -bf 2 -c:a aac` | Generated per test run | **33.3–45.0 dB video PSNR** (Baseline `44.9–46.2 dB`), **74.7–79.4 dB AAC SNR** (`1.000000` Pearson corr) |
+| **RFC 7932 Brotli Dict** | Official 122,784-byte RFC 7932 Appendix A dictionary | `20e42eb1b511c21806d4d227d07e5dd06877d8ce7b3a817f378f13653f35c70` | DEFLATE-compressed to 58.1 KB in `.rodata`; 35/35 byte-identical to Node `zlib` |
 
 </details>
 
@@ -290,22 +317,22 @@ Every unmodified third-party proof artifact is fetched into gitignored `build/th
 <br>
 
 - **Post-Quantum Fail-Closed TLS 1.3:** Hybrid `X25519MLKEM768` (FIPS 203 `0x11EC`) + hardware `AES-NI`/`PCLMULQDQ` AES-128-GCM + SSE2 ChaCha20-Poly1305 + strict X.509 hostname/expiry/chain verification against system trust stores (`/etc/ssl/certs/ca-certificates.crt`, Windows `"ROOT"` via `Crypt32`, macOS `/etc/ssl/cert.pem`). Forged, expired, self-signed, and wrong-host certs fail closed (`--insecure` is strictly opt-in).
-- **Multi-Process Site Isolation (`--isolate`):** Browser Compositor + per-origin isolated renderer processes communicating via `AF_UNIX` `SOCK_SEQPACKET` + zero-copy `memfd_create` shared framebuffers, locked down with raw `seccomp-bpf` + Landlock (Linux), Job Objects (Windows), and Seatbelt (macOS).
+- **Sandbox-by-Default + Multi-Process Site Isolation (`--isolate`):** Headless, `--mcp`, and `serve` modes automatically apply `seccomp-bpf` + Landlock lockdown (`--no-sandbox` opt-out; graceful fallback on nested containers), while `--isolate` runs per-origin isolated renderer processes over `AF_UNIX` `SOCK_SEQPACKET` + zero-copy `memfd_create` shared framebuffers (Job Objects on Windows, Seatbelt on macOS).
 - **Strict `W^X` Enforcement:** Zero `RWX` (`rwxp`) memory mappings across all 3 native JITs (JS x86-64 JIT, WASM x86-64 JIT, and WebGPU WGSL AVX2/FMA3 JIT) — every code buffer allocates `PROT_READ|PROT_WRITE` and flips to `PROT_READ|PROT_EXEC` before execution.
-- **160,000-Input Adversarial Fuzz Suite (`tests/fuzz/run_fuzz.py`):** 160,000 malformed inputs across **25 subsystems** with `PROT_NONE` guard pages in `3.19 s` &rarr; **`0` faults, `0` hangs, `0` RWX mappings**.
+- **185,000-Input Adversarial Fuzz Suite (`tests/fuzz/run_fuzz.py`):** 185,000 malformed inputs across **29 subsystems** (including AAC-LC, fMP4/MSE, proxy/cookie parsers, and Shadow DOM) with `PROT_NONE` guard pages in `6.01 s` &rarr; **`0` faults, `0` hangs, `0` RWX mappings**.
 
 </details>
 
 <details>
-<summary><strong>Cross-OS Pure-NASM Architecture (75 Assembly Files, 243,600 Lines)</strong></summary>
+<summary><strong>Cross-OS Pure-NASM Architecture (78 Assembly Files, 269,653 Lines)</strong></summary>
 
 <br>
 
-1. **51 Shared Core Modules (`SRCS_COMMON` — zero raw `syscall` instructions, internal System V AMD64 ABI, assembles identically under `nasm -f elf64`, `nasm -f win64`, and `nasm -f macho64`):**
-   - `src/net/`: `mlkem768.asm`, `x509.asm`, `tls13.asm`, `quic.asm`, `h3.asm`, `h2.asm`, `http.asm`, `dns.asm`, `inflate.asm`, `brotli.asm`, `vp8_enc.asm`, `webrtc.asm`, `cdp.asm`, `mcp.asm`
+1. **54 Shared Core Modules (`SRCS_COMMON` — zero raw `syscall` instructions, internal System V AMD64 ABI, assembles identically under `nasm -f elf64`, `nasm -f win64`, and `nasm -f macho64`):**
+   - `src/net/`: `mlkem768.asm`, `x509.asm`, `tls13.asm`, `quic.asm`, `h3.asm`, `h2.asm`, `http.asm`, `dns.asm`, `inflate.asm`, `brotli.asm`, `vp8_enc.asm`, `webrtc.asm`, `cdp.asm`, `mcp.asm`, `serve.asm`
    - `src/dom/`: `html.asm`, `css.asm`
    - `src/js/`: `vm.asm`, `es_std.asm`, `regex.asm`, `modules.asm`, `sw.asm`, `jit.asm`, `wasm.asm`, `wasm_jit.asm`, `wasi.asm`
-   - `src/render/`: `layout.asm`, `fb.asm`, `ttf.asm`, `font.asm`, `woff.asm`, `woff2.asm`, `png.asm`, `jpeg.asm`, `gif.asm`, `svg.asm`, `vp8.asm`, `h264.asm`, `audio_dec.asm`, `mp4.asm`, `canvas.asm`, `webgl.asm`, `webgpu.asm`, `pdf.asm`, `pdf_view.asm`, `devtools.asm`
+   - `src/render/`: `layout.asm`, `a11y.asm`, `fb.asm`, `ttf.asm`, `font.asm`, `woff.asm`, `woff2.asm`, `png.asm`, `jpeg.asm`, `gif.asm`, `svg.asm`, `vp8.asm`, `h264.asm`, `aac.asm`, `audio_dec.asm`, `mp4.asm`, `canvas.asm`, `webgl.asm`, `webgpu.asm`, `pdf.asm`, `pdf_view.asm`, `devtools.asm`
    - `src/sys/extensions.asm`, `src/media/audio.asm`, `src/cli/markdown.asm`, `src/main.asm`, `src/mem.asm`, `src/util.asm`
 2. **3 Native OS Backends (80-symbol OS contract):**
    - **Linux (`src/sys.asm`, `src/sys/{threads,ipc,isolation,alsa,storage}.asm`, `src/render/{x11,wayland}.asm`):** 100% raw Linux syscalls, 0 shared libraries.
@@ -320,32 +347,33 @@ Every unmodified third-party proof artifact is fetched into gitignored `build/th
 <br>
 
 ```bash
-make                                  # Linux x64: builds stripped ./assemblium (805.8 KB) & ./assemblium-debug
+make                                  # Linux x64: builds stripped ./assemblium (896.1 KB) & ./assemblium-debug
 make windows                          # Windows x64: pure NASM assemblium.exe (< 1.00 MB, lld-link /nodefaultlib)
 make macos                            # macOS x64 (Rosetta 2): pure NASM assemblium-macos-x64 (< 1.00 MB)
 make verify                           # Verifies ELF size (< 1.00 MB), ldd, and readelf -d
 bash scripts/fetch_third_party.sh     # Fetches/builds unmodified DOOM, Freedoom, SQLite, WASM spec, & Test262
-make test                             # Runs all 31 automated test suites
+make test                             # Runs all 36 automated test suites
 make bench-chromium                   # Runs all 8 live Assemblium vs Headless Chromium suites -> benchmarks/results.json
 python3 benchmarks/render_charts.py   # Regenerates all 4 charts + hero banner from benchmarks/results.json
-python3 tests/fuzz/run_fuzz.py        # Runs 160,000-input adversarial fuzz suite across 25 subsystems
-make release                          # Packages build/release/assemblium-v0.9.1-linux-x86_64.tar.gz + SHA256SUMS
+python3 tests/fuzz/run_fuzz.py        # Runs 185,000-input adversarial fuzz suite across 29 subsystems
+make release                          # Packages build/release/assemblium-v0.10.0-linux-x86_64.tar.gz + SHA256SUMS
 ```
 
 </details>
 
 <details>
-<summary><strong>Honest Scope &amp; Explicit Limitations (v0.9.1)</strong></summary>
+<summary><strong>Honest Scope &amp; Explicit Limitations (v0.10.0)</strong></summary>
 
 <br>
 
-Assemblium is an experimental pure-assembly browser engine — **not** a drop-in Blink/Gecko/V8 replacement for arbitrary complex web apps:
+Assemblium is an experimental pure-assembly browser engine — **not** a drop-in Blink/Gecko/V8 replacement for arbitrary multi-megabyte enterprise web apps:
 
 - **Platform notes:** Linux x86-64 uses raw Linux syscalls with `0` shared libraries. Windows x64 imports only standard Windows OS DLLs (`kernel32`/`ws2_32`/`user32`/`gdi32`/`bcrypt`/`crypt32`/`winmm`, `0` `msvcrt`/`ucrt`). macOS ships x86-64 Mach-O running natively on Intel Macs and transparently via **Rosetta 2** on Apple Silicon (not native ARM64 assembly) using only Apple system frameworks.
-- **Media subset:** `h264.asm` implements ITU-T H.264/AVC **Baseline profile (`profile_idc=66`, CAVLC, I &amp; P frames, 8-bit 4:2:0)** — Main/High profiles (CABAC, B-frames, 10-bit) and AV1/HEVC are not supported. `audio_dec.asm` decodes PCM, µ-law/A-law, IMA ADPCM, and WAV (no AAC-LC/Opus/MP3 yet). `vp8.asm`/`vp8_enc.asm` implement intra keyframes (`VP8 ` WebP and WebM/SRTP keyframes; no VP8 P-frames, VP8L, or VP9).
+- **Live YouTube &amp; Mega-SPA honesty:** `https://www.youtube.com/`, `youtube.com/watch?v=...`, and `youtube.com/embed/...` all fetch cleanly over fail-closed Post-Quantum `X25519MLKEM768` + HTTP/3 QUIC v1 + `seccomp-bpf` with `0` crashes and **zero YouTube-specific code anywhere in `src/`**. YouTube's watch page renders its authentic initial SSR shell/skeleton UI, while full client-side hydration of YouTube's ~4.5 MB Google Closure/Polymer `desktop_polymer.js` + `base.js` player bundle (and anti-bot PO-token streaming) remains beyond our `< 1 MB` JS/WebIDL subset. Full end-to-end Web Components (`<video-card>`, Shadow DOM v1 `<slot>`, `:host` CSS) + `MediaSource` (MSE) + real FFmpeg H.264 Main Profile CABAC + AAC-LC video playback is verified in `tests/test_youtube_live.py`.
+- **Media subset:** `h264.asm` implements ITU-T H.264/AVC **Baseline (CAVLC, I/P) and Main (`profile_idc=77`, CABAC + B-frames, 8-bit 4:2:0)** — High 10-bit/4:4:4, AV1, and HEVC are not supported. `aac.asm` + `audio_dec.asm` decode **AAC-LC** (ADTS &amp; MP4 `mp4a` mono/stereo, 1024-sample IMDCT + TNS + M/S stereo), PCM, µ-law/A-law, IMA ADPCM, and WAV (no Opus/HE-AAC SBR yet). `vp8.asm`/`vp8_enc.asm` implement intra keyframes (`VP8 ` WebP and WebM/SRTP keyframes; no VP9).
 - **WebGPU / WGSL subset:** `webgpu.asm` compiles a structured WGSL compute + SDF fragment subset to native 8-wide AVX2/FMA3 (`PROT_RX` W^X) on CPU (software SIMD — no hardware Vulkan/Metal/D3D12 driver submission).
 - **MV3 &amp; PDF subsets:** MV3 supports unpacked `declarativeNetRequest`, `content_scripts`, and `chrome.storage.local`/`runtime`/`declarativeNetRequest` (no background extension service workers or `.crx` signing). PDF viewer renders unencrypted PDF 1.4–1.7 pages (no encrypted PDFs, CFF/Type0 CID subset fonts, JBIG2/JPX, or PDF JS forms).
-- **JS / WASM / CSS4 / WebRTC subsets:** Honest TC39 Test262 score is **173 / 200 (86.5%, `0` crashes)**; generators (`function*`), `eval()`, `Intl`, and arbitrary multi-megabyte SPA hydration bundles remain partial. WebAssembly passes **14,499 / 14,518 (99.87%)** Core Spec assertions (no SIMD128, threads/atomics, EH, or GC proposals). CSS Subgrid, multi-column layout, 3D perspective transforms, and `backdrop-filter` remain partial. WebRTC uses host-candidate loopback UDP STUN/ICE + DTLS-SRTP + SCTP/DCEP (no TURN relays or mDNS).
+- **JS / WASM / CSS4 / WebRTC subsets:** Honest TC39 Test262 score is **173 / 200 (86.5%, `0` crashes)**; generators (`function*`), `eval()`, `Intl`, and multi-megabyte Closure/Polymer bundles remain partial. WebAssembly passes **14,499 / 14,518 (99.87%)** Core Spec assertions (no SIMD128, threads/atomics, EH, or GC proposals). CSS Subgrid, multi-column layout, 3D perspective transforms, and `backdrop-filter` remain partial. WebRTC uses host-candidate loopback UDP STUN/ICE + DTLS-SRTP + SCTP/DCEP (no TURN relays or mDNS).
 
 </details>
 

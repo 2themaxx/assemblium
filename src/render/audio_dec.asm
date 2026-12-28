@@ -7,6 +7,11 @@
 %include "abi.inc"
 
 extern alsa_is_active, alsa_write_pcm, mem_zero
+%ifidn __OUTPUT_FORMAT__, elf64
+extern aac_init_asc:weak, aac_decode_frame:weak, aac_get_info:weak
+%else
+extern aac_init_asc, aac_decode_frame, aac_get_info
+%endif
 
 section .rodata
 align 4
@@ -29,7 +34,23 @@ ima_index_table:
 
 section .text
 
-global audio_dec_wav, audio_dec_mp4_chunk, audio_dec_push_alsa
+global audio_dec_wav, audio_dec_mp4_chunk, audio_dec_push_alsa, audio_dec_aac_init
+
+; ============================================================================
+; audio_dec_aac_init(rdi=asc_ptr, esi=asc_len) -> eax (0 ok, -1 err)
+; Configures the default AAC-LC decoder context with AudioSpecificConfig (esds).
+; ============================================================================
+audio_dec_aac_init:
+    lea rax, [rel aac_init_asc]
+    test rax, rax
+    jz .no_aac
+    mov edx, esi
+    mov rsi, rdi
+    xor edi, edi                ; default ctx
+    jmp rax
+.no_aac:
+    xor eax, eax
+    ret
 
 ; ============================================================================
 ; Internal: g711_ulaw_to_s16(edi=u8) -> ax (int16)
@@ -872,30 +893,52 @@ audio_dec_mp4_chunk:
     inc r15d
     jmp .ima4_byte
 
-; --- AAC-LC (mp4a): ADTS syncword validation + clean 1024-frame PCM sync fallback ---
+; --- AAC-LC (mp4a): real ISO/IEC 14496-3 AAC-LC decode via src/render/aac.asm ---
 .dec_mp4a:
-    ; Validate optional ADTS header (0xFFFx)
-    cmp r12d, 7
-    jb .mp4a_emit
-    movzx eax, byte [rbx]
-    cmp al, 0xFF
-    jne .mp4a_emit
-    movzx ecx, byte [rbx + 1]
-    and ecx, 0xF0
-    cmp ecx, 0xF0
-    jne .mp4a_emit
-    ; Valid ADTS syncword: skip 7 (or 9 if protection_absent==0) header bytes
-    test byte [rbx + 1], 1
-    jnz .mp4a_adts7
-    cmp r12d, 9
-    jb .mp4a_emit
-    add rbx, 9
-    sub r12d, 9
-    jmp .mp4a_emit
-.mp4a_adts7:
-    add rbx, 7
-    sub r12d, 7
-.mp4a_emit:
+    lea rax, [rel aac_decode_frame]
+    test rax, rax
+    jz .mp4a_fallback
+    ; Call aac_decode_frame(ctx=0, frame=rbx, len=r12d, pcm_out=r13, max_samples=r14d*2)
+    xor edi, edi
+    mov rsi, rbx
+    mov edx, r12d
+    mov rcx, r13
+    mov r8d, r14d
+    shl r8d, 1
+    call rax
+    test eax, eax
+    jle .mp4a_fallback
+    mov r15d, eax               ; total int16 samples decoded
+    ; Check channel count via aac_get_info (mono -> upmix in-place to interleaved stereo)
+    lea rax, [rel aac_get_info]
+    test rax, rax
+    jz .mp4a_stereo_ret
+    mov dword [rsp + 12], 2     ; default ch = 2
+    xor edi, edi
+    xor esi, esi
+    lea rdx, [rsp + 12]
+    call rax
+    cmp dword [rsp + 12], 1
+    jne .mp4a_stereo_ret
+    ; Mono: clamp to r14d frames and upmix backwards from int16[n] -> stereo int16[2*n]
+    cmp r15d, r14d
+    jbe .mp4a_m_go
+    mov r15d, r14d
+.mp4a_m_go:
+    mov ecx, r15d
+.mp4a_m_l:
+    test ecx, ecx
+    jz .ok
+    dec ecx
+    movzx eax, word [r13 + rcx*2]
+    mov [r13 + rcx*4], ax
+    mov [r13 + rcx*4 + 2], ax
+    jmp .mp4a_m_l
+.mp4a_stereo_ret:
+    shr r15d, 1                 ; stereo frames = int16_samples / 2
+    jmp .ok
+
+.mp4a_fallback:
     ; Standard AAC-LC frame represents 1024 stereo PCM frames
     mov r15d, 1024
     cmp r15d, r14d
@@ -946,3 +989,7 @@ audio_dec_push_alsa:
 .noop:
     xor eax, eax
     ret
+
+%ifidn __OUTPUT_FORMAT__, elf64
+section .note.GNU-stack noalloc noexec nowrite progbits
+%endif

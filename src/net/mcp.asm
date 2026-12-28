@@ -22,13 +22,17 @@
 %define MCP_TX_CAP          589824
 
 extern sys_read, sys_write_all, sys_close, sys_memfd_create, sys_lseek
-extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero
-extern str_len, str_eq, str_eq_ci, u64_to_dec, dec_to_i64
-extern browser_navigate
+extern sys_nanosleep, sys_now_us
+extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero, arena_alloc
+extern str_len, str_eq, str_eq_ci, str_find_substr, u64_to_dec, i64_to_dec, dec_to_i64
+extern url_resolve
+extern browser_navigate, browser_submit_form
 extern cli_render_markdown, cli_render_links
 extern fb_resize, layout_build, layout_paint
 extern png_encode, base64_encode
-extern js_eval, css_apply_document
+extern js_eval, js_trigger_click, js_tick_timers, js_dispatch_key, css_apply_document
+extern dom_get_attr, dom_set_attr, dom_get_text_content, dom_query_selector
+extern a11y_build, a11y_format_text, a11y_lookup_ref, a11y_paint_som
 
 section .rodata
 
@@ -45,6 +49,36 @@ k_url:              db "url"
 k_width:            db "width"
 k_height:           db "height"
 k_expression:       db "expression"
+k_som:              db "som"
+k_ref:              db "ref"
+k_selector:         db "selector"
+k_text:             db "text"
+k_submit:           db "submit"
+k_delta_y:          db "delta_y"
+k_direction:        db "direction"
+k_timeout_ms:       db "timeout_ms"
+k_action:           db "action"
+
+; Attribute & keyword literals
+a_href:             db "href"
+a_type:             db "type"
+a_value:            db "value"
+a_checked:          db "checked"
+a_oninput:          db "oninput"
+a_onchange:         db "onchange"
+a_id:               db "id"
+v_checkbox:         db "checkbox"
+v_radio:            db "radio"
+v_submit:           db "submit"
+v_button:           db "button"
+v_down:             db "down"
+v_up:               db "up"
+v_top:              db "top"
+v_bottom:           db "bottom"
+v_back:             db "back"
+v_forward:          db "forward"
+js_ev_pre:          db 'var _e=document.getElementById("', 0
+js_ev_suf:          db '");if(_e&&_e.dispatchEvent){_e.dispatchEvent(new Event("input",{bubbles:true}));_e.dispatchEvent(new Event("change",{bubbles:true}));}', 0
 
 ; MCP method names
 m_initialize:       db "initialize"
@@ -58,7 +92,7 @@ m_tools_call_l      equ $ - m_tools_call
 m_notif_pre:        db "notifications/"
 m_notif_pre_l       equ $ - m_notif_pre
 
-; MCP tool names
+; MCP tool names (10 stateful agent tools)
 t_fetch:            db "assemblium_fetch"
 t_fetch_l           equ $ - t_fetch
 t_links:            db "assemblium_links"
@@ -67,29 +101,46 @@ t_screenshot:       db "assemblium_screenshot"
 t_screenshot_l      equ $ - t_screenshot
 t_eval:             db "assemblium_eval"
 t_eval_l            equ $ - t_eval
+t_snapshot:         db "assemblium_snapshot"
+t_snapshot_l        equ $ - t_snapshot
+t_click:            db "assemblium_click"
+t_click_l           equ $ - t_click
+t_type:             db "assemblium_type"
+t_type_l            equ $ - t_type
+t_scroll:           db "assemblium_scroll"
+t_scroll_l          equ $ - t_scroll
+t_wait:             db "assemblium_wait"
+t_wait_l            equ $ - t_wait
+t_navigate:         db "assemblium_navigate"
+t_navigate_l        equ $ - t_navigate
 
 ; JSON-RPC 2.0 response fragments (all strictly single-line; caller appends '\n')
 j_rpc_pre:          db '{"jsonrpc":"2.0","id":', 0
-j_init_res:         db ',"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"assemblium","version":"0.9.1"}}}', 0
+j_init_res:         db ',"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"assemblium","version":"0.10.0"}}}', 0
 j_ping_res:         db ',"result":{}}', 0
 
 j_tools_list_res:
     db ',"result":{"tools":['
-    db '{"name":"assemblium_fetch",'
-    db '"description":"Fetch a URL over pure-ASM TLS 1.3 + X.509 + HTTP/2 and return Markdown with title and HTTP/TLS metadata",'
-    db '"inputSchema":{"type":"object","properties":{"url":{"type":"string","description":"URL to fetch"}},"required":["url"]}},'
-    db '{"name":"assemblium_links",'
-    db '"description":"Fetch a URL and extract all resolved hyperlinks",'
-    db '"inputSchema":{"type":"object","properties":{"url":{"type":"string","description":"URL to fetch"}},"required":["url"]}},'
-    db '{"name":"assemblium_screenshot",'
-    db '"description":"Render a URL in Assemblium', "'", 's pure-ASM software framebuffer and return a Base64 PNG image",'
-    db '"inputSchema":{"type":"object","properties":{"url":{"type":"string","description":"URL to render"},'
-    db '"width":{"type":"integer","description":"Viewport width (320-2560)"},'
-    db '"height":{"type":"integer","description":"Viewport height (240-1600)"}},"required":["url"]}},'
-    db '{"name":"assemblium_eval",'
-    db '"description":"Load a URL and evaluate a JavaScript expression in Assemblium', "'", 's pure-ASM JS + W^X x86-64 JIT engine",'
-    db '"inputSchema":{"type":"object","properties":{"url":{"type":"string","description":"URL to load"},'
-    db '"expression":{"type":"string","description":"JavaScript expression to evaluate"}},"required":["url","expression"]}}'
+    db '{"name":"assemblium_fetch","description":"Fetch URL and return Markdown with metadata",'
+    db '"inputSchema":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}},'
+    db '{"name":"assemblium_links","description":"Fetch URL and extract resolved hyperlinks",'
+    db '"inputSchema":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}},'
+    db '{"name":"assemblium_screenshot","description":"Render page/URL to Base64 PNG with optional Set-of-Mark",'
+    db '"inputSchema":{"type":"object","properties":{"url":{"type":"string"},"width":{"type":"integer"},"height":{"type":"integer"},"som":{"type":"boolean"}},"required":[]}},'
+    db '{"name":"assemblium_eval","description":"Evaluate JS expression in active page or URL",'
+    db '"inputSchema":{"type":"object","properties":{"url":{"type":"string"},"expression":{"type":"string"}},"required":["expression"]}},'
+    db '{"name":"assemblium_snapshot","description":"Return compact interactive a11y ref tree [e1]..[eN]",'
+    db '"inputSchema":{"type":"object","properties":{"url":{"type":"string"}},"required":[]}},'
+    db '{"name":"assemblium_click","description":"Click element by ref or CSS selector",'
+    db '"inputSchema":{"type":"object","properties":{"ref":{"type":"string"},"selector":{"type":"string"}},"required":[]}},'
+    db '{"name":"assemblium_type","description":"Type text into input by ref or selector",'
+    db '"inputSchema":{"type":"object","properties":{"ref":{"type":"string"},"selector":{"type":"string"},"text":{"type":"string"},"submit":{"type":"boolean"}},"required":["text"]}},'
+    db '{"name":"assemblium_scroll","description":"Scroll active page vertically",'
+    db '"inputSchema":{"type":"object","properties":{"delta_y":{"type":"integer"},"direction":{"type":"string"}},"required":[]}},'
+    db '{"name":"assemblium_wait","description":"Wait for selector or text while ticking JS timers",'
+    db '"inputSchema":{"type":"object","properties":{"selector":{"type":"string"},"text":{"type":"string"},"timeout_ms":{"type":"integer"}},"required":[]}},'
+    db '{"name":"assemblium_navigate","description":"Navigate to URL or history back/forward",'
+    db '"inputSchema":{"type":"object","properties":{"url":{"type":"string"},"action":{"type":"string"}},"required":[]}}'
     db ']}}', 0
 
 j_txt_pre:          db ',"result":{"content":[{"type":"text","text":"', 0
@@ -100,6 +151,9 @@ j_img_suf:          db '","mimeType":"image/png"}]}}', 0
 
 j_fetch_err:        db ',"result":{"isError":true,"content":[{"type":"text","text":"Failed to fetch URL"}]}}', 0
 j_shot_err:         db ',"result":{"isError":true,"content":[{"type":"text","text":"Screenshot failed"}]}}', 0
+j_notfound_err:     db ',"result":{"isError":true,"content":[{"type":"text","text":"Element not found"}]}}', 0
+j_wait_err:         db ',"result":{"isError":true,"content":[{"type":"text","text":"Wait timed out"}]}}', 0
+j_hist_err:         db ',"result":{"isError":true,"content":[{"type":"text","text":"No history entry"}]}}', 0
 j_eval_def_err:     db "Evaluation error"
 j_eval_def_err_l    equ $ - j_eval_def_err
 
@@ -107,15 +161,25 @@ j_err_method:       db ',"error":{"code":-32601,"message":"Method not found"}}',
 j_err_tool:         db ',"error":{"code":-32602,"message":"Unknown tool"}}', 0
 j_err_req:          db ',"error":{"code":-32600,"message":"Invalid Request"}}', 0
 
-; Fetch header metadata fragments (JSON-escaped \n inside string literal)
+; Fetch / agent response fragments (JSON-escaped inside string literal)
 hdr_title:          db "Title: ", 0
 hdr_url:            db "\nURL: ", 0
 hdr_status:         db "\nStatus: ", 0
+hdr_nl2:            db "\n\n", 0
 hdr_proto_h2:       db "\nProtocol: HTTP/2\nTLS 1.3: ", 0
 hdr_proto_h1:       db "\nProtocol: HTTP/1.1\nTLS 1.3: ", 0
 hdr_tls_verified:   db "yes (X.509 verified)\n\n", 0
 hdr_tls_unver:      db "yes (unverified)\n\n", 0
 hdr_tls_no:         db "no\n\n", 0
+s_typed_ok:         db "Typed OK", 0
+s_wait_ok:          db "OK", 0
+s_scr_p1:           db '{\"scroll_y\":', 0
+s_scr_p2:           db ',\"content_height\":', 0
+s_scr_p3:           db '}', 0
+s_nav_p1:           db '{\"url\":\"', 0
+s_nav_p2:           db '\",\"title\":\"', 0
+s_nav_p3:           db '\",\"status\":', 0
+s_nav_p4:           db '}', 0
 
 section .text
 
@@ -1077,6 +1141,60 @@ mcp_dispatch_line:
     test rax, rax
     jnz .tool_eval
 
+    ; Tool 5: assemblium_snapshot
+    lea rdi, [rsp + DL_TOOL_BUF]
+    mov rsi, r14
+    lea rdx, [rel t_snapshot]
+    mov ecx, t_snapshot_l
+    call str_eq
+    test rax, rax
+    jnz .tool_snapshot
+
+    ; Tool 6: assemblium_click
+    lea rdi, [rsp + DL_TOOL_BUF]
+    mov rsi, r14
+    lea rdx, [rel t_click]
+    mov ecx, t_click_l
+    call str_eq
+    test rax, rax
+    jnz .tool_click
+
+    ; Tool 7: assemblium_type
+    lea rdi, [rsp + DL_TOOL_BUF]
+    mov rsi, r14
+    lea rdx, [rel t_type]
+    mov ecx, t_type_l
+    call str_eq
+    test rax, rax
+    jnz .tool_type
+
+    ; Tool 8: assemblium_scroll
+    lea rdi, [rsp + DL_TOOL_BUF]
+    mov rsi, r14
+    lea rdx, [rel t_scroll]
+    mov ecx, t_scroll_l
+    call str_eq
+    test rax, rax
+    jnz .tool_scroll
+
+    ; Tool 9: assemblium_wait
+    lea rdi, [rsp + DL_TOOL_BUF]
+    mov rsi, r14
+    lea rdx, [rel t_wait]
+    mov ecx, t_wait_l
+    call str_eq
+    test rax, rax
+    jnz .tool_wait
+
+    ; Tool 10: assemblium_navigate
+    lea rdi, [rsp + DL_TOOL_BUF]
+    mov rsi, r14
+    lea rdx, [rel t_navigate]
+    mov ecx, t_navigate_l
+    call str_eq
+    test rax, rax
+    jnz .tool_navigate
+
 .err_unknown_tool:
     lea rcx, [rel j_err_tool]
     jmp .append_and_send
@@ -1272,18 +1390,20 @@ mcp_dispatch_line:
     jmp .append_and_send
 
 ; ============================================================================
-; Tool 3: assemblium_screenshot
+; Tool 3: assemblium_screenshot (optional url, width, height, som)
 ; ============================================================================
 .tool_screenshot:
+    ; Optional arguments.url -> url_buf (if omitted, screenshot current stateful page!)
     mov rbx, [rsp + DL_WORK]
     add rbx, MCP_URL_OFF
+    xor r14, r14                ; url_len = 0 (no nav)
     mov rdi, [rsp + DL_ARGS_PTR]
     mov rsi, [rsp + DL_ARGS_LEN]
     lea rdx, [rel k_url]
     mov ecx, 3
     call mcp_find_key
     test rax, rax
-    js .fetch_failed
+    js .shot_chk_som
     mov rdi, [rsp + DL_ARGS_PTR]
     add rdi, rax
     mov rsi, [rsp + DL_ARGS_LEN]
@@ -1292,9 +1412,25 @@ mcp_dispatch_line:
     mov ecx, URL_MAX_LEN
     call mcp_parse_string
     test rax, rax
-    jle .fetch_failed
+    jle .shot_chk_som
     mov r14, rax                ; save url_len
 
+.shot_chk_som:
+    ; Check optional "som": true -> store in [rsp + DL_TMP2]
+    mov qword [rsp + DL_TMP2], 0
+    mov rdi, [rsp + DL_ARGS_PTR]
+    mov rsi, [rsp + DL_ARGS_LEN]
+    lea rdx, [rel k_som]
+    mov ecx, 3
+    call mcp_find_key
+    test rax, rax
+    js .shot_dims
+    mov rcx, [rsp + DL_ARGS_PTR]
+    cmp byte [rcx + rax], 't'
+    jne .shot_dims
+    mov qword [rsp + DL_TMP2], 1
+
+.shot_dims:
     ; Check optional width (320..2560) and height (240..1600)
     mov eax, [r12 + BS_FB + FB_WIDTH]
     mov [rsp + DL_TMP0], rax    ; new_w
@@ -1358,6 +1494,8 @@ mcp_dispatch_line:
     call fb_resize
 
 .shot_nav:
+    test r14, r14
+    jz .shot_paint
     mov rdi, r12
     mov rsi, rbx                ; url_buf
     mov rdx, r14                ; url_len
@@ -1365,6 +1503,7 @@ mcp_dispatch_line:
     test rax, rax
     js .fetch_failed
 
+.shot_paint:
     ; Build layout for current viewport and paint without GUI chrome (draw_chrome=0)
     mov rdi, r12
     call layout_build
@@ -1372,6 +1511,17 @@ mcp_dispatch_line:
     xor esi, esi
     call layout_paint
 
+    ; Optional Set-of-Mark visual grounding overlay
+    cmp qword [rsp + DL_TMP2], 0
+    je .shot_encode
+    lea rdi, [r12 + BS_DOC]
+    lea rsi, [r12 + BS_LAYOUT]
+    call a11y_build
+    lea rdi, [r12 + BS_FB]
+    mov esi, [r12 + BS_SCROLL_Y]
+    call a11y_paint_som
+
+.shot_encode:
     ; Encode software framebuffer to PNG
     mov qword [rsp + DL_TMP0], 0    ; png_ptr
     mov qword [rsp + DL_TMP1], 0    ; png_len
@@ -1603,6 +1753,861 @@ mcp_dispatch_line:
     call mcp_json_escape
     mov r15, rax
     lea rcx, [rel j_txt_suf]
+    jmp .append_and_send
+
+; ============================================================================
+; Tool 5: assemblium_snapshot (optional url)
+; ============================================================================
+.tool_snapshot:
+    mov rbx, [rsp + DL_WORK]
+    add rbx, MCP_URL_OFF
+    mov rdi, [rsp + DL_ARGS_PTR]
+    mov rsi, [rsp + DL_ARGS_LEN]
+    lea rdx, [rel k_url]
+    mov ecx, 3
+    mov r8, rbx
+    mov r9d, URL_MAX_LEN
+    call mcp_arg_str
+    test rax, rax
+    jle .snap_build
+    mov rdi, r12
+    mov rsi, rbx
+    mov rdx, rax
+    call browser_navigate
+    test rax, rax
+    js .fetch_failed
+
+.snap_build:
+    cmp dword [r12 + BS_DOC + DOC_NODE_COUNT], 0
+    je .snap_fmt
+    mov rdi, r12
+    call layout_build
+.snap_fmt:
+    lea rdi, [r12 + BS_DOC]
+    lea rsi, [r12 + BS_LAYOUT]
+    call a11y_build
+    mov r13, [rsp + DL_WORK]
+    add r13, MCP_CAP_OFF
+    mov rdi, r13
+    mov esi, MCP_CAP_CAP
+    call a11y_format_text
+    mov r14d, eax
+
+    mov rdi, [rsp + DL_TX_BUF]
+    mov rsi, r15
+    mov edx, MCP_TX_CAP
+    lea rcx, [rel j_txt_pre]
+    call mcp_buf_cstr
+    mov rdi, [rsp + DL_TX_BUF]
+    mov rsi, rax
+    mov edx, MCP_TX_CAP
+    mov rcx, r13
+    mov r8, r14
+    call mcp_json_escape
+    mov r15, rax
+    lea rcx, [rel j_txt_suf]
+    jmp .append_and_send
+
+; ============================================================================
+; Tool 6: assemblium_click (ref or selector)
+; ============================================================================
+.tool_click:
+    mov rdi, r12
+    mov rsi, [rsp + DL_ARGS_PTR]
+    mov rdx, [rsp + DL_ARGS_LEN]
+    mov rcx, [rsp + DL_WORK]
+    add rcx, MCP_URL_OFF
+    call mcp_resolve_target
+    test eax, eax
+    js .notfound_err
+    mov r14d, eax               ; target node_idx
+
+    ; Inspect target node tag
+    mov rax, [r12 + BS_DOC + DOC_NODES_PTR]
+    movsxd rcx, r14d
+    shl rcx, 7
+    mov ebx, [rax + rcx + NODE_TAG_ID]
+
+    cmp ebx, TAG_INPUT
+    je .clk_input
+    cmp ebx, TAG_TEXTAREA
+    je .clk_focus
+    cmp ebx, TAG_SELECT
+    je .clk_focus
+    cmp ebx, TAG_A
+    je .clk_link
+    cmp ebx, TAG_BUTTON
+    je .clk_button
+    ; Generic clickable element
+    lea rdi, [r12 + BS_DOC]
+    mov esi, r14d
+    call js_trigger_click
+    jmp .clk_finish
+
+.clk_input:
+    ; Check type attribute for checkbox / radio / submit / button
+    lea rdi, [r12 + BS_DOC]
+    mov esi, r14d
+    lea rdx, [rel a_type]
+    mov ecx, 4
+    lea r8, [rsp + DL_TMP0]
+    lea r9, [rsp + DL_TMP1]
+    call dom_get_attr
+    test eax, eax
+    jz .clk_focus
+    mov rdi, [rsp + DL_TMP0]
+    mov rsi, [rsp + DL_TMP1]
+    lea rdx, [rel v_checkbox]
+    mov ecx, 8
+    call str_eq_ci
+    test eax, eax
+    jnz .clk_toggle
+    mov rdi, [rsp + DL_TMP0]
+    mov rsi, [rsp + DL_TMP1]
+    lea rdx, [rel v_radio]
+    mov ecx, 5
+    call str_eq_ci
+    test eax, eax
+    jnz .clk_toggle
+    mov rdi, [rsp + DL_TMP0]
+    mov rsi, [rsp + DL_TMP1]
+    lea rdx, [rel v_submit]
+    mov ecx, 6
+    call str_eq_ci
+    test eax, eax
+    jnz .clk_button
+    mov rdi, [rsp + DL_TMP0]
+    mov rsi, [rsp + DL_TMP1]
+    lea rdx, [rel v_button]
+    mov ecx, 6
+    call str_eq_ci
+    test eax, eax
+    jnz .clk_button
+    jmp .clk_focus
+
+.clk_toggle:
+    lea rdi, [r12 + BS_DOC]
+    mov esi, r14d
+    call mcp_toggle_checked
+    lea rdi, [r12 + BS_DOC]
+    mov esi, r14d
+    call js_trigger_click
+    jmp .clk_finish
+
+.clk_focus:
+    mov [r12 + BS_FOCUSED_NODE], r14d
+    lea rdi, [r12 + BS_DOC]
+    mov esi, r14d
+    call js_trigger_click
+    jmp .clk_finish
+
+.clk_button:
+    lea rdi, [r12 + BS_DOC]
+    mov esi, r14d
+    call js_trigger_click
+    cmp dword [r12 + BS_DOC + DOC_DIRTY], 0
+    jne .clk_finish
+    mov rdi, r12
+    mov esi, r14d
+    call browser_submit_form
+    jmp .clk_finish
+
+.clk_link:
+    lea rdi, [r12 + BS_DOC]
+    mov esi, r14d
+    call js_trigger_click
+    cmp dword [r12 + BS_DOC + DOC_DIRTY], 0
+    jne .clk_finish
+    lea rdi, [r12 + BS_DOC]
+    mov esi, r14d
+    lea rdx, [rel a_href]
+    mov ecx, 4
+    lea r8, [rsp + DL_TMP0]
+    lea r9, [rsp + DL_TMP1]
+    call dom_get_attr
+    test eax, eax
+    jz .clk_finish
+    cmp qword [rsp + DL_TMP1], 0
+    je .clk_finish
+    mov rax, [rsp + DL_TMP0]
+    cmp byte [rax], '#'
+    je .clk_finish
+    mov rbx, [rsp + DL_WORK]
+    add rbx, MCP_URL_OFF
+    lea rdi, [r12 + BS_CUR_URL]
+    mov rsi, [rsp + DL_TMP0]
+    mov rdx, [rsp + DL_TMP1]
+    mov rcx, rbx
+    mov r8d, URL_MAX_LEN
+    call url_resolve
+    test rax, rax
+    jle .clk_finish
+    mov rdi, r12
+    mov rsi, rbx
+    mov rdx, rax
+    call browser_navigate
+
+.clk_finish:
+    cmp dword [r12 + BS_DOC + DOC_DIRTY], 0
+    je .clk_relayout
+    lea rdi, [r12 + BS_DOC]
+    call css_apply_document
+    mov dword [r12 + BS_DOC + DOC_DIRTY], 0
+.clk_relayout:
+    mov rdi, r12
+    call layout_build
+    lea rdi, [r12 + BS_DOC]
+    lea rsi, [r12 + BS_LAYOUT]
+    call a11y_build
+    mov r13, [rsp + DL_WORK]
+    add r13, MCP_CAP_OFF
+    mov rdi, r13
+    mov esi, MCP_CAP_CAP
+    call a11y_format_text
+    mov r14d, eax
+
+    ; Emit "Title: ...\nURL: ...\n\n<snapshot>"
+    mov rdi, [rsp + DL_TX_BUF]
+    mov rsi, r15
+    mov edx, MCP_TX_CAP
+    lea rcx, [rel j_txt_pre]
+    call mcp_buf_cstr
+    mov rdi, [rsp + DL_TX_BUF]
+    mov rsi, rax
+    mov edx, MCP_TX_CAP
+    lea rcx, [rel hdr_title]
+    call mcp_buf_cstr
+    mov rdi, [rsp + DL_TX_BUF]
+    mov rsi, rax
+    mov edx, MCP_TX_CAP
+    mov rcx, [r12 + BS_DOC + DOC_TITLE_PTR]
+    mov r8d, [r12 + BS_DOC + DOC_TITLE_LEN]
+    call mcp_json_escape
+    mov rdi, [rsp + DL_TX_BUF]
+    mov rsi, rax
+    mov edx, MCP_TX_CAP
+    lea rcx, [rel hdr_url]
+    call mcp_buf_cstr
+    mov rdi, [rsp + DL_TX_BUF]
+    mov rsi, rax
+    mov edx, MCP_TX_CAP
+    lea rcx, [r12 + BS_URL_BUF]
+    mov r8d, [r12 + BS_URL_LEN]
+    call mcp_json_escape
+    mov rdi, [rsp + DL_TX_BUF]
+    mov rsi, rax
+    mov edx, MCP_TX_CAP
+    lea rcx, [rel hdr_nl2]
+    call mcp_buf_cstr
+    mov rdi, [rsp + DL_TX_BUF]
+    mov rsi, rax
+    mov edx, MCP_TX_CAP
+    mov rcx, r13
+    mov r8, r14
+    call mcp_json_escape
+    mov r15, rax
+    lea rcx, [rel j_txt_suf]
+    jmp .append_and_send
+
+; ============================================================================
+; Tool 7: assemblium_type (ref or selector, text, optional submit)
+; ============================================================================
+.tool_type:
+    mov rdi, r12
+    mov rsi, [rsp + DL_ARGS_PTR]
+    mov rdx, [rsp + DL_ARGS_LEN]
+    mov rcx, [rsp + DL_WORK]
+    add rcx, MCP_URL_OFF
+    call mcp_resolve_target
+    test eax, eax
+    jns .type_have_node
+    mov eax, [r12 + BS_FOCUSED_NODE]
+    test eax, eax
+    js .notfound_err
+.type_have_node:
+    mov r14d, eax               ; target node_idx
+
+    ; Parse text -> MCP_EXPR_OFF
+    mov r13, [rsp + DL_WORK]
+    add r13, MCP_EXPR_OFF
+    mov byte [r13], 0
+    xor ebx, ebx                ; text_len = 0
+    mov rdi, [rsp + DL_ARGS_PTR]
+    mov rsi, [rsp + DL_ARGS_LEN]
+    lea rdx, [rel k_text]
+    mov ecx, 4
+    mov r8, r13
+    mov r9d, 251
+    call mcp_arg_str
+    test rax, rax
+    js .type_write
+    mov rbx, rax
+
+.type_write:
+    ; Ensure NODE_INPUT_BUF is allocated (256 bytes in DOC_ARENA)
+    mov rax, [r12 + BS_DOC + DOC_NODES_PTR]
+    movsxd rcx, r14d
+    shl rcx, 7
+    lea rdx, [rax + rcx]
+    mov rdi, [rdx + NODE_INPUT_BUF]
+    test rdi, rdi
+    jnz .type_copy
+    push rdx
+    sub rsp, 8
+    lea rdi, [r12 + BS_DOC + DOC_ARENA]
+    mov esi, 256
+    call arena_alloc
+    add rsp, 8
+    pop rdx
+    test rax, rax
+    jz .notfound_err
+    mov [rdx + NODE_INPUT_BUF], rax
+    mov rdi, rax
+.type_copy:
+    cmp rbx, 250
+    jbe .type_len_ok
+    mov ebx, 250
+.type_len_ok:
+    push rdx
+    push rdi
+    mov rsi, r13
+    mov rdx, rbx
+    call mem_copy
+    pop rdi
+    pop rdx
+    mov byte [rdi + rbx], 0
+    mov [rdx + NODE_INPUT_LEN], ebx
+    mov [r12 + BS_FOCUSED_NODE], r14d
+
+    ; Sync "value" attribute so JS/a11y see typed text
+    lea rdi, [r12 + BS_DOC]
+    mov esi, r14d
+    lea rdx, [rel a_value]
+    mov ecx, 5
+    mov r8, r13
+    mov r9, rbx
+    call dom_set_attr
+
+    ; Dispatch oninput / onchange handlers & DOM events
+    mov rdi, r12
+    mov esi, r14d
+    mov rdx, [rsp + DL_WORK]
+    add rdx, MCP_RES_OFF
+    call mcp_fire_input_events
+
+    ; Check optional "submit": true
+    mov rdi, [rsp + DL_ARGS_PTR]
+    mov rsi, [rsp + DL_ARGS_LEN]
+    lea rdx, [rel k_submit]
+    mov ecx, 6
+    call mcp_find_key
+    test rax, rax
+    js .type_finish
+    mov rcx, [rsp + DL_ARGS_PTR]
+    cmp byte [rcx + rax], 't'
+    jne .type_finish
+    lea rdi, [r12 + BS_DOC]
+    mov esi, UIKEY_ENTER
+    mov edx, 1
+    call js_dispatch_key
+    mov rdi, r12
+    mov esi, r14d
+    call browser_submit_form
+
+.type_finish:
+    cmp dword [r12 + BS_DOC + DOC_DIRTY], 0
+    je .type_relayout
+    lea rdi, [r12 + BS_DOC]
+    call css_apply_document
+    mov dword [r12 + BS_DOC + DOC_DIRTY], 0
+.type_relayout:
+    mov rdi, r12
+    call layout_build
+
+    mov rdi, [rsp + DL_TX_BUF]
+    mov rsi, r15
+    mov edx, MCP_TX_CAP
+    lea rcx, [rel j_txt_pre]
+    call mcp_buf_cstr
+    mov rdi, [rsp + DL_TX_BUF]
+    mov rsi, rax
+    mov edx, MCP_TX_CAP
+    lea rcx, [rel s_typed_ok]
+    call mcp_buf_cstr
+    mov rdi, [rsp + DL_TX_BUF]
+    mov rsi, rax
+    mov edx, MCP_TX_CAP
+    lea rcx, [rel hdr_url]
+    call mcp_buf_cstr
+    mov rdi, [rsp + DL_TX_BUF]
+    mov rsi, rax
+    mov edx, MCP_TX_CAP
+    lea rcx, [r12 + BS_URL_BUF]
+    mov r8d, [r12 + BS_URL_LEN]
+    call mcp_json_escape
+    mov r15, rax
+    lea rcx, [rel j_txt_suf]
+    jmp .append_and_send
+
+; ============================================================================
+; Tool 8: assemblium_scroll (delta_y or direction: down|up|top|bottom)
+; ============================================================================
+.tool_scroll:
+    ; Compute max_scroll = max(0, LAY_CONTENT_H - FB_HEIGHT)
+    mov r13d, [r12 + BS_LAYOUT + LAY_CONTENT_H]
+    mov eax, [r12 + BS_FB + FB_HEIGHT]
+    sub r13d, eax
+    test r13d, r13d
+    jns .scr_max_ok
+    xor r13d, r13d
+.scr_max_ok:
+    mov r14d, [r12 + BS_SCROLL_Y]
+
+    ; Check optional delta_y
+    mov qword [rsp + DL_TMP0], 0    ; has_delta = 0
+    mov qword [rsp + DL_I64], 0
+    mov rdi, [rsp + DL_ARGS_PTR]
+    mov rsi, [rsp + DL_ARGS_LEN]
+    lea rdx, [rel k_delta_y]
+    mov ecx, 7
+    call mcp_find_key
+    test rax, rax
+    js .scr_chk_dir
+    mov rdi, [rsp + DL_ARGS_PTR]
+    add rdi, rax
+    mov rsi, [rsp + DL_ARGS_LEN]
+    sub rsi, rax
+    lea rdx, [rsp + DL_I64]
+    call dec_to_i64
+    test rax, rax
+    jz .scr_chk_dir
+    mov qword [rsp + DL_TMP0], 1
+
+.scr_chk_dir:
+    mov rbx, [rsp + DL_WORK]
+    add rbx, MCP_URL_OFF
+    mov rdi, [rsp + DL_ARGS_PTR]
+    mov rsi, [rsp + DL_ARGS_LEN]
+    lea rdx, [rel k_direction]
+    mov ecx, 9
+    mov r8, rbx
+    mov r9d, 32
+    call mcp_arg_str
+    test rax, rax
+    jle .scr_apply_delta
+    mov [rsp + DL_TMP1], rax    ; dir_len
+
+    mov rdi, rbx
+    mov rsi, [rsp + DL_TMP1]
+    lea rdx, [rel v_top]
+    mov ecx, 3
+    call str_eq_ci
+    test eax, eax
+    jnz .scr_top
+
+    mov rdi, rbx
+    mov rsi, [rsp + DL_TMP1]
+    lea rdx, [rel v_bottom]
+    mov ecx, 6
+    call str_eq_ci
+    test eax, eax
+    jnz .scr_bottom
+
+    mov eax, [r12 + BS_FB + FB_HEIGHT]
+    sub eax, 80
+    cmp eax, 200
+    jge .scr_step_ok
+    mov eax, 400
+.scr_step_ok:
+    cmp qword [rsp + DL_TMP0], 0
+    je .scr_dir_du
+    mov eax, [rsp + DL_I64]
+.scr_dir_du:
+    push rax
+    sub rsp, 8
+    mov rdi, rbx
+    mov rsi, [rsp + DL_TMP1 + 16]
+    lea rdx, [rel v_up]
+    mov ecx, 2
+    call str_eq_ci
+    add rsp, 8
+    pop rcx
+    test eax, eax
+    jnz .scr_sub
+    add r14d, ecx
+    jmp .scr_clamp
+.scr_sub:
+    sub r14d, ecx
+    jmp .scr_clamp
+.scr_top:
+    xor r14d, r14d
+    jmp .scr_clamp
+.scr_bottom:
+    mov r14d, r13d
+    jmp .scr_clamp
+
+.scr_apply_delta:
+    add r14d, [rsp + DL_I64]
+
+.scr_clamp:
+    test r14d, r14d
+    jns .scr_lo_ok
+    xor r14d, r14d
+.scr_lo_ok:
+    cmp r14d, r13d
+    jle .scr_hi_ok
+    mov r14d, r13d
+.scr_hi_ok:
+    mov [r12 + BS_SCROLL_Y], r14d
+
+    mov rdi, [rsp + DL_TX_BUF]
+    mov rsi, r15
+    mov edx, MCP_TX_CAP
+    lea rcx, [rel j_txt_pre]
+    call mcp_buf_cstr
+    mov rdi, [rsp + DL_TX_BUF]
+    mov rsi, rax
+    mov edx, MCP_TX_CAP
+    lea rcx, [rel s_scr_p1]
+    call mcp_buf_cstr
+    mov rdi, [rsp + DL_TX_BUF]
+    mov rsi, rax
+    mov edx, MCP_TX_CAP
+    mov ecx, r14d
+    call mcp_buf_u64
+    mov rdi, [rsp + DL_TX_BUF]
+    mov rsi, rax
+    mov edx, MCP_TX_CAP
+    lea rcx, [rel s_scr_p2]
+    call mcp_buf_cstr
+    mov rdi, [rsp + DL_TX_BUF]
+    mov rsi, rax
+    mov edx, MCP_TX_CAP
+    mov ecx, [r12 + BS_LAYOUT + LAY_CONTENT_H]
+    call mcp_buf_u64
+    mov rdi, [rsp + DL_TX_BUF]
+    mov rsi, rax
+    mov edx, MCP_TX_CAP
+    lea rcx, [rel s_scr_p3]
+    call mcp_buf_cstr
+    mov r15, rax
+    lea rcx, [rel j_txt_suf]
+    jmp .append_and_send
+
+; ============================================================================
+; Tool 9: assemblium_wait (selector, text, timeout_ms)
+; ============================================================================
+.tool_wait:
+    ; Parse optional selector -> MCP_URL_OFF (len in DL_TMP0)
+    mov qword [rsp + DL_TMP0], 0
+    mov rdi, [rsp + DL_ARGS_PTR]
+    mov rsi, [rsp + DL_ARGS_LEN]
+    lea rdx, [rel k_selector]
+    mov ecx, 8
+    mov r8, [rsp + DL_WORK]
+    add r8, MCP_URL_OFF
+    mov r9d, 1024
+    call mcp_arg_str
+    test rax, rax
+    jle .wait_parse_txt
+    mov [rsp + DL_TMP0], rax
+
+.wait_parse_txt:
+    ; Parse optional text -> MCP_EXPR_OFF (len in DL_TMP1)
+    mov qword [rsp + DL_TMP1], 0
+    mov rdi, [rsp + DL_ARGS_PTR]
+    mov rsi, [rsp + DL_ARGS_LEN]
+    lea rdx, [rel k_text]
+    mov ecx, 4
+    mov r8, [rsp + DL_WORK]
+    add r8, MCP_EXPR_OFF
+    mov r9d, 1024
+    call mcp_arg_str
+    test rax, rax
+    jle .wait_parse_to
+    mov [rsp + DL_TMP1], rax
+
+.wait_parse_to:
+    ; Optional timeout_ms (default 2000, max 30000) -> DL_TMP2
+    mov qword [rsp + DL_TMP2], 2000
+    mov rdi, [rsp + DL_ARGS_PTR]
+    mov rsi, [rsp + DL_ARGS_LEN]
+    lea rdx, [rel k_timeout_ms]
+    mov ecx, 10
+    call mcp_find_key
+    test rax, rax
+    js .wait_start
+    mov rdi, [rsp + DL_ARGS_PTR]
+    add rdi, rax
+    mov rsi, [rsp + DL_ARGS_LEN]
+    sub rsi, rax
+    lea rdx, [rsp + DL_I64]
+    call dec_to_i64
+    test rax, rax
+    jz .wait_start
+    mov rax, [rsp + DL_I64]
+    test rax, rax
+    js .wait_start
+    cmp rax, 30000
+    jle .wait_set_to
+    mov eax, 30000
+.wait_set_to:
+    mov [rsp + DL_TMP2], rax
+
+.wait_start:
+    call sys_now_us
+    mov [rsp + DL_TMP3], rax    ; start_us
+
+.wait_loop:
+    ; Check selector condition if provided
+    cmp qword [rsp + DL_TMP0], 0
+    je .wait_chk_txt
+    lea rdi, [r12 + BS_DOC]
+    mov rsi, [rsp + DL_WORK]
+    add rsi, MCP_URL_OFF
+    mov rdx, [rsp + DL_TMP0]
+    call dom_query_selector
+    test rax, rax
+    js .wait_not_met
+
+.wait_chk_txt:
+    cmp qword [rsp + DL_TMP1], 0
+    je .wait_met
+    mov r13, [rsp + DL_WORK]
+    add r13, MCP_CAP_OFF
+    lea rdi, [r12 + BS_DOC]
+    mov esi, [r12 + BS_DOC + DOC_BODY_NODE]
+    test esi, esi
+    jns .wait_gt
+    xor esi, esi
+.wait_gt:
+    mov rdx, r13
+    mov ecx, MCP_CAP_CAP
+    call dom_get_text_content
+    mov rdi, r13
+    mov rsi, rax
+    mov rdx, [rsp + DL_WORK]
+    add rdx, MCP_EXPR_OFF
+    mov rcx, [rsp + DL_TMP1]
+    call str_find_substr
+    test rax, rax
+    js .wait_not_met
+
+.wait_met:
+    mov rdi, [rsp + DL_TX_BUF]
+    mov rsi, r15
+    mov edx, MCP_TX_CAP
+    lea rcx, [rel j_txt_pre]
+    call mcp_buf_cstr
+    mov rdi, [rsp + DL_TX_BUF]
+    mov rsi, rax
+    mov edx, MCP_TX_CAP
+    lea rcx, [rel s_wait_ok]
+    call mcp_buf_cstr
+    mov r15, rax
+    lea rcx, [rel j_txt_suf]
+    jmp .append_and_send
+
+.wait_not_met:
+    call sys_now_us
+    mov r13, rax                ; now_us
+    sub rax, [rsp + DL_TMP3]
+    xor edx, edx
+    mov rcx, 1000
+    div rcx                     ; elapsed_ms
+    cmp rax, [rsp + DL_TMP2]
+    jae .wait_timeout
+
+    ; Tick JS timers
+    mov rax, r13
+    xor edx, edx
+    mov rcx, 1000
+    div rcx                     ; now_ms
+    lea rdi, [r12 + BS_DOC]
+    mov rsi, rax
+    call js_tick_timers
+    cmp dword [r12 + BS_DOC + DOC_DIRTY], 0
+    je .wait_sleep
+    lea rdi, [r12 + BS_DOC]
+    call css_apply_document
+    mov rdi, r12
+    call layout_build
+    mov dword [r12 + BS_DOC + DOC_DIRTY], 0
+
+.wait_sleep:
+    ; Sleep 15 ms via sys_nanosleep
+    sub rsp, 16
+    mov qword [rsp + 0], 0
+    mov qword [rsp + 8], 15000000
+    mov rdi, rsp
+    xor esi, esi
+    call sys_nanosleep
+    add rsp, 16
+    jmp .wait_loop
+
+.wait_timeout:
+    lea rcx, [rel j_wait_err]
+    jmp .append_and_send
+
+; ============================================================================
+; Tool 10: assemblium_navigate (url OR action: back|forward)
+; ============================================================================
+.tool_navigate:
+    mov rbx, [rsp + DL_WORK]
+    add rbx, MCP_URL_OFF
+
+    ; Check optional "action": "back" | "forward"
+    mov rdi, [rsp + DL_ARGS_PTR]
+    mov rsi, [rsp + DL_ARGS_LEN]
+    lea rdx, [rel k_action]
+    mov ecx, 6
+    mov r8, rbx
+    mov r9d, 32
+    call mcp_arg_str
+    test rax, rax
+    jle .nav_url
+    mov r14, rax
+
+    mov rdi, rbx
+    mov rsi, r14
+    lea rdx, [rel v_back]
+    mov ecx, 4
+    call str_eq_ci
+    test eax, eax
+    jnz .nav_back
+
+    mov rdi, rbx
+    mov rsi, r14
+    lea rdx, [rel v_forward]
+    mov ecx, 7
+    call str_eq_ci
+    test eax, eax
+    jz .nav_url
+    mov r13d, 1                 ; delta = +1
+    jmp .nav_hist
+.nav_back:
+    mov r13d, -1                ; delta = -1
+.nav_hist:
+    mov rax, [r12 + BS_HIST_BUF]
+    test rax, rax
+    jz .hist_err
+    mov ecx, [r12 + BS_HIST_POS]
+    add ecx, r13d
+    test ecx, ecx
+    js .hist_err
+    cmp ecx, [r12 + BS_HIST_COUNT]
+    jge .hist_err
+    mov [rsp + DL_TMP0], rcx    ; new_pos
+    mov edx, [r12 + BS_HIST_COUNT]
+    mov [rsp + DL_TMP1], rdx    ; saved_count
+    mov [rsp + DL_TMP2], rax    ; saved_hist_buf
+
+    ; Copy target history URL to url_buf
+    imul rcx, URL_MAX_LEN
+    add rax, rcx
+    mov rdi, rax
+    push rax
+    sub rsp, 8
+    call str_len
+    add rsp, 8
+    pop rsi
+    mov r14, rax                ; url_len
+    mov rdi, rbx
+    mov rdx, r14
+    call mem_copy
+    mov byte [rbx + r14], 0
+
+    ; Navigate without clobbering history stack (temporarily hide BS_HIST_BUF)
+    mov qword [r12 + BS_HIST_BUF], 0
+    mov rdi, r12
+    mov rsi, rbx
+    mov rdx, r14
+    call browser_navigate
+    mov rcx, [rsp + DL_TMP2]
+    mov [r12 + BS_HIST_BUF], rcx
+    mov ecx, [rsp + DL_TMP0]
+    mov [r12 + BS_HIST_POS], ecx
+    mov ecx, [rsp + DL_TMP1]
+    mov [r12 + BS_HIST_COUNT], ecx
+    test rax, rax
+    js .fetch_failed
+    jmp .nav_ok
+
+.nav_url:
+    mov rdi, [rsp + DL_ARGS_PTR]
+    mov rsi, [rsp + DL_ARGS_LEN]
+    lea rdx, [rel k_url]
+    mov ecx, 3
+    mov r8, rbx
+    mov r9d, URL_MAX_LEN
+    call mcp_arg_str
+    test rax, rax
+    jle .fetch_failed
+    mov rdi, r12
+    mov rsi, rbx
+    mov rdx, rax
+    call browser_navigate
+    test rax, rax
+    js .fetch_failed
+
+.nav_ok:
+    mov rdi, r12
+    call layout_build
+
+    ; Return JSON text {"url":"...","title":"...","status":200}
+    mov rdi, [rsp + DL_TX_BUF]
+    mov rsi, r15
+    mov edx, MCP_TX_CAP
+    lea rcx, [rel j_txt_pre]
+    call mcp_buf_cstr
+    mov rdi, [rsp + DL_TX_BUF]
+    mov rsi, rax
+    mov edx, MCP_TX_CAP
+    lea rcx, [rel s_nav_p1]
+    call mcp_buf_cstr
+    mov rdi, [rsp + DL_TX_BUF]
+    mov rsi, rax
+    mov edx, MCP_TX_CAP
+    lea rcx, [r12 + BS_URL_BUF]
+    mov r8d, [r12 + BS_URL_LEN]
+    call mcp_json_escape
+    mov rdi, [rsp + DL_TX_BUF]
+    mov rsi, rax
+    mov edx, MCP_TX_CAP
+    lea rcx, [rel s_nav_p2]
+    call mcp_buf_cstr
+    mov rdi, [rsp + DL_TX_BUF]
+    mov rsi, rax
+    mov edx, MCP_TX_CAP
+    mov rcx, [r12 + BS_DOC + DOC_TITLE_PTR]
+    mov r8d, [r12 + BS_DOC + DOC_TITLE_LEN]
+    call mcp_json_escape
+    mov rdi, [rsp + DL_TX_BUF]
+    mov rsi, rax
+    mov edx, MCP_TX_CAP
+    lea rcx, [rel s_nav_p3]
+    call mcp_buf_cstr
+    mov rdi, [rsp + DL_TX_BUF]
+    mov rsi, rax
+    mov edx, MCP_TX_CAP
+    mov ecx, [r12 + BS_HTTP_STATUS]
+    call mcp_buf_u64
+    mov rdi, [rsp + DL_TX_BUF]
+    mov rsi, rax
+    mov edx, MCP_TX_CAP
+    lea rcx, [rel s_nav_p4]
+    call mcp_buf_cstr
+    mov r15, rax
+    lea rcx, [rel j_txt_suf]
+    jmp .append_and_send
+
+.notfound_err:
+    lea rcx, [rel j_notfound_err]
+    jmp .append_and_send
+
+.hist_err:
+    lea rcx, [rel j_hist_err]
+    jmp .append_and_send
 
 .append_and_send:
     mov rdi, [rsp + DL_TX_BUF]
@@ -1763,3 +2768,297 @@ mcp_serve_loop:
     pop rbx
     pop rbp
     ret
+
+; ============================================================================
+; 5. Stateful Agent Helpers (arg parser, ref/selector lookup, checkbox, events)
+; ============================================================================
+
+; mcp_arg_str(rdi=args, rsi=alen, rdx=key, ecx=klen, r8=dst, r9d=cap) -> rax=len or -1
+mcp_arg_str:
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub rsp, 8
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, r8
+    mov r14d, r9d
+    call mcp_find_key
+    test rax, rax
+    js .fail
+    lea rdi, [rbx + rax]
+    mov rsi, r12
+    sub rsi, rax
+    mov rdx, r13
+    mov ecx, r14d
+    call mcp_parse_string
+    jmp .ret
+.fail:
+    mov rax, -1
+.ret:
+    add rsp, 8
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; mcp_resolve_target(rdi=state_ptr, rsi=args_ptr, rdx=args_len, rcx=tmp_buf) -> eax=node_idx or -1
+mcp_resolve_target:
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub rsp, 24                 ; [0]=ref_i64, [8]=out_node_idx
+    mov rbx, rdi                ; state_ptr
+    mov r12, rsi                ; args_ptr
+    mov r13, rdx                ; args_len
+    mov r14, rcx                ; tmp_buf
+
+    ; 1. Try "ref" (string "e3"/"3" OR integer 3)
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel k_ref]
+    mov ecx, 3
+    call mcp_find_key
+    test rax, rax
+    js .try_sel
+    cmp byte [r12 + rax], '"'
+    jne .ref_num
+    lea rdi, [r12 + rax]
+    mov rsi, r13
+    sub rsi, rax
+    mov rdx, r14
+    mov ecx, 64
+    call mcp_parse_string
+    test rax, rax
+    jle .try_sel
+    mov rdi, r14
+    mov rsi, rax
+    movzx ecx, byte [rdi]
+    cmp cl, 'e'
+    je .skip_e
+    cmp cl, 'E'
+    jne .parse_ref_str
+.skip_e:
+    inc rdi
+    dec rsi
+.parse_ref_str:
+    lea rdx, [rsp]
+    call dec_to_i64
+    test rax, rax
+    jz .try_sel
+    jmp .do_lookup
+.ref_num:
+    lea rdi, [r12 + rax]
+    mov rsi, r13
+    sub rsi, rax
+    lea rdx, [rsp]
+    call dec_to_i64
+    test rax, rax
+    jz .try_sel
+.do_lookup:
+    mov edi, [rsp]
+    lea rsi, [rsp + 8]
+    xor edx, edx
+    call a11y_lookup_ref
+    test eax, eax
+    jnz .ret_node
+    ; Rebuild a11y table once in case snapshot wasn't called yet
+    lea rdi, [rbx + BS_DOC]
+    lea rsi, [rbx + BS_LAYOUT]
+    call a11y_build
+    mov edi, [rsp]
+    lea rsi, [rsp + 8]
+    xor edx, edx
+    call a11y_lookup_ref
+    test eax, eax
+    jz .try_sel
+.ret_node:
+    mov eax, [rsp + 8]
+    jmp .done
+
+.try_sel:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel k_selector]
+    mov ecx, 8
+    call mcp_find_key
+    test rax, rax
+    js .not_found
+    lea rdi, [r12 + rax]
+    mov rsi, r13
+    sub rsi, rax
+    mov rdx, r14
+    mov ecx, 1024
+    call mcp_parse_string
+    test rax, rax
+    jle .not_found
+    lea rdi, [rbx + BS_DOC]
+    mov rsi, r14
+    mov rdx, rax
+    call dom_query_selector
+    jmp .done
+
+.not_found:
+    mov eax, -1
+.done:
+    add rsp, 24
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; mcp_toggle_checked(rdi=doc_ptr, esi=node_idx)
+; Unlinks "checked" attribute if present, else adds checked="true".
+mcp_toggle_checked:
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub rsp, 8
+    mov rbx, rdi                ; doc
+    mov r12d, esi               ; node_idx
+    mov rax, [rbx + DOC_NODES_PTR]
+    movsxd rcx, r12d
+    shl rcx, 7
+    lea r13, [rax + rcx + NODE_FIRST_ATTR] ; prev_ptr = &node->first_attr
+.lp:
+    mov r14d, [r13]
+    test r14d, r14d
+    js .add_checked
+    mov rax, [rbx + DOC_ATTRS_PTR]
+    movsxd rcx, r14d
+    shl rcx, 5
+    add rax, rcx
+    push rax
+    mov rdi, [rax + ATTR_NAME_PTR]
+    mov esi, [rax + ATTR_NAME_LEN]
+    lea rdx, [rel a_checked]
+    mov ecx, 7
+    call str_eq_ci
+    pop rcx
+    test eax, eax
+    jnz .unlink
+    lea r13, [rcx + ATTR_NEXT]
+    jmp .lp
+.unlink:
+    mov eax, [rcx + ATTR_NEXT]
+    mov [r13], eax
+    jmp .done
+.add_checked:
+    mov rdi, rbx
+    mov esi, r12d
+    lea rdx, [rel a_checked]
+    mov ecx, 7
+    lea r8, [rel a_checked]
+    mov r9d, 7
+    call dom_set_attr
+.done:
+    add rsp, 8
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; mcp_fire_input_events(rdi=state_ptr, esi=node_idx, rdx=scratch_buf)
+; Evaluates oninput/onchange attributes and dispatches input/change DOM events.
+mcp_fire_input_events:
+    push rbx
+    push r12
+    push r13
+    sub rsp, 32                 ; [0]=vp, [8]=vl
+    mov rbx, rdi                ; state
+    mov r12d, esi               ; node_idx
+    mov r13, rdx                ; scratch_buf
+
+    ; 1. Inline oninput attribute
+    lea rdi, [rbx + BS_DOC]
+    mov esi, r12d
+    lea rdx, [rel a_oninput]
+    mov ecx, 7
+    lea r8, [rsp]
+    lea r9, [rsp + 8]
+    call dom_get_attr
+    test eax, eax
+    jz .chk_onchange
+    cmp qword [rsp + 8], 0
+    je .chk_onchange
+    lea rdi, [rbx + BS_DOC]
+    mov rsi, [rsp]
+    mov rdx, [rsp + 8]
+    xor ecx, ecx
+    xor r8d, r8d
+    xor r9d, r9d
+    call js_eval
+
+.chk_onchange:
+    lea rdi, [rbx + BS_DOC]
+    mov esi, r12d
+    lea rdx, [rel a_onchange]
+    mov ecx, 8
+    lea r8, [rsp]
+    lea r9, [rsp + 8]
+    call dom_get_attr
+    test eax, eax
+    jz .chk_id_ev
+    cmp qword [rsp + 8], 0
+    je .chk_id_ev
+    lea rdi, [rbx + BS_DOC]
+    mov rsi, [rsp]
+    mov rdx, [rsp + 8]
+    xor ecx, ecx
+    xor r8d, r8d
+    xor r9d, r9d
+    call js_eval
+
+.chk_id_ev:
+    ; 2. If element has an id, dispatch standard input + change Events via JS
+    lea rdi, [rbx + BS_DOC]
+    mov esi, r12d
+    lea rdx, [rel a_id]
+    mov ecx, 2
+    lea r8, [rsp]
+    lea r9, [rsp + 8]
+    call dom_get_attr
+    test eax, eax
+    jz .done
+    cmp qword [rsp + 8], 0
+    je .done
+    mov rdi, r13
+    xor esi, esi
+    mov edx, 512
+    lea rcx, [rel js_ev_pre]
+    call mcp_buf_cstr
+    mov rdi, r13
+    mov rsi, rax
+    mov edx, 512
+    mov rcx, [rsp]
+    mov r8, [rsp + 8]
+    call mcp_json_escape
+    mov rdi, r13
+    mov rsi, rax
+    mov edx, 512
+    lea rcx, [rel js_ev_suf]
+    call mcp_buf_cstr
+    lea rdi, [rbx + BS_DOC]
+    mov rsi, r13
+    mov rdx, rax
+    xor ecx, ecx
+    xor r8d, r8d
+    xor r9d, r9d
+    call js_eval
+
+.done:
+    add rsp, 32
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+%ifidn __OUTPUT_FORMAT__, elf64
+section .note.GNU-stack noalloc noexec nowrite progbits
+%endif

@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 env:
-  VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.9.1' }}
+  VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.10.0' }}
 
 jobs:
   linux-x64:
@@ -96,15 +96,15 @@ jobs:
             "src/net/dns.asm", "src/net/x509.asm", "src/net/mlkem768.asm", "src/net/tls13.asm",
             "src/net/quic.asm", "src/net/h3.asm", "src/net/h2.asm", "src/net/inflate.asm",
             "src/net/brotli.asm", "src/net/http.asm", "src/net/vp8_enc.asm", "src/net/webrtc.asm",
-            "src/net/cdp.asm", "src/net/mcp.asm",
+            "src/net/cdp.asm", "src/net/mcp.asm", "src/net/serve.asm",
             "src/dom/html.asm", "src/dom/css.asm",
             "src/js/regex.asm", "src/js/es_std.asm", "src/js/modules.asm", "src/js/sw.asm",
             "src/js/vm.asm", "src/js/jit.asm", "src/js/wasm.asm", "src/js/wasm_jit.asm", "src/js/wasi.asm",
             "src/render/png.asm", "src/render/jpeg.asm", "src/render/gif.asm", "src/render/svg.asm",
-            "src/render/vp8.asm", "src/render/h264.asm", "src/render/audio_dec.asm", "src/render/mp4.asm",
+            "src/render/vp8.asm", "src/render/h264.asm", "src/render/aac.asm", "src/render/audio_dec.asm", "src/render/mp4.asm",
             "src/render/woff.asm", "src/render/woff2.asm", "src/render/font.asm", "src/render/ttf.asm",
             "src/render/fb.asm", "src/render/canvas.asm", "src/render/webgl.asm", "src/render/webgpu.asm",
-            "src/render/pdf.asm", "src/render/pdf_view.asm", "src/render/layout.asm", "src/render/devtools.asm",
+            "src/render/pdf.asm", "src/render/pdf_view.asm", "src/render/layout.asm", "src/render/a11y.asm", "src/render/devtools.asm",
             "src/media/audio.asm", "src/cli/markdown.asm"
           )
           $win64 = @(
