@@ -64,6 +64,14 @@ tname_canvas:     db "canvas", 0
 tname_svg:        db "svg", 0
 tname_video:      db "video", 0
 tname_object:     db "object", 0
+tname_details:    db "details", 0
+tname_summary:    db "summary", 0
+tname_dialog:     db "dialog", 0
+tname_template:   db "template", 0
+tname_select:     db "select", 0
+tname_textarea:   db "textarea", 0
+tname_picture:    db "picture", 0
+tname_source:     db "source", 0
 tname_unknown:    db "unknown", 0
 
 ; Tag aliases
@@ -166,7 +174,9 @@ tag_name_table:
     dq tname_code, tname_blockquote, tname_b, tname_i, tname_hr, tname_br
     dq tname_table, tname_tr, tname_th, tname_td, tname_img, tname_span
     dq tname_form, tname_input, tname_button, tname_label, tname_center, tname_link
-    dq tname_canvas, tname_svg, tname_video, tname_object, tname_unknown
+    dq tname_canvas, tname_svg, tname_video, tname_object
+    dq tname_details, tname_summary, tname_dialog, tname_template
+    dq tname_select, tname_textarea, tname_picture, tname_source, tname_unknown
 
 tag_name_lens:
     db 0, 4, 4, 5, 5, 6
@@ -176,7 +186,9 @@ tag_name_lens:
     db 4, 10, 1, 1, 2, 2
     db 5, 2, 2, 2, 3, 4
     db 4, 5, 6, 5, 6, 4
-    db 6, 3, 5, 6, 7
+    db 6, 3, 5, 6
+    db 7, 7, 6, 8
+    db 6, 8, 7, 6, 7
 
 align 8
 void_extra_ptrs:
@@ -450,11 +462,11 @@ dom_tag_from_name:
     mov r12, rdi
     mov r13, rsi
 
-    ; Loop TAG_HTML (1) .. TAG_OBJECT (47)
+    ; Loop TAG_HTML (1) .. TAG_SOURCE (55)
     mov ebx, 1
     lea r14, [rel tag_name_table]
 .loop:
-    cmp ebx, TAG_OBJECT
+    cmp ebx, TAG_SOURCE
     ja .check_aliases
     lea rax, [rel tag_name_lens]
     movzx ecx, byte [rax + rbx]
@@ -518,6 +530,9 @@ is_void_tag:
     cmp edx, TAG_INPUT
     je .yes
     cmp edx, TAG_LINK
+    je .yes
+    cmp edx, TAG_SOURCE
+    je .yes
     je .yes
     push rbx
     push r12

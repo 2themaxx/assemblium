@@ -75,9 +75,9 @@ http_404_resp:  db "HTTP/1.1 404 Not Found", 13, 10
 http_404_len    equ $ - http_404_resp
 
 ; /json/version fragments
-j_ver_pre:      db '{"Browser":"Assemblium/0.6.0","Protocol-Version":"1.3",'
-                db '"User-Agent":"Assemblium/0.6 (Linux x86_64; Pure ASM)",'
-                db '"V8-Version":"0.6.0-asm",'
+j_ver_pre:      db '{"Browser":"Assemblium/0.7.0","Protocol-Version":"1.3",'
+                db '"User-Agent":"Assemblium/0.7 (Linux x86_64; Pure ASM)",'
+                db '"V8-Version":"0.7.0-asm",'
                 db '"webSocketDebuggerUrl":"ws://127.0.0.1:', 0
 j_ver_ws_suf:   db '/devtools/browser/1"}', 0
 
@@ -182,9 +182,9 @@ p_undefined:    db "undefined"
 r_id_pre:       db '{"id":', 0
 r_sid_mid:      db ',"sessionId":"', 0
 r_quote:        db '"', 0
-r_browser_ver:  db ',"result":{"protocolVersion":"1.3","product":"Assemblium/0.6.0",'
-                db '"revision":"v0.6.0","userAgent":"Assemblium/0.6 (Linux x86_64; Pure ASM)",'
-                db '"jsVersion":"0.6.0-asm"}}', 0
+r_browser_ver:  db ',"result":{"protocolVersion":"1.3","product":"Assemblium/0.7.0",'
+                db '"revision":"v0.7.0","userAgent":"Assemblium/0.7 (Linux x86_64; Pure ASM)",'
+                db '"jsVersion":"0.7.0-asm"}}', 0
 r_browser_ctxs: db ',"result":{"browserContextIds":[]}}', 0
 r_targets_pre:  db ',"result":{"targetInfos":[{"targetId":"PAGE1","type":"page","title":"', 0
 r_tgt_info_pre: db ',"result":{"targetInfo":{"targetId":"PAGE1","type":"page","title":"', 0

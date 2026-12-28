@@ -15,7 +15,7 @@ extern iso_init_browser, iso_spawn_renderer, iso_renderer_ping
 extern iso_renderer_render_html, iso_renderer_inject_crash, iso_renderer_test_sandbox
 extern iso_get_info, iso_get_shm_pixels, iso_kill_renderer, iso_shutdown_all
 extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero
-extern str_len, str_cmp, str_ncmp, str_casecmp, str_eq_ci
+extern str_len, str_cmp, str_ncmp, str_casecmp, str_eq_ci, str_find_substr_ci
 extern u64_to_dec, dec_to_i64, url_parse, url_resolve, url_encode
 extern print_str, print_cstr, print_u64
 
@@ -23,6 +23,7 @@ extern g_tls_insecure
 extern http_fetch, http_fetch_batch_same_origin, http_response_free, http_set_prefer_h3
 extern dom_init, dom_reset, dom_free, html_parse, dom_get_attr
 extern css_apply_document, css_parse_external_sheet, css_get_fontface_url
+extern css_set_viewport, css_get_import_url
 extern js_vm_init, js_vm_free, js_run_scripts, js_trigger_click, js_vm_get_jit_used
 extern js_has_raf, js_tick_timers, js_dispatch_key
 extern js_jit_bench, js_jit_reset_wasm
@@ -47,11 +48,11 @@ extern wl_is_available, wl_connect, wl_set_title, wl_present, wl_poll_event, wl_
 extern cdp_init, cdp_close, cdp_serve_once
 extern mcp_serve_loop
 
-%define SUBRES_MAX              16
+%define SUBRES_MAX              96
 
 section .rodata
 str_version:
-    db "Assemblium 0.6.0 (Linux x86-64, pure NASM assembly, 0 shared libraries)", 10, 0
+    db "Assemblium 0.7.0 (Linux x86-64, pure NASM assembly, 0 shared libraries)", 10, 0
 str_usage:
     db "Usage: assemblium [OPTIONS] [URL]", 10
     db "Options:", 10
@@ -188,18 +189,22 @@ str_nl:         db 10, 0
 attr_href:      db "href"
 attr_src:       db "src"
 attr_rel:       db "rel"
+attr_media:     db "media"
+attr_disabled:  db "disabled"
 attr_action:    db "action"
 attr_method:    db "method"
 attr_name:      db "name"
 attr_type:      db "type"
 attr_value:     db "value"
 str_stylesheet: db "stylesheet"
+str_print:      db "print"
+str_dark_media: db "dark"
 str_submit:     db "submit"
 str_post:       db "post"
 str_https_pre:  db "https://"
 str_file_pre:   db "file://"
 str_about_url:  db "assemblium://about", 0
-str_console_wel:db "Assemblium v0.6.0 JS Console (ES2022+ JS, React 18/Preact/htmx, W^X JS/WASM+WASI JIT, WebRTC, WebGL)", 10, 0
+str_console_wel:db "Assemblium v0.7.0 JS Console (CSS4 + ES2022+ JS, React 18/Preact/htmx, W^X JS/WASM+WASI JIT, WebRTC, WebGL)", 10, 0
 str_err_html_1: db "<html><body style='background:#fff;color:#1f2328;padding:32px'><h1>Connection / TLS Error</h1><p>Assemblium could not load: <b>", 0
 str_err_html_2: db "</b></p><p>Possible cause: TLS X.509 certificate verification failed (fail-closed), DNS error, or network unreachable.</p></body></html>", 0
 
@@ -217,7 +222,7 @@ about_html_p1:
     db "a{color:#58a6ff;}"
     db "</style></head><body>"
     db "<div class='hero'><center>"
-    db "<h1>Assemblium v0.6.0</h1>"
+    db "<h1>Assemblium v0.7.0</h1>"
     db "<p class='dim'>100% Pure x86-64 NASM Assembly Web Browser &mdash; Zero C/Rust, Zero libc, Zero Shared Libraries</p>"
     db "<p class='ok'>Static ELF: ", 0
 about_html_p2:
@@ -767,6 +772,10 @@ _start:
     call fb_init
     test rax, rax
     js .fatal_exit
+
+    mov edi, [rel g_opt_width]
+    mov esi, [rel g_opt_height]
+    call css_set_viewport
 
     mov rdi, HISTORY_MAX * URL_MAX_LEN
     call mem_alloc_pages
@@ -2058,6 +2067,68 @@ browser_navigate_ex:
     call css_apply_document
     mov dword [rbx + BS_DOC + DOC_DIRTY], 0
 
+    ; Fetch any @import url(...) stylesheets collected by css.asm (up to 8)
+    sub rsp, URL_MAX_LEN + RESP_SIZE + 544
+    mov dword [rsp + URL_MAX_LEN + RESP_SIZE + 512], 0  ; idx
+    mov dword [rsp + URL_MAX_LEN + RESP_SIZE + 516], 0  ; any_loaded
+.imp_loop:
+    mov edi, [rsp + URL_MAX_LEN + RESP_SIZE + 512]
+    cmp edi, 8
+    jae .imp_done
+    lea rsi, [rsp + URL_MAX_LEN + RESP_SIZE]            ; 512-byte out_buf
+    mov edx, 512
+    call css_get_import_url
+    test eax, eax
+    jz .imp_done
+    lea rdi, [rsp + URL_MAX_LEN + RESP_SIZE]
+    call str_len
+    test rax, rax
+    jz .imp_next
+    lea rdi, [rbx + BS_CUR_URL]
+    lea rsi, [rsp + URL_MAX_LEN + RESP_SIZE]
+    mov rdx, rax
+    mov rcx, rsp
+    mov r8d, URL_MAX_LEN
+    call url_resolve
+    test rax, rax
+    jle .imp_next
+    mov rdi, rsp
+    mov rsi, rax
+    mov edx, HTTP_GET
+    xor ecx, ecx
+    xor r8d, r8d
+    lea r9, [rsp + URL_MAX_LEN]
+    call http_fetch
+    test rax, rax
+    js .imp_next
+    cmp dword [rsp + URL_MAX_LEN + RESP_STATUS], 200
+    jne .imp_free
+    cmp qword [rsp + URL_MAX_LEN + RESP_BODY_PTR], 0
+    je .imp_free
+    lea rdi, [rbx + BS_DOC]
+    mov rsi, [rsp + URL_MAX_LEN + RESP_BODY_PTR]
+    mov rdx, [rsp + URL_MAX_LEN + RESP_BODY_LEN]
+    call css_parse_external_sheet
+    mov dword [rsp + URL_MAX_LEN + RESP_SIZE + 516], 1
+.imp_free:
+    lea rdi, [rsp + URL_MAX_LEN]
+    call http_response_free
+.imp_next:
+    inc dword [rsp + URL_MAX_LEN + RESP_SIZE + 512]
+    jmp .imp_loop
+.imp_done:
+    cmp dword [rsp + URL_MAX_LEN + RESP_SIZE + 516], 0
+    je .imp_after_reapply
+    lea rdi, [rbx + BS_DOC]
+    call css_apply_document
+    mov dword [rbx + BS_DOC + DOC_DIRTY], 0
+.imp_after_reapply:
+    add rsp, URL_MAX_LEN + RESP_SIZE + 544
+
+    ; Render visible inline <svg> nodes AFTER CSS cascade so currentColor & CSS sizing apply!
+    mov rdi, rbx
+    call browser_render_inline_svgs
+
     ; Load @font-face WOFF/TTF web font if declared in CSS
     sub rsp, URL_MAX_LEN + RESP_SIZE + 32
     lea rdi, [rsp + URL_MAX_LEN + RESP_SIZE]
@@ -2170,8 +2241,6 @@ browser_load_subresources:
     je .is_img
     cmp ecx, TAG_VIDEO
     je .is_video
-    cmp ecx, TAG_SVG
-    je .is_inline_svg
     jmp .scan_next
 
 .is_video:
@@ -2198,9 +2267,11 @@ browser_load_subresources:
     mov rdi, r12
     mov esi, r13d
     mov rdx, rax
-    push rax
+    sub rsp, 16
+    mov [rsp], rax
     call svg_render_dom_node
-    pop rcx
+    mov rcx, [rsp]
+    add rsp, 16
     test rax, rax
     js .scan_next
     mov dword [rcx + IMG_VALID], 1
@@ -2211,7 +2282,7 @@ browser_load_subresources:
     jmp .scan_next
 
 .is_link:
-    cmp dword [rsp + URL_SIZE + 16], 4
+    cmp dword [rsp + URL_SIZE + 16], 32
     jae .scan_next
     mov rdi, r12
     mov esi, r13d
@@ -2229,6 +2300,42 @@ browser_load_subresources:
     call str_eq_ci
     test rax, rax
     jz .scan_next
+    ; Skip disabled stylesheets (<link rel="stylesheet" disabled>)
+    mov rdi, r12
+    mov esi, r13d
+    lea rdx, [rel attr_disabled]
+    mov ecx, 8
+    lea r8, [rsp + URL_SIZE]
+    lea r9, [rsp + URL_SIZE + 8]
+    call dom_get_attr
+    test rax, rax
+    jnz .scan_next
+    ; Skip print-only stylesheets (<link rel="stylesheet" media="print">)
+    mov rdi, r12
+    mov esi, r13d
+    lea rdx, [rel attr_media]
+    mov ecx, 5
+    lea r8, [rsp + URL_SIZE]
+    lea r9, [rsp + URL_SIZE + 8]
+    call dom_get_attr
+    test rax, rax
+    jz .link_get_href
+    mov rdi, [rsp + URL_SIZE]
+    mov rsi, [rsp + URL_SIZE + 8]
+    lea rdx, [rel str_print]
+    mov ecx, 5
+    call str_eq_ci
+    test rax, rax
+    jnz .scan_next
+    ; Also skip dark-color-scheme-only stylesheets (viewport defaults to light scheme)
+    mov rdi, [rsp + URL_SIZE]
+    mov rsi, [rsp + URL_SIZE + 8]
+    lea rdx, [rel str_dark_media]
+    mov ecx, 4
+    call str_find_substr_ci
+    test rax, rax
+    jns .scan_next
+.link_get_href:
     mov rdi, r12
     mov esi, r13d
     lea rdx, [rel attr_href]
@@ -2242,7 +2349,7 @@ browser_load_subresources:
     jmp .queue_res
 
 .is_img:
-    cmp dword [rsp + URL_SIZE + 20], 12
+    cmp dword [rsp + URL_SIZE + 20], 64
     jae .scan_next
     mov rdi, r12
     mov esi, r13d
@@ -2543,6 +2650,81 @@ browser_load_subresources:
 
 .done:
     add rsp, URL_SIZE + 64
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; browser_render_inline_svgs(rdi=state_ptr)
+; Renders visible inline <svg> elements AFTER css_apply_document so computed
+; currentColor (NODE_STYLE_FG) and CSS width/height apply, skipping SVGs inside
+; display:none / sr-only / hidden / <template> / closed <details> ancestors.
+; ============================================================================
+browser_render_inline_svgs:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rbx, rdi
+    lea r12, [rbx + BS_DOC]
+    xor r13d, r13d
+.svg_loop:
+    cmp r13d, [r12 + DOC_NODE_COUNT]
+    jae .svg_done
+    cmp dword [r12 + DOC_IMAGE_COUNT], DOM_MAX_IMAGES
+    jae .svg_done
+    mov r14, r13
+    shl r14, 7
+    add r14, [r12 + DOC_NODES_PTR]
+    cmp dword [r14 + NODE_TYPE], NODE_ELEMENT
+    jne .svg_next
+    cmp dword [r14 + NODE_TAG_ID], TAG_SVG
+    jne .svg_next
+    ; Walk self + ancestors to skip SVGs inside hidden subtrees
+    mov r15d, r13d
+.vis_chk:
+    test r15d, r15d
+    js .vis_ok
+    cmp r15d, [r12 + DOC_NODE_COUNT]
+    jae .vis_ok
+    mov rax, r15
+    shl rax, 7
+    add rax, [r12 + DOC_NODES_PTR]
+    cmp byte [rax + NODE_STYLE_DISPLAY], DISPLAY_NONE
+    je .svg_next
+    test dword [rax + NODE_FLAGS], NFLAG_HIDDEN | NFLAG_SR_ONLY
+    jnz .svg_next
+    cmp dword [rax + NODE_TAG_ID], TAG_TEMPLATE
+    je .svg_next
+    mov r15d, [rax + NODE_PARENT]
+    jmp .vis_chk
+.vis_ok:
+    mov eax, [r12 + DOC_IMAGE_COUNT]
+    imul rax, IMG_SIZE
+    add rax, [r12 + DOC_IMAGES_PTR]
+    mov rdi, r12
+    mov esi, r13d
+    mov rdx, rax
+    sub rsp, 16
+    mov [rsp], rax
+    call svg_render_dom_node
+    mov rcx, [rsp]
+    add rsp, 16
+    test rax, rax
+    js .svg_next
+    mov dword [rcx + IMG_VALID], 1
+    mov edx, [r12 + DOC_IMAGE_COUNT]
+    mov [r14 + NODE_IMG_INDEX], edx
+    or dword [r14 + NODE_FLAGS], NFLAG_IMG_LOADED
+    inc dword [r12 + DOC_IMAGE_COUNT]
+.svg_next:
+    inc r13d
+    jmp .svg_loop
+.svg_done:
     pop r15
     pop r14
     pop r13

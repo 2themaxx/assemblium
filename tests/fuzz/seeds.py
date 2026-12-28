@@ -475,6 +475,11 @@ def generate_seed_dir(seed_root: str) -> None:
             b"@font-face { font-family: 'F'; src: url('a.woff2'); } @media (min-width: 100px) { .a > #b:hover::before { display: flex; flex-direction: column; } }",
             b":root { --c: #abcdef; } div.x[data-k='v'] { color: var(--c); border: 2px solid red !important; border-radius: 8px; box-shadow: 0 2px 4px #000; }",
             b"/* comment */ @keyframes k { from { opacity: 0; } to { opacity: 1; } } ul li:nth-child(2n+1) { grid-template-columns: repeat(3, 1fr); }",
+            # Phase 7 CSS4 adversarial seeds (@layer, @supports, @container, @scope, nesting &, oklch/color-mix, escaped Tailwind, grid-template-areas)
+            b"@layer base, components, utilities; @layer utilities { .lg\\:flex { display: flex; gap: clamp(4px, 2vw, 24px); } .w-1\\/2 { width: 50%; } } @layer base { :is(div, p):not(.hidden):has(> span) { color: oklch(0.65 0.2 240 / 0.9); background: linear-gradient(135deg, color-mix(in srgb, #673ab8 70%, white), rgb(10 20 30 / 50%)); } }",
+            b"@supports (display: grid) and (not (color: nope)) { @container (min-width: 200px) { .card { display: grid; grid-template: auto / 15.5rem minmax(0, 1fr); grid-template-areas: 'hdr hdr' 'nav main'; & > .h { grid-area: hdr; } & .title { font-weight: 700; &::before { content: \"\\25b3\"; } } } } }",
+            b"@import url('/light.css'); @import url('/dark.css') (prefers-color-scheme: dark); @scope (.a) to (.b) { :where(a, button) { background: radial-gradient(circle, hsl(210 90% 55%), transparent); transform: translate3d(-50%, 12%, 0) scale(1.1); } }",
+            b":root { --a: var(--b, var(--c, #123456)); --b: var(--a); } .sr-only { position: absolute; width: 1px; height: 1px; clip: rect(0,0,0,0); clip-path: inset(50%); overflow: hidden; }",
         ],
         "png": pil["png"] + [_make_adam7_png(), _read_trunc("demo/logo.png", 8192)],
         "jpeg": pil["jpeg"],
@@ -482,6 +487,14 @@ def generate_seed_dir(seed_root: str) -> None:
         "svg": [
             b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="64" height="64"><g transform="translate(5,5) scale(1.2)"><rect x="2" y="2" width="40" height="30" rx="4" fill="#0af"/><circle cx="50" cy="50" r="20" stroke="#f00" stroke-width="2"/><path d="M10 10 L40 10 Q50 50 80 20 C85 30 90 40 70 80 Z" fill="none" stroke="#0f0"/></g></svg>',
             b'<svg viewBox="0 0 200 200"><polygon points="0,0 100,20 50,90" fill="url(#g)"/><defs><linearGradient id="g"><stop offset="0%" stop-color="#f00"/><stop offset="100%" stop-color="#00f"/></linearGradient></defs><text x="10" y="30">Hi</text></svg>',
+            b'<svg width="100%" height="100%" viewBox="-10.5 -9.45 21 18.9" fill="none"><defs><symbol id="ic" viewBox="0 0 16 16"><path fill-rule="evenodd" d="M8 0a8 8 0 100 16A8 8 0 008 0zM4 8a4 4 0 118 0 4 4 0 01-8 0z" fill="currentColor"/></symbol></defs><circle cx="0" cy="0" r="2" fill="currentColor"/><g stroke="currentColor" stroke-width="1"><ellipse rx="10" ry="4.5"/><ellipse rx="10" ry="4.5" transform="rotate(60)"/><ellipse rx="10" ry="4.5" transform="rotate(120)"/></g><use href="#ic" x="-4" y="-4" width="8" height="8"/></svg>',
+        ],
+        "bidi": [
+            "العربية".encode("utf-8"),
+            "مرحبا بالعالم - لا إلٰه - Google offered in: العربية Français Español".encode("utf-8"),
+            "שלום עולם 12345 Assemblium v0.7.0 العربية!".encode("utf-8"),
+            ("لا" * 300).encode("utf-8"),
+            b"\xd8\xa7\xd9\x84\xff\xfe\xc0\x80\xf4\x8f\xbf\xbf\xd7\x90",
         ],
         "vp8_webp_webm": pil["webp"] + [_read_trunc("demo/clip.webm", 16384)],
         "ttf": [ttf_min, ttf_comp],

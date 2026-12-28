@@ -25,9 +25,9 @@
 %define HISTORY_MAX             32
 
 %define DOM_MAX_NODES           131072
-%define DOM_MAX_ATTRS           65536
-%define DOM_MAX_IMAGES          32
-%define DOM_MAX_CSS_RULES       512
+%define DOM_MAX_ATTRS           131072
+%define DOM_MAX_IMAGES          128
+%define DOM_MAX_CSS_RULES       65536
 %define DOM_ARENA_CAP           (8 * 1024 * 1024)   ; 8 MB virtual (demand-paged)
 
 %define LAYOUT_MAX_ITEMS        32768
@@ -191,7 +191,15 @@
 %define TAG_SVG                 45
 %define TAG_VIDEO               46
 %define TAG_OBJECT              47
-%define TAG_UNKNOWN             48
+%define TAG_DETAILS             48
+%define TAG_SUMMARY             49
+%define TAG_DIALOG              50
+%define TAG_TEMPLATE            51
+%define TAG_SELECT              52
+%define TAG_TEXTAREA            53
+%define TAG_PICTURE             54
+%define TAG_SOURCE              55
+%define TAG_UNKNOWN             56
 
 ; CSS Display & Alignment
 %define DISPLAY_NONE            0
@@ -203,6 +211,8 @@
 %define DISPLAY_TABLE           6
 %define DISPLAY_TABLE_ROW       7
 %define DISPLAY_TABLE_CELL      8
+%define DISPLAY_INLINE_FLEX     9
+%define DISPLAY_CONTENTS        10
 
 ; CSS Flexbox Constants
 %define FLEX_DIR_ROW            0
@@ -212,6 +222,7 @@
 %define FLEX_JUST_END           2
 %define FLEX_JUST_BETWEEN       3
 %define FLEX_JUST_AROUND        4
+%define FLEX_JUST_EVENLY        5
 %define FLEX_ALIGN_START        0
 %define FLEX_ALIGN_CENTER       1
 %define FLEX_ALIGN_END          2
@@ -227,8 +238,12 @@
 %define SFLAG_HAS_BG            0x02
 %define SFLAG_UNDERLINE         0x04
 %define SFLAG_HAS_BORDER        0x08
+%define SFLAG_MONO              0x10
+%define SFLAG_UPPERCASE         0x20
+%define SFLAG_STRIKE            0x40
+%define SFLAG_CURRENT_COLOR     0x80
 
-; Node flags (low byte = flags, byte+1 = CSS Grid cols, byte+2 = float/clear, byte+3 = opacity 0=255)
+; Node flags (low byte = flags, byte+1 = CSS Grid cols, byte+2 = float/clear/pos/overflow, byte+3 = opacity 0=255)
 %define NFLAG_HIDDEN            0x01
 %define NFLAG_IMG_LOADED        0x02
 %define NFLAG_HAS_CLICK         0x04
@@ -243,8 +258,106 @@
 %define NFLAG_POS_ABS           0x00080000
 %define NFLAG_POS_REL           0x00100000
 %define NFLAG_OVERFLOW_HIDDEN   0x00200000
+%define NFLAG_NOWRAP            0x00400000
+%define NFLAG_SR_ONLY           0x00800000
 %define NODE_GRID_COLS_OFF      (NODE_FLAGS + 1)
 %define NODE_OPACITY_OFF        (NODE_FLAGS + 3)
+
+; ============================================================================
+; Extended Per-Node CSS Struct (CssExt, 320 bytes exact, shared by css.asm & layout.asm)
+; ============================================================================
+%define CE_WIDTH                0       ; dword (>0 = px, 0 = auto, <0 = -(pct*100))
+%define CE_HEIGHT               4       ; dword (>0 = px, 0 = auto, <0 = -(pct*100))
+%define CE_BORDER_W             8       ; dword (uniform border width legacy)
+%define CE_Z_INDEX              12      ; dword (signed)
+%define CE_SHADOW_X             16      ; dword (signed)
+%define CE_SHADOW_Y             20      ; dword (signed)
+%define CE_SHADOW_BLUR          24      ; dword
+%define CE_SHADOW_COL           28      ; dword (ARGB)
+%define CE_TX                   32      ; dword (signed px)
+%define CE_TY                   36      ; dword (signed px)
+%define CE_BEFORE_PTR           40      ; qword
+%define CE_BEFORE_LEN           48      ; dword
+%define CE_AFTER_LEN            52      ; dword
+%define CE_AFTER_PTR            56      ; qword
+%define CE_TOP                  64      ; dword (signed px)
+%define CE_LEFT                 68      ; dword (signed px)
+%define CE_RIGHT                72      ; dword (signed px)
+%define CE_BOTTOM               76      ; dword (signed px)
+%define CE_POS_MASK             80      ; dword (CEPM_* flags)
+%define CE_MIN_W                84      ; dword (px)
+%define CE_MAX_W                88      ; dword (px, 0=none)
+%define CE_MIN_H                92      ; dword (px)
+%define CE_MAX_H                96      ; dword (px, 0=none)
+%define CE_FONT_SIZE            100     ; dword (px, default 16, inherited)
+%define CE_LINE_HEIGHT          104     ; dword (px, 0=auto, inherited)
+%define CE_BT_W                 108     ; dword (border-top-width px)
+%define CE_BR_W                 112     ; dword (border-right-width px)
+%define CE_BB_W                 116     ; dword (border-bottom-width px)
+%define CE_BL_W                 120     ; dword (border-left-width px)
+%define CE_BT_COL               124     ; dword (border-top-color ARGB)
+%define CE_BR_COL               128     ; dword (border-right-color ARGB)
+%define CE_BB_COL               132     ; dword (border-bottom-color ARGB)
+%define CE_BL_COL               136     ; dword (border-left-color ARGB)
+%define CE_BDR_STYLE_MASK       140     ; dword (bits 0..3=T/R/B/L solid, 4..7=style set, 8..11=col set)
+%define CE_BG_URL_PTR           144     ; qword (url(...) string)
+%define CE_BG_URL_LEN           152     ; dword
+%define CE_BG_POS_X             156     ; dword (signed px)
+%define CE_BG_POS_Y             160     ; dword (signed px)
+%define CE_BEF_BT_W             164     ; dword
+%define CE_BEF_BR_W             168     ; dword
+%define CE_BEF_BB_W             172     ; dword
+%define CE_BEF_BL_W             176     ; dword
+%define CE_BEF_BT_COL           180     ; dword
+%define CE_BEF_BR_COL           184     ; dword
+%define CE_BEF_BB_COL           188     ; dword
+%define CE_BEF_BL_COL           192     ; dword
+%define CE_BEF_BG               196     ; dword
+%define CE_BEF_H                200     ; dword
+%define CE_AFT_BT_W             204     ; dword
+%define CE_AFT_BR_W             208     ; dword
+%define CE_AFT_BB_W             212     ; dword
+%define CE_AFT_BL_W             216     ; dword
+%define CE_AFT_BT_COL           220     ; dword
+%define CE_AFT_BR_COL           224     ; dword
+%define CE_AFT_BB_COL           228     ; dword
+%define CE_AFT_BL_COL           232     ; dword
+%define CE_AFT_BG               236     ; dword
+%define CE_AFT_H                240     ; dword
+; Phase 7 (v0.7.0) CSS4 Extensions (244..319)
+%define CE_FLEX_BASIS           244     ; dword (>0 = px, 0 = auto, <0 = -(pct*100))
+%define CE_FLEX_SHRINK          248     ; byte  (0=no-shrink, 1..15=shrink, 0xFF=default(1))
+%define CE_ORDER                249     ; sbyte (flex order -128..127)
+%define CE_ALIGN_SELF           250     ; byte  (0=auto, 1=start, 2=center, 3=end, 4=stretch)
+%define CE_EXTRA_FLAGS          251     ; byte  (CEEF_* flags)
+%define CE_GRAD_COL1            252     ; dword (ARGB)
+%define CE_GRAD_COL2            256     ; dword (ARGB)
+%define CE_GRAD_ANGLE           260     ; dword (degrees 0..359, default 180)
+%define CE_TX_PCT               264     ; dword (signed %, e.g. -50 for translateX(-50%))
+%define CE_TY_PCT               268     ; dword (signed %, e.g. -50 for translateY(-50%))
+%define CE_GRID_COL_SPAN        272     ; dword (0/1=1 col, N=span N)
+%define CE_GRID_ROW_SPAN        276     ; dword (0/1=1 row, N=span N)
+%define CE_COL_GAP              280     ; dword (px)
+%define CE_ROW_GAP              284     ; dword (px)
+%define CE_SCALE_X              288     ; dword (fixed-point 1000=1.0, 0=1.0)
+%define CE_SCALE_Y              292     ; dword (fixed-point 1000=1.0, 0=1.0)
+%define CE_TEXT_DEC             296     ; dword (bit0=none, bit1=underline, bit2=strike, bit3=upper, bit4=lower, bit5=cap)
+%define CE_LETTER_SP            300     ; dword (signed px)
+%define CE_FONT_WEIGHT          304     ; dword (100..900, 0=inherit/default 400)
+%define CE_SHADOW_SPREAD        308     ; dword (signed px)
+%define CE_GRID_MIN_PX          312     ; dword (px for repeat(auto-fit/fill, minmax(Xpx, 1fr)))
+%define CE_GRID_COL0_PX         316     ; dword (fixed px width of column 0 in mixed tracks e.g. 15.5rem 1fr)
+%define CE_SIZE                 320
+
+; CE_EXTRA_FLAGS bits
+%define CEEF_ML_AUTO            0x01
+%define CEEF_MR_AUTO            0x02
+%define CEEF_NOWRAP             0x04
+%define CEEF_SR_ONLY            0x08
+%define CEEF_ELLIPSIS           0x10
+%define CEEF_GRAD_LINEAR        0x20
+%define CEEF_GRAD_RADIAL        0x40
+%define CEEF_HAS_TX_PCT         0x80
 
 ; ============================================================================
 ; DomNode Struct (128 bytes exact, shift by 7)

@@ -101,11 +101,11 @@ bench: assemblium
 	@bash scripts/bench.sh
 
 release: assemblium
-	@mkdir -p build/release/assemblium-v0.6.0-linux-x86_64
-	@cp assemblium LICENSE README.md Dockerfile build/release/assemblium-v0.6.0-linux-x86_64/
-	@tar -czf build/release/assemblium-v0.6.0-linux-x86_64.tar.gz -C build/release assemblium-v0.6.0-linux-x86_64
-	@(cd build/release && sha256sum assemblium-v0.6.0-linux-x86_64.tar.gz > SHA256SUMS)
-	@ls -lh build/release/assemblium-v0.6.0-linux-x86_64.tar.gz
+	@mkdir -p build/release/assemblium-v0.7.0-linux-x86_64
+	@cp assemblium LICENSE README.md Dockerfile build/release/assemblium-v0.7.0-linux-x86_64/
+	@tar -czf build/release/assemblium-v0.7.0-linux-x86_64.tar.gz -C build/release assemblium-v0.7.0-linux-x86_64
+	@(cd build/release && sha256sum assemblium-v0.7.0-linux-x86_64.tar.gz > SHA256SUMS)
+	@ls -lh build/release/assemblium-v0.7.0-linux-x86_64.tar.gz
 	@cat build/release/SHA256SUMS
 
 clean:

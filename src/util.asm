@@ -739,6 +739,10 @@ url_resolve:
     mov r15, r8                 ; out_cap
     dec r15                     ; leave room for NUL
 
+    ; Guard against NULL rel_str pointer
+    test r12, r12
+    jz .empty_rel
+
     ; Trim leading whitespace from rel
 .tl:
     test r13, r13
@@ -911,6 +915,16 @@ url_resolve:
     add r8, rcx
 
 .emit_path:
+    ; Strip leading "./" segments from directory-relative URLs (e.g. "./_app/...")
+.strip_dot_slash:
+    cmp r13, 2
+    jb .after_dot_slash
+    cmp word [r12], "./"
+    jne .after_dot_slash
+    add r12, 2
+    sub r13, 2
+    jmp .strip_dot_slash
+.after_dot_slash:
     test r13, r13
     jz .emit_base_path
     cmp byte [r12], '/'

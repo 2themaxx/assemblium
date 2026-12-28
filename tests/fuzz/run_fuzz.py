@@ -25,11 +25,12 @@ import seeds  # noqa: E402
 
 TARGETS = [
     ("html", 8000),
-    ("css", 8000),
+    ("css", 12000),
     ("png", 8000),
     ("jpeg", 8000),
     ("gif", 6000),
-    ("svg", 6000),
+    ("svg", 8000),
+    ("bidi", 5000),
     ("vp8_webp_webm", 8000),
     ("ttf", 6000),
     ("woff_woff2", 6000),
@@ -95,6 +96,8 @@ extern void    webm_reset_videos(void);
 extern int64_t ttf_load_memory(const uint8_t* ptr, size_t len);
 extern int32_t ttf_measure_char(uint32_t cp, int32_t px_size);
 extern int32_t ttf_draw_char(void* fb, int32_t x, int32_t y, uint32_t cp, int32_t px_size, uint32_t col);
+extern int32_t ttf_shape_bidi(const uint8_t* utf8, size_t len, uint32_t* out_cps, int32_t max_cps);
+extern int32_t fb_measure_text_styled(const uint8_t* str, size_t len, int32_t px_size, int32_t style_flags);
 extern int64_t woff_load(const uint8_t* ptr, size_t len);
 extern int64_t woff2_load(const uint8_t* ptr, size_t len);
 
@@ -594,6 +597,11 @@ static int run_target_worker(const char* target, uint32_t count, uint32_t start_
             ImageAsset img; memset(&img, 0, sizeof(img));
             svg_decode_xml(ptr, len, &img, 96, 96);
             free_img(&img);
+        } else if (strcmp(target, "bidi") == 0) {
+            uint32_t cps[512];
+            size_t blen = len > 4096 ? 4096 : len;
+            ttf_shape_bidi(ptr, blen, cps, 512);
+            fb_measure_text_styled(ptr, blen > 512 ? 512 : blen, 16, (int32_t)(i & 15));
         } else if (strcmp(target, "vp8_webp_webm") == 0) {
             ImageAsset img; memset(&img, 0, sizeof(img));
             uint32_t sub = i % 3;

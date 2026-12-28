@@ -6,14 +6,49 @@
 extern mem_alloc_pages, mem_free_pages, font_get_glyph
 extern font_prop_advance, font_prop_glyph, font_measure_text
 extern ttf_is_active, ttf_draw_char, ttf_measure_char, ttf_measure_text
+extern ttf_set_style, ttf_get_style, ttf_has_bold_font, ttf_has_mono_font
+extern ttf_set_clip, ttf_clear_clip, ttf_shape_bidi, ttf_draw_text
 extern utf8_decode_next
+
+section .rodata
+align 8
+fb_dbl_half:        dq 0.5
+fb_dbl_one:         dq 1.0
+fb_dbl_256:         dq 256.0
+fb_dbl_65536:       dq 65536.0
+fb_shadow_weights:  db 22, 38, 56, 68, 72
+
+; Exact quarter-wave sine table: round(sin(deg) * 16384) for deg = 0..90
+align 2
+fb_sin_q14:
+    dw 0, 286, 572, 857, 1143, 1428, 1713, 1997, 2280, 2563
+    dw 2845, 3126, 3406, 3686, 3964, 4240, 4516, 4790, 5063, 5334
+    dw 5604, 5872, 6138, 6402, 6664, 6924, 7182, 7438, 7692, 7943
+    dw 8192, 8438, 8682, 8923, 9162, 9397, 9630, 9860, 10087, 10311
+    dw 10531, 10749, 10963, 11174, 11381, 11585, 11786, 11982, 12176, 12365
+    dw 12551, 12733, 12911, 13085, 13255, 13421, 13583, 13741, 13894, 14044
+    dw 14189, 14330, 14466, 14598, 14726, 14849, 14968, 15082, 15191, 15296
+    dw 15396, 15491, 15582, 15668, 15749, 15826, 15897, 15964, 16026, 16083
+    dw 16135, 16182, 16225, 16262, 16294, 16322, 16344, 16362, 16374, 16382
+    dw 16384
+
+section .bss
+align 8
+g_fb_clip_active:   resd 1
+g_fb_clip_x0:       resd 1
+g_fb_clip_y0:       resd 1
+g_fb_clip_x1:       resd 1
+g_fb_clip_y1:       resd 1
 
 section .text
 
 global fb_init, fb_resize, fb_free, fb_clear
+global fb_set_clip, fb_clear_clip
 global fb_fill_rect, fb_fill_rect_clipped, fb_draw_rect_outline
 global fb_fill_rounded_rect, fb_fill_rounded_rect_r, fb_draw_hline
+global fb_fill_linear_gradient, fb_fill_radial_gradient, fb_draw_box_shadow
 global fb_draw_char, fb_draw_text, fb_draw_text_bold, fb_draw_text_scaled, fb_draw_text_mono
+global fb_draw_text_styled, fb_measure_text_styled
 global fb_measure_text, fb_measure_text_scaled, fb_blit_image_scaled, fb_blit_image_tiled
 
 ; ----------------------------------------------------------------------------
@@ -173,6 +208,110 @@ fb_clear:
     ret
 
 ; ----------------------------------------------------------------------------
+; fb_set_clip(rdi=fb, esi=x, edx=y, ecx=w, r8d=h)
+; Activates viewport/box clip rect clamped to [0..FB_WIDTH, 0..FB_HEIGHT].
+; Syncs clip bounds with TrueType rasterizer via ttf_set_clip.
+; ----------------------------------------------------------------------------
+fb_set_clip:
+    test rdi, rdi
+    jz .empty
+    test ecx, ecx
+    jle .empty
+    test r8d, r8d
+    jle .empty
+
+    mov eax, esi                ; x0
+    lea r9d, [esi + ecx]        ; x1
+    mov r10d, edx               ; y0
+    lea r11d, [edx + r8d]       ; y1
+
+    test eax, eax
+    jns .x0_ok
+    xor eax, eax
+.x0_ok:
+    cmp r9d, [rdi + FB_WIDTH]
+    jle .x1_ok
+    mov r9d, [rdi + FB_WIDTH]
+.x1_ok:
+    test r10d, r10d
+    jns .y0_ok
+    xor r10d, r10d
+.y0_ok:
+    cmp r11d, [rdi + FB_HEIGHT]
+    jle .y1_ok
+    mov r11d, [rdi + FB_HEIGHT]
+.y1_ok:
+    cmp eax, r9d
+    jge .empty
+    cmp r10d, r11d
+    jge .empty
+
+    mov [rel g_fb_clip_x0], eax
+    mov [rel g_fb_clip_y0], r10d
+    mov [rel g_fb_clip_x1], r9d
+    mov [rel g_fb_clip_y1], r11d
+    mov dword [rel g_fb_clip_active], 1
+
+    mov edi, eax
+    mov esi, r10d
+    mov edx, r9d
+    mov ecx, r11d
+    jmp ttf_set_clip
+
+.empty:
+    xor eax, eax
+    mov [rel g_fb_clip_x0], eax
+    mov [rel g_fb_clip_y0], eax
+    mov [rel g_fb_clip_x1], eax
+    mov [rel g_fb_clip_y1], eax
+    mov dword [rel g_fb_clip_active], 1
+    xor edi, edi
+    xor esi, esi
+    xor edx, edx
+    xor ecx, ecx
+    jmp ttf_set_clip
+
+; ----------------------------------------------------------------------------
+; fb_clear_clip(rdi=fb)
+; Resets active clip rect to full framebuffer bounds.
+; ----------------------------------------------------------------------------
+fb_clear_clip:
+    mov dword [rel g_fb_clip_active], 0
+    mov dword [rel g_fb_clip_x0], 0
+    mov dword [rel g_fb_clip_y0], 0
+    test rdi, rdi
+    jz .no_fb
+    mov eax, [rdi + FB_WIDTH]
+    mov [rel g_fb_clip_x1], eax
+    mov eax, [rdi + FB_HEIGHT]
+    mov [rel g_fb_clip_y1], eax
+.no_fb:
+    jmp ttf_clear_clip
+
+; ----------------------------------------------------------------------------
+; Internal: _fb_get_clip(rdi=fb) -> eax=cx0, edx=cy0, r10d=cx1, r11d=cy1
+; Returns active clip bounds clamped to [0..FB_WIDTH, 0..FB_HEIGHT].
+; Clobbers only eax, edx, r10d, r11d.
+; ----------------------------------------------------------------------------
+_fb_get_clip:
+    xor eax, eax
+    xor edx, edx
+    mov r10d, [rdi + FB_WIDTH]
+    mov r11d, [rdi + FB_HEIGHT]
+    cmp dword [rel g_fb_clip_active], 0
+    je .done
+    cmp [rel g_fb_clip_x0], eax
+    cmovg eax, [rel g_fb_clip_x0]
+    cmp [rel g_fb_clip_y0], edx
+    cmovg edx, [rel g_fb_clip_y0]
+    cmp [rel g_fb_clip_x1], r10d
+    cmovl r10d, [rel g_fb_clip_x1]
+    cmp [rel g_fb_clip_y1], r11d
+    cmovl r11d, [rel g_fb_clip_y1]
+.done:
+    ret
+
+; ----------------------------------------------------------------------------
 ; fb_fill_rect_clipped(rdi=fb_ptr, rsi=x, rdx=y, rcx=w, r8=h, r9=color_argb,
 ;                      [rsp+8]=clip_y0, [rsp+16]=clip_y1)
 ; ----------------------------------------------------------------------------
@@ -183,24 +322,19 @@ fb_fill_rect_clipped:
 
 ; ----------------------------------------------------------------------------
 ; fb_fill_rect(rdi=fb_ptr, rsi=x, rdx=y, rcx=w, r8=h, r9=color_argb)
-; Clips cleanly to [0..FB_WIDTH) x [0..FB_HEIGHT).
+; Clips cleanly to active clip rect & [0..FB_WIDTH) x [0..FB_HEIGHT).
+; Supports full ARGB alpha: a==0 skip, a==255 SSE2 opaque, 1..254 SSE2 blend.
 ; ----------------------------------------------------------------------------
 fb_fill_rect:
     xor r10d, r10d              ; clip_y0 = 0
     mov r11d, [rdi + FB_HEIGHT] ; clip_y1 = FB_HEIGHT
 
 _fb_fill_rect_core:
-    ; Clamp clip_y0/clip_y1 to [0..FB_HEIGHT]
-    test r10d, r10d
-    jns .cy0_ok
-    xor r10d, r10d
-.cy0_ok:
-    cmp r11d, [rdi + FB_HEIGHT]
-    jle .cy1_ok
-    mov r11d, [rdi + FB_HEIGHT]
-.cy1_ok:
-    cmp r10d, r11d
-    jge .ret_early
+    ; Extract alpha = (color >> 24) & 0xFF; return immediately if transparent (0)
+    mov eax, r9d
+    shr eax, 24
+    test eax, eax
+    jz .ret_early
 
     ; Check pixels & positive w, h
     cmp qword [rdi + FB_PIXELS], 0
@@ -214,22 +348,53 @@ _fb_fill_rect_core:
     test r8, r8
     jle .ret_early
 
+    ; Clamp clip_y0/clip_y1 to [0..FB_HEIGHT] and intersect with active clip rect
+    test r10d, r10d
+    jns .cy0_ok
+    xor r10d, r10d
+.cy0_ok:
+    cmp r11d, [rdi + FB_HEIGHT]
+    jle .cy1_ok
+    mov r11d, [rdi + FB_HEIGHT]
+.cy1_ok:
+
+    ; Compute clip_x0 (in rbx? preserve rbx!) -> push rbx early so we have scratch
+    push rbx
+    xor eax, eax                ; clip_x0 = 0
+    mov ebx, [rdi + FB_WIDTH]   ; clip_x1 = FB_WIDTH
+    cmp dword [rel g_fb_clip_active], 0
+    je .clip_done
+    cmp [rel g_fb_clip_x0], eax
+    cmovg eax, [rel g_fb_clip_x0]
+    cmp [rel g_fb_clip_x1], ebx
+    cmovl ebx, [rel g_fb_clip_x1]
+    cmp [rel g_fb_clip_y0], r10d
+    cmovg r10d, [rel g_fb_clip_y0]
+    cmp [rel g_fb_clip_y1], r11d
+    cmovl r11d, [rel g_fb_clip_y1]
+.clip_done:
+    cmp eax, ebx
+    jge .ret_pop
+    cmp r10d, r11d
+    jge .ret_pop
+
     ; x1 = x0 + w, y1 = y0 + h
-    lea rax, [rsi + rcx]        ; x1
+    lea rcx, [rsi + rcx]        ; x1
     add r8, rdx                 ; y1
 
-    ; Clip X to [0..FB_WIDTH]
-    test rsi, rsi
-    jns .x0_ok
-    xor esi, esi
+    ; Clip X to [clip_x0..clip_x1]
+    movsxd rax, eax
+    cmp rsi, rax
+    jge .x0_ok
+    mov rsi, rax
 .x0_ok:
-    movsxd rcx, dword [rdi + FB_WIDTH]
-    cmp rax, rcx
+    movsxd rax, ebx
+    cmp rcx, rax
     jle .x1_ok
-    mov rax, rcx
+    mov rcx, rax
 .x1_ok:
-    sub rax, rsi                ; clipped_w = x1 - x0
-    jle .ret_early
+    sub rcx, rsi                ; clipped_w = x1 - x0
+    jle .ret_pop
 
     ; Clip Y to [clip_y0..clip_y1]
     movsxd r10, r10d
@@ -243,18 +408,24 @@ _fb_fill_rect_core:
     mov r8, r11
 .y1_ok:
     sub r8, rdx                 ; clipped_h = y1 - y0
-    jle .ret_early
+    jle .ret_pop
 
-    ; Setup scanline loop (SSE2 vectorized)
-    ; rdi=fb, rsi=x0, rdx=y0, rax=clipped_w, r8=clipped_h, r9d=color
-    push rbx
+    ; Setup scanline base
+    ; rdi=fb, rsi=x0, rdx=y0, rcx=clipped_w, r8=clipped_h, r9d=color
     movsxd rbx, dword [rdi + FB_STRIDE]
     mov r10, rdx
     imul r10, rbx
     add r10, [rdi + FB_PIXELS]
     lea r10, [r10 + rsi * 4]    ; row_ptr
-    mov r11, rax                ; clipped_w
-    mov eax, r9d                ; color
+    mov r11, rcx                ; clipped_w
+
+    ; Branch on alpha: 0xFF = blazing-fast SSE2 opaque fill, 1..254 = SSE2 alpha blend
+    mov eax, r9d
+    mov ecx, eax
+    shr ecx, 24
+    cmp ecx, 0xFF
+    jne .alpha_blend_fill
+
     movd xmm0, eax
     pshufd xmm0, xmm0, 0
 .row_loop:
@@ -292,6 +463,76 @@ _fb_fill_rect_core:
     add r10, rbx
     dec r8
     jnz .row_loop
+    pop rbx
+    ret
+
+.alpha_blend_fill:
+    ; SSE2 2-pixel + 1-pixel exact alpha blend:
+    ; out = (src * a + dst * (255 - a) + 128) / 255
+    pxor xmm6, xmm6
+    movd xmm1, eax              ; color (B, G, R, A)
+    punpcklbw xmm1, xmm6        ; [B, G, R, A, 0, 0, 0, 0]
+    movd xmm3, ecx              ; alpha (1..254)
+    pshuflw xmm3, xmm3, 0       ; [a, a, a, a, 0, ...]
+    pmullw xmm1, xmm3           ; src * a
+    mov edx, 128
+    movd xmm4, edx
+    pshuflw xmm4, xmm4, 0
+    paddw xmm1, xmm4            ; src * a + 128
+    punpcklqdq xmm1, xmm1       ; duplicate for 2 pixels
+
+    mov edx, 255
+    sub edx, ecx                ; inv_a = 255 - a
+    movd xmm2, edx
+    pshuflw xmm2, xmm2, 0
+    punpcklqdq xmm2, xmm2       ; [inv_a x 8]
+
+    mov edx, 0xFF000000
+    movd xmm5, edx
+    pshufd xmm5, xmm5, 0        ; opaque alpha mask
+
+.ab_row_loop:
+    mov rdi, r10
+    mov rcx, r11
+    cmp rcx, 2
+    jb .ab_tail1
+.ab_px2_loop:
+    movq xmm0, [rdi]
+    punpcklbw xmm0, xmm6
+    pmullw xmm0, xmm2           ; dst * (255 - a)
+    paddw xmm0, xmm1            ; + src * a + 128
+    movdqa xmm3, xmm0
+    psrlw xmm3, 8
+    paddw xmm0, xmm3
+    psrlw xmm0, 8
+    packuswb xmm0, xmm6
+    por xmm0, xmm5
+    movq [rdi], xmm0
+    add rdi, 8
+    sub rcx, 2
+    cmp rcx, 2
+    jae .ab_px2_loop
+.ab_tail1:
+    test rcx, rcx
+    jz .ab_next_row
+    movd xmm0, [rdi]
+    punpcklbw xmm0, xmm6
+    pmullw xmm0, xmm2
+    paddw xmm0, xmm1
+    movdqa xmm3, xmm0
+    psrlw xmm3, 8
+    paddw xmm0, xmm3
+    psrlw xmm0, 8
+    packuswb xmm0, xmm6
+    movd edx, xmm0
+    or edx, 0xFF000000
+    mov [rdi], edx
+.ab_next_row:
+    add r10, rbx
+    dec r8
+    jnz .ab_row_loop
+
+.ret_pop:
     pop rbx
 .ret_early:
     ret
@@ -345,23 +586,25 @@ fb_draw_rect_outline:
     mov r9d, ebp
     call fb_fill_rect
 
-    ; Left edge: (x, y, 1, h)
+    ; Left edge: (x, y + 1, 1, h - 2) (avoids corner double-blend for alpha!)
+    cmp r15d, 2
+    jle .out_done
     mov rdi, rbx
     mov esi, r12d
-    mov edx, r13d
+    lea edx, [r13d + 1]
     mov ecx, 1
-    mov r8d, r15d
+    lea r8d, [r15d - 2]
     mov r9d, ebp
     call fb_fill_rect
 
-    ; Right edge: (x + w - 1, y, 1, h)
+    ; Right edge: (x + w - 1, y + 1, 1, h - 2)
     cmp r14d, 1
     jle .out_done
     mov rdi, rbx
     lea esi, [r12d + r14d - 1]
-    mov edx, r13d
+    lea edx, [r13d + 1]
     mov ecx, 1
-    mov r8d, r15d
+    lea r8d, [r15d - 2]
     mov r9d, ebp
     call fb_fill_rect
 
@@ -400,7 +643,7 @@ _fb_fill_rounded_core:
     test r10d, r10d
     jle fb_fill_rect
 
-    ; Clamp radius to min(w/2, h/2, 24)
+    ; Clamp radius to min(w/2, h/2, 64)
     mov eax, ecx
     shr eax, 1
     cmp r10d, eax
@@ -409,9 +652,9 @@ _fb_fill_rounded_core:
     shr eax, 1
     cmp r10d, eax
     cmovg r10d, eax
-    cmp r10d, 24
+    cmp r10d, 64
     jle .r_clamped
-    mov r10d, 24
+    mov r10d, 64
 .r_clamped:
     test r10d, r10d
     jle fb_fill_rect
@@ -540,12 +783,17 @@ _fb_blend_px:
 
 ; ----------------------------------------------------------------------------
 ; Internal helper: _fb_plot_aa_px
-; Clips x=rsi against [0..r10d) and plots/blends at [r8 + rsi*4] with alpha=eax (1..15)
-; and opaque color ebp. Clobbers only rdi, xmm0..xmm2 (preserves eax via rdx? No, clobbers eax).
+; Clips x=rsi against [eff_x0..r10d) and plots/blends at [r8 + rsi*4] with
+; alpha=eax (1..15) and opaque color ebp.
 ; ----------------------------------------------------------------------------
 _fb_plot_aa_px:
     test rsi, rsi
     js .skip
+    cmp dword [rel g_fb_clip_active], 0
+    je .x0_ok
+    cmp esi, [rel g_fb_clip_x0]
+    jl .skip
+.x0_ok:
     cmp esi, r10d
     jge .skip
     lea rdi, [r8 + rsi * 4]
@@ -598,6 +846,7 @@ _fb_byte_to_cp:
 ; ----------------------------------------------------------------------------
 ; fb_measure_text(rdi=str_ptr, rsi=str_len, rdx=flags) -> rax (width px)
 ; Uses TrueType when active and non-monospace; seamlessly falls back to font.asm.
+; Uses real Bold TTF when loaded (avoids faux-bold inflation); shapes BiDi/Arabic.
 ; ----------------------------------------------------------------------------
 fb_measure_text:
     test rdi, rdi
@@ -617,6 +866,11 @@ fb_measure_text:
     test eax, eax
     jz .fallback
 
+    test r13d, LFLAG_BOLD
+    jz .style_ok
+    mov edi, 1
+    call ttf_set_style
+.style_ok:
     mov edx, 15                 ; body/UI TrueType size
     test r13d, LFLAG_SCALE2
     jz .px_ok
@@ -625,33 +879,43 @@ fb_measure_text:
     mov rdi, rbx
     mov esi, r12d
     call ttf_measure_text
+    push rax                    ; save measured width (stack: 3+1 pushes = 4 -> sub rsp, 8 if calling!)
+    sub rsp, 8
     test r13d, LFLAG_BOLD
-    jz .done
-    ; Count UTF-8 codepoints (add +1px faux-bold advance per codepoint, not per byte)
-    push rax
+    jz .restore_done
+    call ttf_has_bold_font
+    test eax, eax
+    jnz .reset_style            ; real Bold TTF loaded -> exact width, no faux bold!
+    ; Bold TTF missing: add +1px synthetic bold per codepoint
     mov rdi, rbx
     mov rsi, r12
     xor ecx, ecx
 .bold_cnt:
     test rsi, rsi
-    jle .bold_done
+    jle .bold_add
     push rcx
     push rdi
     push rsi
+    sub rsp, 8
     call utf8_decode_next
+    add rsp, 8
     pop rsi
     pop rdi
     pop rcx
     test edx, edx
-    jle .bold_done
+    jle .bold_add
     add rdi, rdx
     sub rsi, rdx
     inc ecx
     jmp .bold_cnt
-.bold_done:
+.bold_add:
+    add [rsp + 8], rcx
+.reset_style:
+    xor edi, edi
+    call ttf_set_style
+.restore_done:
+    add rsp, 8
     pop rax
-    add rax, rcx
-.done:
     pop r13
     pop r12
     pop rbx
@@ -679,6 +943,7 @@ fb_measure_text_scaled:
 ; fb_draw_char(rdi=fb_ptr, rsi=x, rdx=y, rcx=ch, r8=fg_color, r9=flags) -> rax (advance_px)
 ; flags: bit0=bold, bit2=scale2, bit5=LFLAG_MONO (8x16 1-bit monospace)
 ; Proportional text uses TrueType (.ttf) when active, else 12x16 AA atlas.
+; Honors active clip rect (fb_set_clip) in all paths!
 ; ----------------------------------------------------------------------------
 fb_draw_char:
     cmp qword [rdi + FB_PIXELS], 0
@@ -689,7 +954,7 @@ fb_draw_char:
     push r14
     push r15
     push rbp
-    sub rsp, 40                 ; 16-byte aligned (6 pushes + 40 = 88 + 8 ret = 96)
+    sub rsp, 56                 ; 6 pushes + 56 = 104 + 8 ret = 112 (16-byte aligned)
 
     mov rbx, rdi                ; fb_ptr
     mov [rsp], esi              ; base_x
@@ -717,6 +982,13 @@ fb_draw_char:
     jz .ttf_px_ok
     mov r13d, 26
 .ttf_px_ok:
+    call ttf_get_style
+    mov [rsp + 40], eax         ; save previous style
+    test dword [rsp + 12], LFLAG_BOLD
+    jz .ttf_draw_now
+    mov edi, 1
+    call ttf_set_style
+.ttf_draw_now:
     mov rdi, rbx
     mov esi, [rsp]
     mov edx, [rsp + 4]
@@ -726,8 +998,11 @@ fb_draw_char:
     call ttf_draw_char
     mov [rsp + 20], eax         ; adv
     test dword [rsp + 12], LFLAG_BOLD
-    jz .done
-    ; Subtle 1px horizontal overstrike for bold weight
+    jz .ttf_restore
+    call ttf_has_bold_font
+    test eax, eax
+    jnz .ttf_restore            ; real Bold TTF -> no synthetic overstrike!
+    ; Subtle 1px horizontal overstrike only if Bold TTF missing
     mov rdi, rbx
     mov esi, [rsp]
     inc esi
@@ -737,6 +1012,9 @@ fb_draw_char:
     mov r9d, [rsp + 8]
     call ttf_draw_char
     inc dword [rsp + 20]
+.ttf_restore:
+    mov edi, [rsp + 40]
+    call ttf_set_style
     jmp .done
 
 .bitmap_char:
@@ -745,6 +1023,18 @@ fb_draw_char:
     mov esi, [rsp + 12]
     call font_prop_advance
     mov [rsp + 20], eax         ; advance_px
+
+    ; Load effective clip bounds into [rsp+40..52]
+    mov rdi, rbx
+    call _fb_get_clip
+    cmp eax, r10d
+    jge .done
+    cmp edx, r11d
+    jge .done
+    mov [rsp + 40], eax         ; eff_x0
+    mov [rsp + 44], edx         ; eff_y0
+    mov [rsp + 48], r10d        ; eff_x1
+    mov [rsp + 52], r11d        ; eff_y1
 
     mov esi, [rsp]              ; base_x
     mov edx, [rsp + 4]          ; base_y
@@ -756,7 +1046,7 @@ fb_draw_char:
     ; ========================================================================
     ; Proportional 4-bit Anti-Aliased Sans-Serif Path
     ; ========================================================================
-    ; Quick reject if completely outside framebuffer
+    ; Quick reject if completely outside effective clip rect
     mov eax, 13                 ; max glyph draw width (12 + 1 bold)
     mov ecx, 16                 ; glyph draw height
     test r9d, LFLAG_SCALE2
@@ -765,14 +1055,14 @@ fb_draw_char:
     mov ecx, 32
 .prop_vis:
     lea r10d, [esi + eax]
-    test r10d, r10d
+    cmp r10d, [rsp + 40]
     jle .done
-    cmp esi, [rbx + FB_WIDTH]
+    cmp esi, [rsp + 48]
     jge .done
     lea r10d, [edx + ecx]
-    test r10d, r10d
+    cmp r10d, [rsp + 44]
     jle .done
-    cmp edx, [rbx + FB_HEIGHT]
+    cmp edx, [rsp + 52]
     jge .done
 
     ; Get 96-byte 4-bit AA glyph pointer
@@ -821,9 +1111,9 @@ fb_draw_char:
 
     movsxd rdx, dword [rsp + 4]
     add rdx, r15                ; py = base_y + gy
-    test rdx, rdx
-    js .pnext_row1
-    cmp edx, [rbx + FB_HEIGHT]
+    cmp edx, [rsp + 44]
+    jl .pnext_row1
+    cmp edx, [rsp + 52]
     jge .done
 
     mov r8, rdx
@@ -831,7 +1121,7 @@ fb_draw_char:
     add r8, r13                 ; row_ptr = pixels + py * stride
 
     movsxd r9, dword [rsp]      ; px = base_x
-    mov r10d, [rbx + FB_WIDTH]
+    mov r10d, [rsp + 48]        ; eff_x1
     xor ecx, ecx                ; gx = 0..max_cols-1
     xor r11d, r11d              ; prev_a = 0 (for bold)
 
@@ -860,8 +1150,8 @@ fb_draw_char:
 .pcol1_nobold:
     test eax, eax
     jz .pcol1_next
-    test r9, r9
-    js .pcol1_next
+    cmp r9d, [rsp + 40]
+    jl .pcol1_next
     cmp r9d, r10d
     jge .pnext_row1
     lea rdi, [r8 + r9 * 4]
@@ -896,11 +1186,11 @@ fb_draw_char:
     movsxd rdx, dword [rsp + 4]
     lea rdx, [rdx + r15 * 2]    ; py0 = base_y + gy*2
     mov [rsp + 32], rdx         ; save py0
-    cmp edx, [rbx + FB_HEIGHT]
+    cmp edx, [rsp + 52]
     jge .done
 
     movsxd r9, dword [rsp]      ; px = base_x
-    mov r10d, [rbx + FB_WIDTH]
+    mov r10d, [rsp + 48]        ; eff_x1
     xor ecx, ecx                ; gx = 0..max_cols-1
     xor r11d, r11d              ; prev_a = 0
 
@@ -933,9 +1223,9 @@ fb_draw_char:
 
     ; Row py0
     mov rdx, [rsp + 32]
-    test rdx, rdx
-    js .pcol2_r1
-    cmp edx, [rbx + FB_HEIGHT]
+    cmp edx, [rsp + 44]
+    jl .pcol2_r1
+    cmp edx, [rsp + 52]
     jge .pcol2_r1
     mov r8, rdx
     imul r8, r14
@@ -951,9 +1241,9 @@ fb_draw_char:
     ; Row py0 + 1
     mov rdx, [rsp + 32]
     inc rdx
-    test rdx, rdx
-    js .pcol2_next
-    cmp edx, [rbx + FB_HEIGHT]
+    cmp edx, [rsp + 44]
+    jl .pcol2_next
+    cmp edx, [rsp + 52]
     jge .pcol2_next
     mov r8, rdx
     imul r8, r14
@@ -982,22 +1272,22 @@ fb_draw_char:
     ; Monospace 8x16 1-bit Path (LFLAG_MONO)
     ; ========================================================================
 .mono_path:
-    ; Quick reject if completely outside framebuffer
+    ; Quick reject if completely outside effective clip rect
     mov eax, 8
     test r9d, LFLAG_SCALE2
     jz .chk_vis
     mov eax, 16
 .chk_vis:
     lea r10d, [esi + eax]
-    test r10d, r10d
+    cmp r10d, [rsp + 40]
     jle .done
-    cmp esi, [rbx + FB_WIDTH]
+    cmp esi, [rsp + 48]
     jge .done
     lea r10d, [eax + eax]       ; char_h = 16 or 32
     add r10d, edx
-    test r10d, r10d
+    cmp r10d, [rsp + 44]
     jle .done
-    cmp edx, [rbx + FB_HEIGHT]
+    cmp edx, [rsp + 52]
     jge .done
 
     ; Get glyph pointer
@@ -1025,9 +1315,9 @@ fb_draw_char:
 .no_bold1:
     movsxd rdx, dword [rsp + 4]
     add rdx, r15                ; py = base_y + row
-    test rdx, rdx
-    js .next_row1
-    cmp edx, [rbx + FB_HEIGHT]
+    cmp edx, [rsp + 44]
+    jl .next_row1
+    cmp edx, [rsp + 52]
     jge .done
 
     ; row_base = pixels + py * stride
@@ -1036,13 +1326,13 @@ fb_draw_char:
     add r8, r13
 
     movsxd r9, dword [rsp]      ; px = base_x
-    mov r10d, [rbx + FB_WIDTH]
+    mov r10d, [rsp + 48]        ; eff_x1
     mov ecx, 8                  ; 8 columns (bit 7 down to bit 0)
 .col1:
     test al, 0x80
     jz .skip_px1
-    test r9, r9
-    js .skip_px1
+    cmp r9d, [rsp + 40]
+    jl .skip_px1
     cmp r9d, r10d
     jge .next_row1
     mov [r8 + r9 * 4], ebp
@@ -1072,8 +1362,8 @@ fb_draw_char:
 .no_bold2:
     movsxd rdx, dword [rsp + 4]
     lea rdx, [rdx + r15 * 2]    ; py0 = base_y + row*2
-    mov r10d, [rbx + FB_WIDTH]
-    mov r11d, [rbx + FB_HEIGHT]
+    mov r10d, [rsp + 48]        ; eff_x1
+    mov r11d, [rsp + 52]        ; eff_y1
 
     movsxd r9, dword [rsp]      ; px = base_x
     mov ecx, 8
@@ -1081,43 +1371,43 @@ fb_draw_char:
     test al, 0x80
     jz .skip_px2
     ; Plot 2x2 at (r9, rdx), (r9+1, rdx), (r9, rdx+1), (r9+1, rdx+1)
-    test rdx, rdx
-    js .s2_row1
+    cmp edx, [rsp + 44]
+    jl .s2_row1
     cmp edx, r11d
     jge .s2_row1
     mov r8, rdx
     imul r8, r14
     add r8, r13
-    test r9, r9
-    js .s2_r0_c1
+    cmp r9d, [rsp + 40]
+    jl .s2_r0_c1
     cmp r9d, r10d
     jge .s2_row1
     mov [r8 + r9 * 4], ebp
 .s2_r0_c1:
     lea rsi, [r9 + 1]
-    test rsi, rsi
-    js .s2_row1
+    cmp esi, [rsp + 40]
+    jl .s2_row1
     cmp esi, r10d
     jge .s2_row1
     mov [r8 + rsi * 4], ebp
 .s2_row1:
     lea rdi, [rdx + 1]
-    test rdi, rdi
-    js .skip_px2
+    cmp edi, [rsp + 44]
+    jl .skip_px2
     cmp edi, r11d
     jge .skip_px2
     mov r8, rdi
     imul r8, r14
     add r8, r13
-    test r9, r9
-    js .s2_r1_c1
+    cmp r9d, [rsp + 40]
+    jl .s2_r1_c1
     cmp r9d, r10d
     jge .skip_px2
     mov [r8 + r9 * 4], ebp
 .s2_r1_c1:
     lea rsi, [r9 + 1]
-    test rsi, rsi
-    js .skip_px2
+    cmp esi, [rsp + 40]
+    jl .skip_px2
     cmp esi, r10d
     jge .skip_px2
     mov [r8 + rsi * 4], ebp
@@ -1133,7 +1423,7 @@ fb_draw_char:
 
 .done:
     mov eax, [rsp + 20]         ; return advance_px
-    add rsp, 40
+    add rsp, 56
     pop rbp
     pop r15
     pop r14
@@ -1181,7 +1471,44 @@ fb_draw_text:
     test eax, eax
     jz .ch_loop
 
-    ; TrueType fast text loop with real UTF-8 decoding
+    ; TrueType text loop with fast-path ASCII/Latin & BiDi/Arabic shaping
+    ; Scan for any byte >= 0xD6; if found, shape via ttf_shape_bidi!
+    xor ecx, ecx
+.bidi_scan:
+    cmp rcx, r15
+    jae .ttf_loop
+    cmp byte [r14 + rcx], 0xD6
+    jae .ttf_bidi_path
+    inc rcx
+    jmp .bidi_scan
+
+.ttf_bidi_path:
+    sub rsp, 2048               ; 512 u32 shaped codepoints (keeps 16-byte align!)
+    mov rdi, r14
+    mov rsi, r15
+    mov rdx, rsp
+    mov ecx, 512
+    call ttf_shape_bidi         ; eax = num_cps
+    mov r14d, eax               ; num_cps
+    xor r15d, r15d              ; idx = 0
+.ttf_bd_loop:
+    cmp r15d, r14d
+    jge .ttf_bd_done
+    mov rdi, rbx
+    mov esi, r12d
+    mov edx, r13d
+    mov ecx, [rsp + r15 * 4]
+    mov r8d, [rsp + 2048 + 4]
+    mov r9d, [rsp + 2048 + 8]
+    call fb_draw_char
+    add r12d, eax
+    add ebp, eax
+    inc r15d
+    jmp .ttf_bd_loop
+.ttf_bd_done:
+    add rsp, 2048
+    jmp .after_chars
+
 .ttf_loop:
     test r15, r15
     jle .after_chars
@@ -1387,9 +1714,10 @@ fb_blit_image_scaled:
     ; [rsp+28] = dst_h (i32)
     ; [rsp+32] = src_w (i32)
     ; [rsp+36] = src_h (i32)
-    ; [rsp+40] = dy (i32)
-    ; [rsp+44] = fb_w (i32)
-    ; [rsp+48] = fb_h (i32)
+    ; [rsp+40] = eff_x0 (i32)
+    ; [rsp+44] = eff_x1 (i32)
+    ; [rsp+48] = eff_y0 (i32)
+    ; [rsp+52] = eff_y1 (i32)
     mov [rsp], rdi
     mov [rsp + 8], r9
     mov [rsp + 16], esi
@@ -1398,10 +1726,15 @@ fb_blit_image_scaled:
     mov [rsp + 28], r8d
     mov [rsp + 32], r10d
     mov [rsp + 36], r11d
-    mov eax, [rdi + FB_WIDTH]
-    mov [rsp + 44], eax
-    mov eax, [rdi + FB_HEIGHT]
-    mov [rsp + 48], eax
+    call _fb_get_clip           ; eax=cx0, edx=cy0, r10d=cx1, r11d=cy1
+    cmp eax, r10d
+    jge .done
+    cmp edx, r11d
+    jge .done
+    mov [rsp + 40], eax         ; eff_x0
+    mov [rsp + 44], r10d        ; eff_x1
+    mov [rsp + 48], edx         ; eff_y0
+    mov [rsp + 52], r11d        ; eff_y1
 
     xor r12d, r12d              ; dy = 0
 .y_loop:
@@ -1409,9 +1742,9 @@ fb_blit_image_scaled:
     jge .done
     mov eax, [rsp + 20]
     add eax, r12d               ; py = dst_y + dy
-    test eax, eax
-    js .next_y
-    cmp eax, [rsp + 48]         ; py >= fb_h
+    cmp eax, [rsp + 48]         ; py < eff_y0
+    jl .next_y
+    cmp eax, [rsp + 52]         ; py >= eff_y1
     jge .done
 
     ; dst_row = fb_pixels + py * stride
@@ -1439,9 +1772,9 @@ fb_blit_image_scaled:
     jge .next_y
     mov ebx, [rsp + 16]
     add ebx, r15d               ; px = dst_x + dx
-    test ebx, ebx
-    js .next_x
-    cmp ebx, [rsp + 44]         ; px >= fb_w
+    cmp ebx, [rsp + 40]         ; px < eff_x0
+    jl .next_x
+    cmp ebx, [rsp + 44]         ; px >= eff_x1
     jge .next_y
 
     ; sx = (dx * src_w) / dst_w
@@ -1603,22 +1936,31 @@ fb_blit_image_tiled:
     mov eax, [rbp + 48]
     mov [rsp + 48], eax
 
-    ; Clip X to [0..FB_WIDTH]
+    ; Clip X to active clip rect & [0..FB_WIDTH]
     lea eax, [esi + ecx]        ; x1
-    test esi, esi
-    jns .tx0_ok
-    xor esi, esi
+    xor r10d, r10d
+    mov r11d, [rdi + FB_WIDTH]
+    cmp dword [rel g_fb_clip_active], 0
+    je .tx_c_ok
+    cmp [rel g_fb_clip_x0], r10d
+    cmovg r10d, [rel g_fb_clip_x0]
+    cmp [rel g_fb_clip_x1], r11d
+    cmovl r11d, [rel g_fb_clip_x1]
+.tx_c_ok:
+    cmp esi, r10d
+    jge .tx0_ok
+    mov esi, r10d
 .tx0_ok:
-    cmp eax, [rdi + FB_WIDTH]
+    cmp eax, r11d
     jle .tx1_ok
-    mov eax, [rdi + FB_WIDTH]
+    mov eax, r11d
 .tx1_ok:
     cmp esi, eax
     jge .tdone
     mov [rsp + 16], esi
     mov [rsp + 20], eax
 
-    ; Clip Y to [max(0, clip_y0) .. min(FB_HEIGHT, clip_y1)]
+    ; Clip Y to [max(0, clip_y0) .. min(FB_HEIGHT, clip_y1)] intersected with active clip
     mov r10d, [rbp + 56]
     test r10d, r10d
     jns .tc0_ok
@@ -1629,6 +1971,13 @@ fb_blit_image_tiled:
     jle .tc1_ok
     mov r11d, [rdi + FB_HEIGHT]
 .tc1_ok:
+    cmp dword [rel g_fb_clip_active], 0
+    je .ty_c_ok
+    cmp [rel g_fb_clip_y0], r10d
+    cmovg r10d, [rel g_fb_clip_y0]
+    cmp [rel g_fb_clip_y1], r11d
+    cmovl r11d, [rel g_fb_clip_y1]
+.ty_c_ok:
     lea eax, [edx + r8d]        ; y1
     cmp edx, r10d
     jge .ty0_ok
@@ -1791,5 +2140,1260 @@ fb_blit_image_tiled:
     pop rbx
     pop rbp
 .ret_now:
+    ret
+
+; ============================================================================
+; Phase 7 (v0.7.0) Modern CSS4 Paint Primitives
+; ============================================================================
+
+; ----------------------------------------------------------------------------
+; Internal: _fb_sin_cos_q14(edi=angle_deg) -> eax=sin_q14, edx=cos_q14
+; Exact Q14 fixed-point (-16384..+16384) sin and cos for any integer degree.
+; ----------------------------------------------------------------------------
+_fb_sin_cos_q14:
+    mov eax, edi
+    cdq
+    mov ecx, 360
+    idiv ecx                    ; edx = angle % 360 (-359..359)
+    test edx, edx
+    jns .pos
+    add edx, 360
+.pos:
+    lea r8, [rel fb_sin_q14]
+    cmp edx, 90
+    ja .q2
+    ; Quadrant 1: 0..90 -> sin = tbl[a], cos = tbl[90-a]
+    movzx eax, word [r8 + rdx * 2]
+    mov ecx, 90
+    sub ecx, edx
+    movzx edx, word [r8 + rcx * 2]
+    ret
+.q2:
+    cmp edx, 180
+    ja .q3
+    ; Quadrant 2: 91..180 -> sin = tbl[180-a], cos = -tbl[a-90]
+    mov ecx, 180
+    sub ecx, edx
+    movzx eax, word [r8 + rcx * 2]
+    sub edx, 90
+    movzx edx, word [r8 + rdx * 2]
+    neg edx
+    ret
+.q3:
+    cmp edx, 270
+    ja .q4
+    ; Quadrant 3: 181..270 -> sin = -tbl[a-180], cos = -tbl[270-a]
+    mov ecx, edx
+    sub ecx, 180
+    movzx eax, word [r8 + rcx * 2]
+    neg eax
+    mov ecx, 270
+    sub ecx, edx
+    movzx edx, word [r8 + rcx * 2]
+    neg edx
+    ret
+.q4:
+    ; Quadrant 4: 271..359 -> sin = -tbl[360-a], cos = tbl[a-270]
+    mov ecx, 360
+    sub ecx, edx
+    movzx eax, word [r8 + rcx * 2]
+    neg eax
+    sub edx, 270
+    movzx edx, word [r8 + rdx * 2]
+    ret
+
+; ----------------------------------------------------------------------------
+; Internal: _fb_round_inset(edi=ly, esi=h, edx=r) -> eax (horizontal inset dx)
+; Computes circular corner chord inset for local row ly in [0..h-1].
+; ----------------------------------------------------------------------------
+_fb_round_inset:
+    test edx, edx
+    jle .zero
+    mov ecx, edi
+    cmp ecx, edx
+    jl .in_corner
+    mov ecx, esi
+    dec ecx
+    sub ecx, edi                ; h - 1 - ly
+    cmp ecx, edx
+    jge .zero
+    test ecx, ecx
+    js .zero
+.in_corner:
+    lea eax, [edx + edx]        ; two_r = 2*r
+    mov edi, eax
+    imul edi, edi               ; 4*r^2
+    lea ecx, [ecx + ecx + 1]    ; 2*i + 1
+    mov edx, eax
+    sub edx, ecx                ; dy = 2*r - (2*i + 1)
+    imul edx, edx               ; dy^2
+    sub edi, edx                ; 4*r^2 - dy^2
+    test edi, edi
+    jle .full_r
+    cvtsi2sd xmm0, edi
+    sqrtsd xmm0, xmm0
+    cvttsd2si ecx, xmm0         ; s = isqrt(4*r^2 - dy^2)
+    sub eax, ecx                ; 2*r - s
+    shr eax, 1                  ; dx
+    ret
+.full_r:
+    shr eax, 1
+    ret
+.zero:
+    xor eax, eax
+    ret
+
+; ----------------------------------------------------------------------------
+; fb_fill_linear_gradient(rdi=fb, esi=x, edx=y, ecx=w, r8d=h, r9d=col1,
+;                         [rsp+8]=col2, [rsp+16]=angle_deg, [rsp+24]=radius)
+; Smooth 2-stop CSS linear-gradient supporting 0/90/180/270 and arbitrary
+; angles via Q14 sin/cos, rounded-corner clipping, active clip rect, and
+; true ARGB alpha interpolation & blending.
+; ----------------------------------------------------------------------------
+fb_fill_linear_gradient:
+    cmp qword [rdi + FB_PIXELS], 0
+    je .ret_now
+    test ecx, ecx
+    jle .ret_now
+    test r8d, r8d
+    jle .ret_now
+
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 120                ; 6 pushes + ret = 56; + 120 = 176 (16-byte aligned)
+
+    ; Args via rbp:
+    ; [rbp+16] = col2, [rbp+24] = angle_deg, [rbp+32] = radius
+    ; Locals on stack:
+    ; [rsp+0]  = fb_ptr
+    ; [rsp+8]  = bx (i32)
+    ; [rsp+12] = by (i32)
+    ; [rsp+16] = bw (i32)
+    ; [rsp+20] = bh (i32)
+    ; [rsp+24] = radius (clamped i32)
+    ; [rsp+28] = cx0 (i32)
+    ; [rsp+32] = cy0 (i32)
+    ; [rsp+36] = cx1 (i32)
+    ; [rsp+40] = cy1 (i32)
+    ; [rsp+44] = y_start (i32)
+    ; [rsp+48] = y_end (i32)
+    ; [rsp+56] = ux (double)
+    ; [rsp+64] = uy (double)
+    ; [rsp+72] = inv_L (double = 1.0 / L)
+    ; [rsp+80] = bx_c (double)
+    ; [rsp+88] = by_c (double)
+    ; [rsp+96] = dt_dx_fp (i64, 16.16 fixed point)
+    mov [rsp + 0], rdi
+    mov [rsp + 8], esi
+    mov [rsp + 12], edx
+    mov [rsp + 16], ecx
+    mov [rsp + 20], r8d
+
+    ; Clamp radius to [0 .. min(w/2, h/2, 64)]
+    mov eax, [rbp + 32]
+    test eax, eax
+    jns .r_nonneg
+    xor eax, eax
+.r_nonneg:
+    mov r10d, ecx
+    shr r10d, 1
+    cmp eax, r10d
+    cmovg eax, r10d
+    mov r10d, r8d
+    shr r10d, 1
+    cmp eax, r10d
+    cmovg eax, r10d
+    cmp eax, 64
+    jle .r_ok
+    mov eax, 64
+.r_ok:
+    mov [rsp + 24], eax
+
+    ; Effective clip rect
+    call _fb_get_clip           ; eax=cx0, edx=cy0, r10d=cx1, r11d=cy1
+    cmp eax, r10d
+    jge .done
+    cmp edx, r11d
+    jge .done
+    mov [rsp + 28], eax
+    mov [rsp + 32], edx
+    mov [rsp + 36], r10d
+    mov [rsp + 40], r11d
+
+    ; Quick X reject
+    mov ecx, [rsp + 8]
+    cmp ecx, r10d
+    jge .done
+    add ecx, [rsp + 16]
+    cmp ecx, eax
+    jle .done
+
+    ; Clipped Y span [y_start .. y_end)
+    mov ecx, [rsp + 12]         ; by
+    cmp ecx, edx
+    cmovl ecx, edx
+    mov r8d, [rsp + 12]
+    add r8d, [rsp + 20]         ; by + bh
+    cmp r8d, r11d
+    cmovg r8d, r11d
+    cmp ecx, r8d
+    jge .done
+    mov [rsp + 44], ecx         ; y_start
+    mov [rsp + 48], r8d         ; y_end
+
+    ; Compute gradient direction (ux, uy) = (sin(a), -cos(a)) in Q14 -> double
+    mov edi, [rbp + 24]         ; angle_deg
+    call _fb_sin_cos_q14        ; eax = sin_q14, edx = cos_q14
+    neg edx                     ; uy = -cos_q14
+    cvtsi2sd xmm0, eax          ; ux
+    cvtsi2sd xmm1, edx          ; uy
+    movsd [rsp + 56], xmm0
+    movsd [rsp + 64], xmm1
+
+    ; Gradient line length L = |ux| * bw + |uy| * bh
+    mov ecx, eax
+    test ecx, ecx
+    jns .ux_abs
+    neg ecx
+.ux_abs:
+    mov r8d, edx
+    test r8d, r8d
+    jns .uy_abs
+    neg r8d
+.uy_abs:
+    cvtsi2sd xmm2, ecx
+    cvtsi2sd xmm3, dword [rsp + 16]
+    mulsd xmm2, xmm3            ; |ux| * bw
+    cvtsi2sd xmm3, r8d
+    cvtsi2sd xmm4, dword [rsp + 20]
+    mulsd xmm3, xmm4            ; |uy| * bh
+    addsd xmm2, xmm3            ; L
+    movsd xmm4, [rel fb_dbl_one]
+    maxsd xmm2, xmm4
+    divsd xmm4, xmm2            ; inv_L = 1.0 / L
+    movsd [rsp + 72], xmm4
+
+    ; Box center (bx_c, by_c)
+    cvtsi2sd xmm2, dword [rsp + 8]
+    cvtsi2sd xmm3, dword [rsp + 16]
+    mulsd xmm3, [rel fb_dbl_half]
+    addsd xmm2, xmm3
+    movsd [rsp + 80], xmm2      ; bx_c
+    cvtsi2sd xmm2, dword [rsp + 12]
+    cvtsi2sd xmm3, dword [rsp + 20]
+    mulsd xmm3, [rel fb_dbl_half]
+    addsd xmm2, xmm3
+    movsd [rsp + 88], xmm2      ; by_c
+
+    ; dt_dx_fp = (int64)(ux * inv_L * 65536.0)
+    mulsd xmm0, xmm4
+    mulsd xmm0, [rel fb_dbl_65536]
+    cvttsd2si rax, xmm0
+    mov [rsp + 96], rax
+
+    ; Preload SSE2 color interpolation & blend constants (xmm6, xmm10..xmm14)
+    pxor xmm6, xmm6
+    movd xmm10, r9d
+    punpcklbw xmm10, xmm6       ; col1 [B1, G1, R1, A1]
+    mov eax, [rbp + 16]
+    movd xmm11, eax
+    punpcklbw xmm11, xmm6       ; col2 [B2, G2, R2, A2]
+    mov eax, 256
+    movd xmm12, eax
+    pshuflw xmm12, xmm12, 0     ; [256, 256, 256, 256]
+    mov eax, 128
+    movd xmm13, eax
+    pshuflw xmm13, xmm13, 0     ; [128, 128, 128, 128]
+    mov eax, 255
+    movd xmm14, eax
+    pshuflw xmm14, xmm14, 0     ; [255, 255, 255, 255]
+
+    mov r12d, [rsp + 44]        ; py = y_start
+.row_loop:
+    cmp r12d, [rsp + 48]
+    jge .done
+
+    ; Rounded corner inset for ly = py - by
+    mov edi, r12d
+    sub edi, [rsp + 12]
+    mov esi, [rsp + 20]
+    mov edx, [rsp + 24]
+    call _fb_round_inset        ; eax = dx
+
+    mov r14d, [rsp + 8]         ; bx
+    add r14d, eax               ; bx + dx
+    cmp r14d, [rsp + 28]        ; max with cx0
+    cmovl r14d, [rsp + 28]
+
+    mov r15d, [rsp + 8]
+    add r15d, [rsp + 16]
+    sub r15d, eax               ; bx + bw - dx
+    cmp r15d, [rsp + 36]        ; min with cx1
+    cmovg r15d, [rsp + 36]
+
+    cmp r14d, r15d
+    jge .next_row
+
+    ; dst_row = fb_pixels + py * stride
+    mov rbx, [rsp + 0]
+    movsxd rdx, dword [rbx + FB_STRIDE]
+    movsxd r13, r12d
+    imul r13, rdx
+    add r13, [rbx + FB_PIXELS]
+
+    ; Starting t_fp at (rx0, py):
+    ; t = 0.5 + ((rx0 + 0.5 - bx_c)*ux + (py + 0.5 - by_c)*uy) * inv_L
+    cvtsi2sd xmm0, r14d
+    addsd xmm0, [rel fb_dbl_half]
+    subsd xmm0, [rsp + 80]
+    mulsd xmm0, [rsp + 56]
+    cvtsi2sd xmm1, r12d
+    addsd xmm1, [rel fb_dbl_half]
+    subsd xmm1, [rsp + 88]
+    mulsd xmm1, [rsp + 64]
+    addsd xmm0, xmm1
+    mulsd xmm0, [rsp + 72]
+    addsd xmm0, [rel fb_dbl_half]
+    mulsd xmm0, [rel fb_dbl_65536]
+    cvttsd2si r8, xmm0          ; r8 = t_cur (16.16 fixed point)
+    mov r9, [rsp + 96]          ; r9 = dt_dx_fp
+
+    movsxd rbx, r14d            ; px
+    movsxd r10, r15d            ; rx1
+.px_loop:
+    cmp rbx, r10
+    jge .next_row
+
+    ; t256 = clamp(t_cur >> 8, 0, 256)
+    mov rax, r8
+    sar rax, 8
+    test rax, rax
+    jns .t_hi
+    xor eax, eax
+.t_hi:
+    cmp eax, 256
+    jle .t_ok
+    mov eax, 256
+.t_ok:
+    ; SSE2 ARGB lerp: (col1*(256-t) + col2*t) >> 8
+    movd xmm0, eax
+    pshuflw xmm0, xmm0, 0
+    movdqa xmm1, xmm12
+    psubw xmm1, xmm0
+    pmullw xmm0, xmm11
+    pmullw xmm1, xmm10
+    paddw xmm0, xmm1
+    psrlw xmm0, 8
+    packuswb xmm0, xmm6
+    movd ecx, xmm0              ; interpolated ARGB
+    mov edx, ecx
+    shr edx, 24                 ; alpha (0..255)
+    test edx, edx
+    jz .px_next
+    cmp edx, 255
+    je .px_store
+
+    ; Alpha blend interpolated color onto [r13 + rbx * 4]
+    movd xmm0, ecx
+    punpcklbw xmm0, xmm6
+    movd xmm1, [r13 + rbx * 4]
+    punpcklbw xmm1, xmm6
+    movd xmm2, edx
+    pshuflw xmm2, xmm2, 0
+    movdqa xmm3, xmm14
+    psubw xmm3, xmm2
+    pmullw xmm0, xmm2
+    pmullw xmm1, xmm3
+    paddw xmm0, xmm1
+    paddw xmm0, xmm13
+    movdqa xmm2, xmm0
+    psrlw xmm2, 8
+    paddw xmm0, xmm2
+    psrlw xmm0, 8
+    packuswb xmm0, xmm6
+    movd ecx, xmm0
+    or ecx, 0xFF000000
+
+.px_store:
+    mov [r13 + rbx * 4], ecx
+.px_next:
+    add r8, r9
+    inc rbx
+    jmp .px_loop
+
+.next_row:
+    inc r12d
+    jmp .row_loop
+
+.done:
+    add rsp, 120
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+.ret_now:
+    ret
+
+; ----------------------------------------------------------------------------
+; fb_fill_radial_gradient(rdi=fb, esi=x, edx=y, ecx=w, r8d=h, r9d=col1,
+;                         [rsp+8]=col2, [rsp+16]=radius)
+; Smooth elliptical radial gradient from center (col1) to edge (col2) with
+; rounded-corner clipping, active clip rect, and full ARGB alpha blending.
+; ----------------------------------------------------------------------------
+fb_fill_radial_gradient:
+    cmp qword [rdi + FB_PIXELS], 0
+    je .ret_now
+    test ecx, ecx
+    jle .ret_now
+    test r8d, r8d
+    jle .ret_now
+
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 120                ; 6 pushes + ret = 56; + 120 = 176 (16-byte aligned)
+
+    ; Args via rbp: [rbp+16] = col2, [rbp+24] = radius
+    ; Locals:
+    ; [rsp+0]  = fb_ptr
+    ; [rsp+8]  = bx, [rsp+12] = by, [rsp+16] = bw, [rsp+20] = bh
+    ; [rsp+24] = radius (clamped)
+    ; [rsp+28] = cx0, [rsp+32] = cy0, [rsp+36] = cx1, [rsp+40] = cy1
+    ; [rsp+44] = y_start, [rsp+48] = y_end
+    ; [rsp+56] = bx_c (double), [rsp+64] = by_c (double)
+    ; [rsp+72] = inv_rx (double), [rsp+80] = inv_ry (double)
+    mov [rsp + 0], rdi
+    mov [rsp + 8], esi
+    mov [rsp + 12], edx
+    mov [rsp + 16], ecx
+    mov [rsp + 20], r8d
+
+    mov eax, [rbp + 24]
+    test eax, eax
+    jns .r_nonneg
+    xor eax, eax
+.r_nonneg:
+    mov r10d, ecx
+    shr r10d, 1
+    cmp eax, r10d
+    cmovg eax, r10d
+    mov r10d, r8d
+    shr r10d, 1
+    cmp eax, r10d
+    cmovg eax, r10d
+    cmp eax, 64
+    jle .r_ok
+    mov eax, 64
+.r_ok:
+    mov [rsp + 24], eax
+
+    call _fb_get_clip
+    cmp eax, r10d
+    jge .done
+    cmp edx, r11d
+    jge .done
+    mov [rsp + 28], eax
+    mov [rsp + 32], edx
+    mov [rsp + 36], r10d
+    mov [rsp + 40], r11d
+
+    mov ecx, [rsp + 8]
+    cmp ecx, r10d
+    jge .done
+    add ecx, [rsp + 16]
+    cmp ecx, eax
+    jle .done
+
+    mov ecx, [rsp + 12]
+    cmp ecx, edx
+    cmovl ecx, edx
+    mov r8d, [rsp + 12]
+    add r8d, [rsp + 20]
+    cmp r8d, r11d
+    cmovg r8d, r11d
+    cmp ecx, r8d
+    jge .done
+    mov [rsp + 44], ecx
+    mov [rsp + 48], r8d
+
+    ; Center and inverse semi-axes
+    cvtsi2sd xmm0, dword [rsp + 8]
+    cvtsi2sd xmm1, dword [rsp + 16]
+    movsd xmm2, xmm1
+    mulsd xmm2, [rel fb_dbl_half]
+    addsd xmm0, xmm2
+    movsd [rsp + 56], xmm0      ; bx_c
+    movsd xmm3, [rel fb_dbl_one]
+    addsd xmm3, xmm3            ; 2.0
+    divsd xmm3, xmm1            ; inv_rx = 2.0 / bw
+    movsd [rsp + 72], xmm3
+
+    cvtsi2sd xmm0, dword [rsp + 12]
+    cvtsi2sd xmm1, dword [rsp + 20]
+    movsd xmm2, xmm1
+    mulsd xmm2, [rel fb_dbl_half]
+    addsd xmm0, xmm2
+    movsd [rsp + 64], xmm0      ; by_c
+    movsd xmm3, [rel fb_dbl_one]
+    addsd xmm3, xmm3            ; 2.0
+    divsd xmm3, xmm1            ; inv_ry = 2.0 / bh
+    movsd [rsp + 80], xmm3
+
+    ; Preload SSE2 color interpolation & blend constants
+    pxor xmm6, xmm6
+    movd xmm10, r9d
+    punpcklbw xmm10, xmm6       ; col1
+    mov eax, [rbp + 16]
+    movd xmm11, eax
+    punpcklbw xmm11, xmm6       ; col2
+    mov eax, 256
+    movd xmm12, eax
+    pshuflw xmm12, xmm12, 0
+    mov eax, 128
+    movd xmm13, eax
+    pshuflw xmm13, xmm13, 0
+    mov eax, 255
+    movd xmm14, eax
+    pshuflw xmm14, xmm14, 0
+    movsd xmm15, [rel fb_dbl_256]
+
+    mov r12d, [rsp + 44]        ; py
+.row_loop:
+    cmp r12d, [rsp + 48]
+    jge .done
+
+    mov edi, r12d
+    sub edi, [rsp + 12]
+    mov esi, [rsp + 20]
+    mov edx, [rsp + 24]
+    call _fb_round_inset
+
+    mov r14d, [rsp + 8]
+    add r14d, eax
+    cmp r14d, [rsp + 28]
+    cmovl r14d, [rsp + 28]
+
+    mov r15d, [rsp + 8]
+    add r15d, [rsp + 16]
+    sub r15d, eax
+    cmp r15d, [rsp + 36]
+    cmovg r15d, [rsp + 36]
+
+    cmp r14d, r15d
+    jge .next_row
+
+    mov rbx, [rsp + 0]
+    movsxd rdx, dword [rbx + FB_STRIDE]
+    movsxd r13, r12d
+    imul r13, rdx
+    add r13, [rbx + FB_PIXELS]
+
+    ; ny2 = ((py + 0.5 - by_c) * inv_ry)^2  (in xmm8)
+    cvtsi2sd xmm8, r12d
+    addsd xmm8, [rel fb_dbl_half]
+    subsd xmm8, [rsp + 64]
+    mulsd xmm8, [rsp + 80]
+    mulsd xmm8, xmm8
+
+    ; nx = (rx0 + 0.5 - bx_c) * inv_rx  (in xmm7), inv_rx in xmm9
+    cvtsi2sd xmm7, r14d
+    addsd xmm7, [rel fb_dbl_half]
+    subsd xmm7, [rsp + 56]
+    movsd xmm9, [rsp + 72]
+    mulsd xmm7, xmm9
+
+    movsxd rbx, r14d            ; px
+    movsxd r10, r15d            ; rx1
+.px_loop:
+    cmp rbx, r10
+    jge .next_row
+
+    ; dist = sqrt(nx*nx + ny2)
+    movsd xmm4, xmm7
+    mulsd xmm4, xmm4
+    addsd xmm4, xmm8
+    sqrtsd xmm4, xmm4
+    minsd xmm4, [rel fb_dbl_one]
+    mulsd xmm4, xmm15           ; dist * 256.0
+    addsd xmm4, [rel fb_dbl_half]
+    cvttsd2si eax, xmm4
+    test eax, eax
+    jns .t_hi
+    xor eax, eax
+.t_hi:
+    cmp eax, 256
+    jle .t_ok
+    mov eax, 256
+.t_ok:
+    movd xmm0, eax
+    pshuflw xmm0, xmm0, 0
+    movdqa xmm1, xmm12
+    psubw xmm1, xmm0
+    pmullw xmm0, xmm11
+    pmullw xmm1, xmm10
+    paddw xmm0, xmm1
+    psrlw xmm0, 8
+    packuswb xmm0, xmm6
+    movd ecx, xmm0
+    mov edx, ecx
+    shr edx, 24
+    test edx, edx
+    jz .px_next
+    cmp edx, 255
+    je .px_store
+
+    movd xmm0, ecx
+    punpcklbw xmm0, xmm6
+    movd xmm1, [r13 + rbx * 4]
+    punpcklbw xmm1, xmm6
+    movd xmm2, edx
+    pshuflw xmm2, xmm2, 0
+    movdqa xmm3, xmm14
+    psubw xmm3, xmm2
+    pmullw xmm0, xmm2
+    pmullw xmm1, xmm3
+    paddw xmm0, xmm1
+    paddw xmm0, xmm13
+    movdqa xmm2, xmm0
+    psrlw xmm2, 8
+    paddw xmm0, xmm2
+    psrlw xmm0, 8
+    packuswb xmm0, xmm6
+    movd ecx, xmm0
+    or ecx, 0xFF000000
+
+.px_store:
+    mov [r13 + rbx * 4], ecx
+.px_next:
+    addsd xmm7, xmm9
+    inc rbx
+    jmp .px_loop
+
+.next_row:
+    inc r12d
+    jmp .row_loop
+
+.done:
+    add rsp, 120
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+.ret_now:
+    ret
+
+; ----------------------------------------------------------------------------
+; fb_draw_box_shadow(rdi=fb, esi=x, edx=y, ecx=w, r8d=h, r9d=sx,
+;                    [rsp+8]=sy, [rsp+16]=blur, [rsp+24]=spread,
+;                    [rsp+32]=col, [rsp+40]=radius)
+; Soft 5-ring alpha-attenuated rounded box shadow (crisp when blur == 0),
+; clipped cleanly via active clip rect and fb_fill_rounded_rect_r.
+; ----------------------------------------------------------------------------
+fb_draw_box_shadow:
+    cmp qword [rdi + FB_PIXELS], 0
+    je .ret_now
+
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 72                 ; 6 pushes + ret = 56; + 72 = 128 (16-byte aligned)
+
+    ; Args via rbp:
+    ; [rbp+16] = sy, [rbp+24] = blur, [rbp+32] = spread, [rbp+40] = col, [rbp+48] = radius
+    mov eax, [rbp + 40]         ; col
+    mov r10d, eax
+    shr r10d, 24                ; base_alpha
+    test r10d, r10d
+    jz .done
+
+    ; Base shadow box with offset + spread
+    mov r11d, [rbp + 32]        ; spread (signed)
+    mov r12d, esi
+    add r12d, r9d
+    sub r12d, r11d              ; bx = x + sx - spread
+    mov r13d, edx
+    add r13d, [rbp + 16]
+    sub r13d, r11d              ; by = y + sy - spread
+    lea r14d, [ecx + r11d * 2]  ; bw = w + 2*spread
+    lea r15d, [r8d + r11d * 2]  ; bh = h + 2*spread
+    test r14d, r14d
+    jle .done
+    test r15d, r15d
+    jle .done
+
+    ; br = max(0, radius + spread)
+    mov ecx, [rbp + 48]         ; radius
+    add ecx, r11d
+    test ecx, ecx
+    jns .br_ok
+    xor ecx, ecx
+.br_ok:
+    mov [rsp + 0], rdi          ; fb
+    mov [rsp + 8], ecx          ; br
+    mov [rsp + 12], r10d        ; base_alpha
+    and eax, 0x00FFFFFF
+    mov [rsp + 16], eax         ; rgb_mask
+
+    ; Clamp blur to [0..64]
+    mov eax, [rbp + 24]
+    test eax, eax
+    jle .crisp_shadow
+    cmp eax, 64
+    jle .blur_ok
+    mov eax, 64
+.blur_ok:
+    mov [rsp + 20], eax         ; blur (1..64)
+
+    ; 5 concentric alpha-attenuated rings (outermost k=0 .. innermost k=4)
+    xor ebx, ebx                ; k = 0..4
+.ring_loop:
+    cmp ebx, 5
+    jge .done
+
+    ; exp = (blur * (4 - k)) >> 2
+    mov eax, 4
+    sub eax, ebx
+    imul eax, [rsp + 20]
+    shr eax, 2                  ; exp
+    mov [rsp + 24], eax
+
+    ; layer_a = (base_alpha * weight[k] + 128) >> 8
+    lea rdx, [rel fb_shadow_weights]
+    movzx ecx, byte [rdx + rbx]
+    imul ecx, [rsp + 12]
+    add ecx, 128
+    shr ecx, 8
+    test ecx, ecx
+    jnz .la_nz
+    mov ecx, 1
+.la_nz:
+    cmp ecx, 255
+    jle .la_ok
+    mov ecx, 255
+.la_ok:
+    shl ecx, 24
+    or ecx, [rsp + 16]          ; layer_col
+
+    mov eax, [rsp + 24]         ; exp
+    mov r9d, ecx                ; col
+    mov rdi, [rsp + 0]          ; fb
+    mov esi, r12d
+    sub esi, eax                ; bx - exp
+    mov edx, r13d
+    sub edx, eax                ; by - exp
+    lea ecx, [r14d + eax * 2]   ; bw + 2*exp
+    lea r8d, [r15d + eax * 2]   ; bh + 2*exp
+    mov r10d, [rsp + 8]
+    add r10d, eax               ; br + exp
+
+    sub rsp, 16
+    mov [rsp], r10d
+    call fb_fill_rounded_rect_r
+    add rsp, 16
+
+    inc ebx
+    jmp .ring_loop
+
+.crisp_shadow:
+    mov rdi, [rsp + 0]
+    mov esi, r12d
+    mov edx, r13d
+    mov ecx, r14d
+    mov r8d, r15d
+    mov r9d, [rbp + 40]         ; full col
+    mov eax, [rsp + 8]          ; br
+    sub rsp, 16
+    mov [rsp], eax
+    call fb_fill_rounded_rect_r
+    add rsp, 16
+
+.done:
+    add rsp, 72
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+.ret_now:
+    ret
+
+; ----------------------------------------------------------------------------
+; fb_measure_text_styled(rdi=str, rsi=len, edx=px_size, ecx=style_flags) -> eax
+; Measures UTF-8 text width with Bold/Mono/Uppercase/BiDi accurately!
+; style_flags: bit0=bold, bit1=mono, bit2=italic, bit3=uppercase,
+;              bit4=underline, bit5=strike
+; ----------------------------------------------------------------------------
+fb_measure_text_styled:
+    test rdi, rdi
+    jz .ret_zero
+    test rsi, rsi
+    jle .ret_zero
+
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 40                 ; 6 pushes + ret = 56; + 40 = 96 (16-byte aligned)
+
+    mov r12, rdi                ; str
+    mov r13, rsi                ; len
+    mov r14d, edx               ; px_size
+    mov r15d, ecx               ; style_flags
+    test r14d, r14d
+    jg .px_pos
+    mov r14d, 15
+.px_pos:
+    call ttf_is_active
+    test eax, eax
+    jz .bitmap_measure
+
+    ; Set TrueType style (bits 0..2: Bold, Mono, Italic)
+    mov edi, r15d
+    and edi, 7
+    call ttf_set_style
+
+    ; Check if synthetic bold (+1px/glyph) needed: (bold && !mono && !has_bold_font)
+    xor ebx, ebx                ; synth_bold = 0
+    test r15d, 1
+    jz .sb_ok
+    test r15d, 2
+    jnz .sb_ok
+    call ttf_has_bold_font
+    test eax, eax
+    jnz .sb_ok
+    mov ebx, 1
+.sb_ok:
+    mov [rsp + 0], ebx          ; synth_bold
+
+    ; Fast scan for BiDi bytes (>= 0xD6)
+    xor ecx, ecx
+    xor eax, eax
+.scan_bd:
+    cmp rcx, r13
+    jae .scan_done
+    cmp byte [r12 + rcx], 0xD6
+    jae .has_bd
+    inc rcx
+    jmp .scan_bd
+.has_bd:
+    mov eax, 1
+.scan_done:
+    test eax, eax
+    jnz .bidi_measure
+
+    ; ASCII/Latin path
+    xor ebx, ebx                ; total_w = 0
+.asc_loop:
+    test r13, r13
+    jle .ttf_done
+    mov rdi, r12
+    mov rsi, r13
+    call utf8_decode_next
+    test edx, edx
+    jle .ttf_done
+    add r12, rdx
+    sub r13, rdx
+    test r15d, 8                ; uppercase?
+    jz .asc_no_up
+    cmp eax, 'a'
+    jb .asc_no_up
+    cmp eax, 'z'
+    ja .asc_no_up
+    sub eax, 32
+.asc_no_up:
+    mov edi, eax
+    mov esi, r14d
+    call ttf_measure_char
+    add ebx, eax
+    add ebx, [rsp + 0]          ; +synth_bold
+    jmp .asc_loop
+
+.bidi_measure:
+    sub rsp, 2048               ; 512 u32 cps (keeps 16-byte align!)
+    mov rdi, r12
+    mov rsi, r13
+    mov rdx, rsp
+    mov ecx, 512
+    call ttf_shape_bidi         ; eax = num_cps
+    mov r12d, eax
+    xor r13d, r13d              ; i = 0
+    xor ebx, ebx                ; total_w = 0
+.bd_loop:
+    cmp r13d, r12d
+    jge .bd_done
+    mov eax, [rsp + r13 * 4]
+    test r15d, 8
+    jz .bd_no_up
+    cmp eax, 'a'
+    jb .bd_no_up
+    cmp eax, 'z'
+    ja .bd_no_up
+    sub eax, 32
+.bd_no_up:
+    mov edi, eax
+    mov esi, r14d
+    call ttf_measure_char
+    add ebx, eax
+    add ebx, [rsp + 2048 + 0]   ; +synth_bold
+    inc r13d
+    jmp .bd_loop
+.bd_done:
+    add rsp, 2048
+
+.ttf_done:
+    xor edi, edi
+    call ttf_set_style
+    mov eax, ebx
+    jmp .epilogue
+
+.bitmap_measure:
+    ; Map style_flags to legacy LFLAG_*
+    xor edx, edx
+    test r15d, 1
+    jz .bm_nob
+    or edx, LFLAG_BOLD
+.bm_nob:
+    test r15d, 2
+    jz .bm_nom
+    or edx, LFLAG_MONO
+.bm_nom:
+    cmp r14d, 22
+    jl .bm_nos
+    or edx, LFLAG_SCALE2
+.bm_nos:
+    mov rdi, r12
+    mov rsi, r13
+    call font_measure_text
+
+.epilogue:
+    add rsp, 40
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+.ret_zero:
+    xor eax, eax
+    ret
+
+; ----------------------------------------------------------------------------
+; fb_draw_text_styled(rdi=fb, esi=x, edx=y, rcx=str, r8=len, r9d=color,
+;                     [rsp+8]=px_size, [rsp+16]=style_flags) -> eax (total_adv)
+; Renders UTF-8 text with Bold/Mono/Italic/Uppercase/Underline/Strikethrough
+; + BiDi/Arabic shaping + active clip rect, resetting ttf_set_style(0) on exit.
+; style_flags: bit0=bold, bit1=mono, bit2=italic, bit3=uppercase,
+;              bit4=underline, bit5=strike
+; ----------------------------------------------------------------------------
+fb_draw_text_styled:
+    cmp qword [rdi + FB_PIXELS], 0
+    je .ret_zero
+    test rcx, rcx
+    jz .ret_zero
+    test r8, r8
+    jle .ret_zero
+
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 56                 ; 6 pushes + ret = 56; + 56 = 112 (16-byte aligned)
+
+    ; Args via rbp: [rbp+16] = px_size, [rbp+24] = style_flags
+    ; Locals:
+    ; [rsp+0]  = fb
+    ; [rsp+8]  = start_x
+    ; [rsp+12] = cur_x
+    ; [rsp+16] = y
+    ; [rsp+20] = color
+    ; [rsp+24] = px_size
+    ; [rsp+28] = style_flags
+    ; [rsp+32] = synth_bold (0 or 1)
+    ; [rsp+36] = total_adv
+    mov [rsp + 0], rdi
+    mov [rsp + 8], esi
+    mov [rsp + 12], esi
+    mov [rsp + 16], edx
+    mov [rsp + 20], r9d
+    mov eax, [rbp + 16]
+    test eax, eax
+    jg .px_ok
+    mov eax, 15
+.px_ok:
+    mov [rsp + 24], eax
+    mov eax, [rbp + 24]
+    mov [rsp + 28], eax
+    mov dword [rsp + 36], 0
+
+    mov r12, rcx                ; str
+    mov r13, r8                 ; len
+
+    call ttf_is_active
+    test eax, eax
+    jz .bitmap_styled
+
+    ; Activate requested TrueType style (bits 0..2: Bold, Mono, Italic)
+    mov edi, [rsp + 28]
+    and edi, 7
+    call ttf_set_style
+
+    ; Determine whether synthetic bold fallback is needed
+    xor eax, eax
+    test dword [rsp + 28], 1
+    jz .sb_set
+    test dword [rsp + 28], 2
+    jnz .sb_set
+    call ttf_has_bold_font
+    test eax, eax
+    jnz .sb_zero
+    mov eax, 1
+    jmp .sb_set
+.sb_zero:
+    xor eax, eax
+.sb_set:
+    mov [rsp + 32], eax
+
+    ; Fast scan for any byte >= 0xD6 (BiDi / Arabic / Hebrew)
+    xor ecx, ecx
+.scan_bd:
+    cmp rcx, r13
+    jae .ascii_path
+    cmp byte [r12 + rcx], 0xD6
+    jae .bidi_path
+    inc rcx
+    jmp .scan_bd
+
+.ascii_path:
+    xor ebx, ebx                ; total_adv = 0
+.asc_loop:
+    test r13, r13
+    jle .ttf_finish
+    mov rdi, r12
+    mov rsi, r13
+    call utf8_decode_next
+    test edx, edx
+    jle .ttf_finish
+    add r12, rdx
+    sub r13, rdx
+    test dword [rsp + 28], 8    ; uppercase?
+    jz .asc_no_up
+    cmp eax, 'a'
+    jb .asc_no_up
+    cmp eax, 'z'
+    ja .asc_no_up
+    sub eax, 32
+.asc_no_up:
+    mov r14d, eax               ; cp
+    mov rdi, [rsp + 0]
+    mov esi, [rsp + 12]
+    mov edx, [rsp + 16]
+    mov ecx, r14d
+    mov r8d, [rsp + 24]
+    mov r9d, [rsp + 20]
+    call ttf_draw_char
+    mov r15d, eax               ; adv
+    cmp dword [rsp + 32], 0
+    je .asc_adv
+    mov rdi, [rsp + 0]
+    mov esi, [rsp + 12]
+    inc esi
+    mov edx, [rsp + 16]
+    mov ecx, r14d
+    mov r8d, [rsp + 24]
+    mov r9d, [rsp + 20]
+    call ttf_draw_char
+    inc r15d
+.asc_adv:
+    add [rsp + 12], r15d
+    add ebx, r15d
+    jmp .asc_loop
+
+.bidi_path:
+    sub rsp, 2048               ; 512 u32 cps (keeps 16-byte align!)
+    mov rdi, r12
+    mov rsi, r13
+    mov rdx, rsp
+    mov ecx, 512
+    call ttf_shape_bidi         ; eax = num_cps
+    mov r12d, eax
+    xor r13d, r13d              ; i = 0
+    xor ebx, ebx                ; total_adv = 0
+.bd_loop:
+    cmp r13d, r12d
+    jge .bd_done
+    mov eax, [rsp + r13 * 4]
+    test dword [rsp + 2048 + 28], 8
+    jz .bd_no_up
+    cmp eax, 'a'
+    jb .bd_no_up
+    cmp eax, 'z'
+    ja .bd_no_up
+    sub eax, 32
+.bd_no_up:
+    mov r14d, eax
+    mov rdi, [rsp + 2048 + 0]
+    mov esi, [rsp + 2048 + 12]
+    mov edx, [rsp + 2048 + 16]
+    mov ecx, r14d
+    mov r8d, [rsp + 2048 + 24]
+    mov r9d, [rsp + 2048 + 20]
+    call ttf_draw_char
+    mov r15d, eax
+    cmp dword [rsp + 2048 + 32], 0
+    je .bd_adv
+    mov rdi, [rsp + 2048 + 0]
+    mov esi, [rsp + 2048 + 12]
+    inc esi
+    mov edx, [rsp + 2048 + 16]
+    mov ecx, r14d
+    mov r8d, [rsp + 2048 + 24]
+    mov r9d, [rsp + 2048 + 20]
+    call ttf_draw_char
+    inc r15d
+.bd_adv:
+    add [rsp + 2048 + 12], r15d
+    add ebx, r15d
+    inc r13d
+    jmp .bd_loop
+.bd_done:
+    add rsp, 2048
+
+.ttf_finish:
+    mov [rsp + 36], ebx
+    ; Always reset style to 0 before returning
+    xor edi, edi
+    call ttf_set_style
+    jmp .decorations
+
+.bitmap_styled:
+    ; Map style_flags -> LFLAG_*
+    xor r14d, r14d
+    test dword [rsp + 28], 1
+    jz .bs_nob
+    or r14d, LFLAG_BOLD
+.bs_nob:
+    test dword [rsp + 28], 2
+    jz .bs_nom
+    or r14d, LFLAG_MONO
+.bs_nom:
+    cmp dword [rsp + 24], 22
+    jl .bs_nos
+    or r14d, LFLAG_SCALE2
+.bs_nos:
+    xor ebx, ebx
+.bm_loop:
+    test r13, r13
+    jle .bm_done
+    mov rdi, r12
+    mov rsi, r13
+    call utf8_decode_next
+    test edx, edx
+    jle .bm_done
+    add r12, rdx
+    sub r13, rdx
+    test dword [rsp + 28], 8
+    jz .bm_no_up
+    cmp eax, 'a'
+    jb .bm_no_up
+    cmp eax, 'z'
+    ja .bm_no_up
+    sub eax, 32
+.bm_no_up:
+    cmp eax, 0xFF
+    jbe .bm_cp_ok
+    mov eax, '?'
+.bm_cp_ok:
+    mov rdi, [rsp + 0]
+    mov esi, [rsp + 12]
+    mov edx, [rsp + 16]
+    mov ecx, eax
+    mov r8d, [rsp + 20]
+    mov r9d, r14d
+    call fb_draw_char
+    add [rsp + 12], eax
+    add ebx, eax
+    jmp .bm_loop
+.bm_done:
+    mov [rsp + 36], ebx
+
+.decorations:
+    mov ebx, [rsp + 36]         ; total_adv
+    test ebx, ebx
+    jle .done
+
+    ; Line thickness: 2px for px_size >= 24, else 1px
+    mov r14d, 1
+    cmp dword [rsp + 24], 24
+    jl .th_ok
+    mov r14d, 2
+.th_ok:
+    ; Underline (bit 4 = 16)
+    test dword [rsp + 28], 16
+    jz .chk_strike
+    mov rdi, [rsp + 0]
+    mov esi, [rsp + 8]          ; start_x
+    mov edx, [rsp + 16]         ; y
+    add edx, [rsp + 24]         ; y + px_size
+    dec edx                     ; baseline + ~2px
+    mov ecx, ebx                ; total_adv
+    mov r8d, r14d               ; thickness
+    mov r9d, [rsp + 20]         ; color
+    call fb_fill_rect
+
+.chk_strike:
+    ; Strikethrough (bit 5 = 32)
+    test dword [rsp + 28], 32
+    jz .done
+    mov eax, [rsp + 24]
+    imul eax, 55
+    cdq
+    mov ecx, 100
+    idiv ecx                    ; px_size * 55 / 100
+    mov edx, [rsp + 16]
+    add edx, eax
+    mov rdi, [rsp + 0]
+    mov esi, [rsp + 8]
+    mov ecx, ebx
+    mov r8d, r14d
+    mov r9d, [rsp + 20]
+    call fb_fill_rect
+
+.done:
+    mov eax, [rsp + 36]
+    add rsp, 56
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+.ret_zero:
+    xor eax, eax
     ret
 
