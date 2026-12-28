@@ -1,4 +1,4 @@
-# MIT License - Assemblium RFC 6238 / RFC 4226 TOTP helper (zero external dependencies)
+# MIT License - Assemblium RFC 6238 / RFC 4226 TOTP helper (bare Base32 & otpauth:// URI)
 
 function Read-PinnedKeyValues {
     param([Parameter(Mandatory)][string]$Path)
@@ -16,6 +16,46 @@ function Read-PinnedKeyValues {
         $map[$k] = $v
     }
     return $map
+}
+
+function Parse-TotpSecret {
+    param([Parameter(Mandatory)][string]$RawSecret)
+    $s = $RawSecret.Trim()
+    if ([string]::IsNullOrWhiteSpace($s)) {
+        throw "TOTP secret is empty"
+    }
+    $result = @{
+        Secret    = $s
+        Digits    = 6
+        Period    = 30
+        Algorithm = "SHA1"
+    }
+    if ($s.StartsWith("otpauth://", [System.StringComparison]::OrdinalIgnoreCase)) {
+        $uri = [System.Uri]$s
+        if (-not $uri.Host.Equals("totp", [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Unsupported otpauth type: $($uri.Host) (expected totp)"
+        }
+        $query = $uri.Query.TrimStart("?")
+        $foundSecret = ""
+        foreach ($pair in ($query -split "&")) {
+            if ([string]::IsNullOrWhiteSpace($pair)) { continue }
+            $eq = $pair.IndexOf("=")
+            if ($eq -lt 1) { continue }
+            $k = [System.Uri]::UnescapeDataString($pair.Substring(0, $eq)).ToLowerInvariant()
+            $v = [System.Uri]::UnescapeDataString($pair.Substring($eq + 1))
+            switch ($k) {
+                "secret"    { $foundSecret = $v.Trim() }
+                "digits"    { $result.Digits = [int]$v }
+                "period"    { $result.Period = [int]$v }
+                "algorithm" { $result.Algorithm = $v.Trim().ToUpperInvariant() }
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace($foundSecret)) {
+            throw "otpauth:// URI is missing required 'secret' query parameter"
+        }
+        $result.Secret = $foundSecret
+    }
+    return $result
 }
 
 function ConvertFrom-Base32String {
@@ -48,7 +88,8 @@ function Get-TotpCode {
         [Parameter(Mandatory)][byte[]]$KeyBytes,
         [long]$UnixTime = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds(),
         [int]$StepSeconds = 30,
-        [int]$Digits = 6
+        [int]$Digits = 6,
+        [string]$Algorithm = "SHA1"
     )
     $counter = [long][Math]::Floor($UnixTime / $StepSeconds)
     $msg = New-Object byte[] 8
@@ -56,7 +97,12 @@ function Get-TotpCode {
         $msg[$i] = [byte]($counter -band 0xFF)
         $counter = $counter -shr 8
     }
-    $hmac = New-Object System.Security.Cryptography.HMACSHA1 -ArgumentList (,$KeyBytes)
+    $hmac = switch ($Algorithm.ToUpperInvariant()) {
+        "SHA1"   { New-Object System.Security.Cryptography.HMACSHA1   -ArgumentList (,$KeyBytes) }
+        "SHA256" { New-Object System.Security.Cryptography.HMACSHA256 -ArgumentList (,$KeyBytes) }
+        "SHA512" { New-Object System.Security.Cryptography.HMACSHA512 -ArgumentList (,$KeyBytes) }
+        default  { throw "Unsupported TOTP HMAC algorithm: $Algorithm" }
+    }
     try {
         $hash = $hmac.ComputeHash($msg)
     } finally {
@@ -75,18 +121,23 @@ function Get-TotpCode {
 function Get-FreshTotpCodeFromBase32 {
     param(
         [Parameter(Mandatory)][string]$Base32Secret,
-        [int]$MinRemainingSeconds = 5,
-        [int]$StepSeconds = 30,
-        [int]$Digits = 6
+        [int]$MinRemainingSeconds = 8,
+        [int]$StepSeconds = 0,
+        [int]$Digits = 0
     )
+    $parsed = Parse-TotpSecret -RawSecret $Base32Secret
+    $step = if ($StepSeconds -gt 0) { $StepSeconds } else { $parsed.Period }
+    $digs = if ($Digits -gt 0) { $Digits } else { $parsed.Digits }
+    $algo = $parsed.Algorithm
+
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-    $rem = $StepSeconds - ($now % $StepSeconds)
+    $rem = $step - ($now % $step)
     if ($rem -lt $MinRemainingSeconds) {
         Start-Sleep -Seconds ($rem + 1)
         $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     }
-    $key = ConvertFrom-Base32String -Encoded $Base32Secret
-    return Get-TotpCode -KeyBytes $key -UnixTime $now -StepSeconds $StepSeconds -Digits $Digits
+    $key = ConvertFrom-Base32String -Encoded $parsed.Secret
+    return Get-TotpCode -KeyBytes $key -UnixTime $now -StepSeconds $step -Digits $digs -Algorithm $algo
 }
 
 function Find-SignToolExe {

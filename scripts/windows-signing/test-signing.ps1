@@ -1,4 +1,4 @@
-# MIT License - Zero-secret CI verification of Windows PE metadata, TOTP, pinned configs, and dry-run signing
+# MIT License - Zero-secret CI verification of Windows PE metadata, TOTP (bare Base32 & otpauth://), pinned configs, and dry-run signing
 param(
     [Parameter(Mandatory)][string]$BinaryPath,
     [string]$ExpectedVersion = "0.10.1.0"
@@ -7,7 +7,7 @@ param(
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "totp.ps1")
 
-Write-Host "=== 1. Verifying RFC 6238 TOTP SHA-1 Test Vectors ==="
+Write-Host "=== 1. Verifying RFC 6238 TOTP Test Vectors (Bare Base32 & otpauth:// URI) ==="
 # Official RFC 6238 Appendix B SHA-1 test secret ("12345678901234567890")
 $rfcSecretAscii = [System.Text.Encoding]::ASCII.GetBytes("12345678901234567890")
 $rfcSecretB32 = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
@@ -29,7 +29,25 @@ foreach ($v in $vectors) {
         throw "TOTP vector mismatch at t=$($v.t): expected $($v.d8)/$($v.d6), got $got8/$got6"
     }
 }
-Write-Host "  [PASS] All 5 RFC 6238 SHA-1 TOTP test vectors match exact 8-digit & 6-digit outputs."
+
+# Verify bare Base32 parsing
+$pBare = Parse-TotpSecret -RawSecret $rfcSecretB32
+if ($pBare.Secret -ne $rfcSecretB32 -or $pBare.Digits -ne 6 -or $pBare.Period -ne 30 -or $pBare.Algorithm -ne "SHA1") {
+    throw "Bare Base32 Parse-TotpSecret mismatch"
+}
+
+# Verify full otpauth://totp/... URI parsing & RFC 6238 output
+$otpUri = "otpauth://totp/Certum:user%40example.com?secret=$rfcSecretB32&issuer=Certum&algorithm=SHA1&digits=6&period=30"
+$pUri = Parse-TotpSecret -RawSecret $otpUri
+if ($pUri.Secret -ne $rfcSecretB32 -or $pUri.Digits -ne 6 -or $pUri.Period -ne 30 -or $pUri.Algorithm -ne "SHA1") {
+    throw "otpauth:// URI Parse-TotpSecret mismatch: $($pUri | ConvertTo-Json -Compress)"
+}
+$uriKey = ConvertFrom-Base32String -Encoded $pUri.Secret
+$uriGot6 = Get-TotpCode -KeyBytes $uriKey -UnixTime 59L -StepSeconds $pUri.Period -Digits $pUri.Digits -Algorithm $pUri.Algorithm
+if ($uriGot6 -ne "287082") {
+    throw "otpauth:// TOTP computation mismatch: expected 287082, got $uriGot6"
+}
+Write-Host "  [PASS] All 5 RFC 6238 SHA-1 TOTP vectors + bare Base32 & otpauth:// URI parsing verified."
 
 Write-Host "=== 2. Verifying Pinned SimplySign & Certificate Metadata Files ==="
 $ss = Read-PinnedKeyValues -Path (Join-Path $PSScriptRoot "simplysign.txt")
