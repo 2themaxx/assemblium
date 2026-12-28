@@ -22,7 +22,7 @@ extern print_str, print_cstr, print_u64
 extern g_tls_insecure
 extern http_fetch, http_fetch_batch_same_origin, http_response_free, http_set_prefer_h3
 extern dom_init, dom_reset, dom_free, html_parse, dom_get_attr
-extern css_apply_document, css_parse_external_sheet, css_get_fontface_url
+extern css_apply_document, css_parse_external_sheet, css_get_fontface_url, css_get_ext
 extern css_set_viewport, css_get_import_url
 extern js_vm_init, js_vm_free, js_run_scripts, js_eval, js_trigger_click, js_vm_get_jit_used
 extern js_has_raf, js_tick_timers, js_dispatch_key
@@ -58,7 +58,7 @@ extern mcp_serve_loop
 
 section .rodata
 str_version:
-    db "Assemblium 0.9.0 (x86-64, pure NASM assembly, 0 C/libc)", 10, 0
+    db "Assemblium 0.9.1 (x86-64, pure NASM assembly, 0 C/libc)", 10, 0
 str_usage:
     db "Usage: assemblium [OPTIONS] [URL]", 10
     db "Options:", 10
@@ -213,7 +213,7 @@ str_post:       db "post"
 str_https_pre:  db "https://"
 str_file_pre:   db "file://"
 str_about_url:  db "assemblium://about", 0
-str_console_wel:db "Assemblium v0.9.0 JS Console (CSS4 + ES2022+ 86.5% Test262, W^X JS/WASM/WGSL AVX2 JIT, H.264 MP4, MV3, PDF, WebRTC Video)", 10, 0
+str_console_wel:db "Assemblium v0.9.1 JS Console (CSS4 + ES2022+ 86.5% Test262, W^X JS/WASM/WGSL AVX2 JIT, H.264 MP4, MV3, PDF, WebRTC Video)", 10, 0
 str_err_html_1: db "<html><body style='background:#fff;color:#1f2328;padding:32px'><h1>Connection / TLS Error</h1><p>Assemblium could not load: <b>", 0
 str_err_html_2: db "</b></p><p>Possible cause: TLS X.509 certificate verification failed (fail-closed), DNS error, or network unreachable.</p></body></html>", 0
 
@@ -231,7 +231,7 @@ about_html_p1:
     db "a{color:#58a6ff;}"
     db "</style></head><body>"
     db "<div class='hero'><center>"
-    db "<h1>Assemblium v0.9.0</h1>"
+    db "<h1>Assemblium v0.9.1</h1>"
     db "<p class='dim'>100% Pure x86-64 NASM Assembly Web Browser &mdash; Under 1 MB Static ELF, Zero C/Rust, Zero libc, Zero Shared Libraries</p>"
     db "<p class='ok'>Static ELF: ", 0
 about_html_p2:
@@ -2330,6 +2330,10 @@ browser_navigate_ex:
 .imp_after_reapply:
     add rsp, URL_MAX_LEN + RESP_SIZE + 544
 
+    ; Fetch external CSS mask-image: url(...) SVGs/PNGs AFTER CSS cascade!
+    mov rdi, rbx
+    call browser_load_css_masks
+
     ; Render visible inline <svg> nodes AFTER CSS cascade so currentColor & CSS sizing apply!
     mov rdi, rbx
     call browser_render_inline_svgs
@@ -2878,6 +2882,376 @@ browser_load_subresources:
 
 .done:
     add rsp, URL_SIZE + 64
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; browser_load_css_masks(rdi=state_ptr)
+; Fetches external CSS mask-image / -webkit-mask-image url(...) assets (up to 24
+; unique URLs, batched over same-origin HTTP/2) AFTER css_apply_document, decodes
+; SVG/PNG/GIF masks into DOC_IMAGES_PTR, and populates CE_MASK_IMG_IDX = idx + 1!
+; ============================================================================
+%define MASK_BATCH_MAX          24
+%define CEPM_HAS_MASK_MAIN      0x04000000
+
+browser_load_css_masks:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, URL_SIZE + (MASK_BATCH_MAX * 16) + 64
+    ; Stack layout:
+    ; [rsp + 0 .. URL_SIZE-1]                    = scratch Url struct
+    ; [rsp + URL_SIZE + 0]                       = raw_ptrs/lens[MASK_BATCH_MAX] (qword ptr, qword len)
+    ; [rsp + URL_SIZE + MASK_BATCH_MAX*16 + 0]   = mask_cnt (dword)
+    ; [rsp + URL_SIZE + MASK_BATCH_MAX*16 + 4]   = h2_cnt (dword)
+    ; [rsp + URL_SIZE + MASK_BATCH_MAX*16 + 8]   = tmp_url_ptr (qword)
+    ; [rsp + URL_SIZE + MASK_BATCH_MAX*16 + 16]  = tmp_url_len (qword)
+    mov rbx, rdi
+    lea r12, [rbx + BS_DOC]
+    mov dword [rsp + URL_SIZE + (MASK_BATCH_MAX * 16) + 0], 0
+    mov dword [rsp + URL_SIZE + (MASK_BATCH_MAX * 16) + 4], 0
+
+    ; 1. Scan visible elements for external mask-image URLs (deduped by raw URL string)
+    xor r13d, r13d
+.m_scan:
+    cmp r13d, [r12 + DOC_NODE_COUNT]
+    jae .m_fetch
+    cmp dword [rsp + URL_SIZE + (MASK_BATCH_MAX * 16) + 0], MASK_BATCH_MAX
+    jae .m_fetch
+
+    mov r14, r13
+    shl r14, 7
+    add r14, [r12 + DOC_NODES_PTR]
+    cmp dword [r14 + NODE_TYPE], NODE_ELEMENT
+    jne .m_snext
+
+    mov edi, r13d
+    call css_get_ext
+    test rax, rax
+    jz .m_snext
+    test dword [rax + CE_POS_MASK], CEPM_HAS_MASK_MAIN
+    jz .m_snext
+    mov rsi, [rax + CE_MASK_URL_PTR]
+    mov edx, [rax + CE_MASK_URL_LEN]
+    test rsi, rsi
+    jz .m_snext
+    cmp edx, 5
+    jl .m_snext
+    ; Skip data: URIs (decoded instantaneously in-memory by layout.asm!)
+    cmp dword [rsi], "data"
+    jne .m_chk_vis
+    cmp byte [rsi + 4], ':'
+    je .m_snext
+
+.m_chk_vis:
+    ; Check visibility of self + ancestors so display:none icons don't trigger HTTP fetches
+    mov r15d, r13d
+.m_vis:
+    test r15d, r15d
+    js .m_vis_ok
+    cmp r15d, [r12 + DOC_NODE_COUNT]
+    jae .m_vis_ok
+    mov rcx, r15
+    shl rcx, 7
+    add rcx, [r12 + DOC_NODES_PTR]
+    cmp byte [rcx + NODE_STYLE_DISPLAY], DISPLAY_NONE
+    je .m_snext
+    test dword [rcx + NODE_FLAGS], NFLAG_HIDDEN | NFLAG_SR_ONLY
+    jnz .m_snext
+    cmp dword [rcx + NODE_TAG_ID], TAG_TEMPLATE
+    je .m_snext
+    mov r15d, [rcx + NODE_PARENT]
+    jmp .m_vis
+
+.m_vis_ok:
+    mov [rsp + URL_SIZE + (MASK_BATCH_MAX * 16) + 8], rsi
+    movsxd rdx, edx
+    mov [rsp + URL_SIZE + (MASK_BATCH_MAX * 16) + 16], rdx
+
+    ; Deduplicate against already-queued mask URLs
+    mov ecx, [rsp + URL_SIZE + (MASK_BATCH_MAX * 16) + 0]
+    xor r15d, r15d
+.m_dedup:
+    cmp r15d, ecx
+    jae .m_queue
+    mov rax, r15
+    shl rax, 4
+    cmp rdx, [rsp + URL_SIZE + rax + 8]
+    jne .m_dd_next
+    push rcx
+    push rdx
+    push rsi
+    mov rdi, [rsp + 24 + URL_SIZE + rax + 0]
+    mov rcx, rdx
+    mov rdx, rsi
+    mov rsi, rcx
+    call str_ncmp
+    pop rsi
+    pop rdx
+    pop rcx
+    test eax, eax
+    jz .m_snext                 ; already queued!
+.m_dd_next:
+    inc r15d
+    jmp .m_dedup
+
+.m_queue:
+    ; Resolve URL into g_sub_urls[mask_cnt]
+    mov eax, [rsp + URL_SIZE + (MASK_BATCH_MAX * 16) + 0]
+    lea rcx, [rel g_sub_urls]
+    imul r8, rax, URL_MAX_LEN
+    add rcx, r8
+    lea rdi, [rbx + BS_CUR_URL]
+    mov rsi, [rsp + URL_SIZE + (MASK_BATCH_MAX * 16) + 8]
+    mov rdx, [rsp + URL_SIZE + (MASK_BATCH_MAX * 16) + 16]
+    mov r8d, URL_MAX_LEN
+    call url_resolve
+    test rax, rax
+    jle .m_snext
+
+    mov ecx, [rsp + URL_SIZE + (MASK_BATCH_MAX * 16) + 0]
+    lea r8, [rel g_sub_url_lens]
+    mov [r8 + rcx * 4], eax
+    mov r8, rcx
+    shl r8, 4
+    mov rax, [rsp + URL_SIZE + (MASK_BATCH_MAX * 16) + 8]
+    mov [rsp + URL_SIZE + r8 + 0], rax
+    mov rax, [rsp + URL_SIZE + (MASK_BATCH_MAX * 16) + 16]
+    mov [rsp + URL_SIZE + r8 + 8], rax
+    inc dword [rsp + URL_SIZE + (MASK_BATCH_MAX * 16) + 0]
+
+.m_snext:
+    inc r13d
+    jmp .m_scan
+
+.m_fetch:
+    mov r14d, [rsp + URL_SIZE + (MASK_BATCH_MAX * 16) + 0]
+    test r14d, r14d
+    jz .m_done
+
+    lea rdi, [rel g_sub_resps]
+    imul rsi, r14, RESP_SIZE
+    call mem_zero
+
+    xor r13d, r13d
+.m_part:
+    cmp r13d, r14d
+    jae .m_run_batch
+    imul rax, r13, URL_MAX_LEN
+    lea rdi, [rel g_sub_urls]
+    add rdi, rax
+    lea r8, [rel g_sub_url_lens]
+    mov esi, [r8 + r13 * 4]
+    mov rdx, rsp
+    call url_parse
+    test rax, rax
+    js .m_pnext
+
+    cmp dword [rbx + BS_CUR_URL + URL_SCHEME], SCHEME_HTTPS
+    jne .m_single
+    mov eax, [rsp + URL_SCHEME]
+    cmp eax, [rbx + BS_CUR_URL + URL_SCHEME]
+    jne .m_single
+    mov eax, [rsp + URL_PORT]
+    cmp eax, [rbx + BS_CUR_URL + URL_PORT]
+    jne .m_single
+    lea rdi, [rsp + URL_HOST]
+    mov esi, [rsp + URL_HOST_LEN]
+    lea rdx, [rbx + BS_CUR_URL + URL_HOST]
+    mov ecx, [rbx + BS_CUR_URL + URL_HOST_LEN]
+    call str_eq_ci
+    test eax, eax
+    jz .m_single
+
+    imul rax, r13, URL_MAX_LEN
+    lea r8, [rel g_sub_urls]
+    add r8, rax
+    lea r9, [rel g_sub_url_lens]
+    mov r9d, [r9 + r13 * 4]
+    mov ecx, 8
+.m_slash:
+    cmp ecx, r9d
+    jae .m_single
+    cmp byte [r8 + rcx], '/'
+    je .m_got_path
+    inc ecx
+    jmp .m_slash
+.m_got_path:
+    mov eax, [rsp + URL_SIZE + (MASK_BATCH_MAX * 16) + 4]
+    lea r10, [rel g_sub_ptrs]
+    lea r11, [r8 + rcx]
+    mov [r10 + rax * 8], r11
+    lea r10, [rel g_sub_plens]
+    mov r11d, r9d
+    sub r11d, ecx
+    mov [r10 + rax * 4], r11d
+    lea r10, [rel g_sub_rptrs]
+    imul r11, r13, RESP_SIZE
+    lea rdx, [rel g_sub_resps]
+    add rdx, r11
+    mov [r10 + rax * 8], rdx
+    inc dword [rsp + URL_SIZE + (MASK_BATCH_MAX * 16) + 4]
+    jmp .m_pnext
+
+.m_single:
+    imul rax, r13, URL_MAX_LEN
+    lea rdi, [rel g_sub_urls]
+    add rdi, rax
+    lea r8, [rel g_sub_url_lens]
+    mov esi, [r8 + r13 * 4]
+    mov edx, HTTP_GET
+    xor ecx, ecx
+    xor r8d, r8d
+    imul r9, r13, RESP_SIZE
+    lea rax, [rel g_sub_resps]
+    add r9, rax
+    call http_fetch
+
+.m_pnext:
+    inc r13d
+    jmp .m_part
+
+.m_run_batch:
+    mov r8d, [rsp + URL_SIZE + (MASK_BATCH_MAX * 16) + 4]
+    test r8d, r8d
+    jz .m_decode
+    lea rdi, [rbx + BS_CUR_URL]
+    lea rsi, [rel g_sub_ptrs]
+    lea rdx, [rel g_sub_plens]
+    lea rcx, [rel g_sub_rptrs]
+    call http_fetch_batch_same_origin
+
+.m_decode:
+    xor r13d, r13d
+.m_dloop:
+    cmp r13d, r14d
+    jae .m_done
+    imul r15, r13, RESP_SIZE
+    lea rax, [rel g_sub_resps]
+    add r15, rax
+
+    cmp dword [r15 + RESP_STATUS], 200
+    jne .m_dfree
+    cmp qword [r15 + RESP_BODY_PTR], 0
+    je .m_dfree
+    cmp qword [r15 + RESP_BODY_LEN], 4
+    jb .m_dfree
+    cmp dword [r12 + DOC_IMAGE_COUNT], DOM_MAX_IMAGES
+    jae .m_dfree
+
+    mov eax, [r12 + DOC_IMAGE_COUNT]
+    imul rax, IMG_SIZE
+    add rax, [r12 + DOC_IMAGES_PTR]
+    mov rdi, [r15 + RESP_BODY_PTR]
+    mov rsi, [r15 + RESP_BODY_LEN]
+    push rax
+    cmp dword [rdi], 0x474E5089
+    je .m_png
+    cmp dword [rdi], 0x38464947
+    je .m_gif
+    ; SVG XML (skip leading ws)
+    xor rcx, rcx
+.m_svg_ws:
+    cmp rcx, rsi
+    jae .m_bad_img
+    cmp byte [rdi + rcx], ' '
+    ja .m_svg_lt
+    inc rcx
+    jmp .m_svg_ws
+.m_svg_lt:
+    cmp byte [rdi + rcx], '<'
+    jne .m_bad_img
+    add rdi, rcx
+    sub rsi, rcx
+    mov rdx, rax
+    xor ecx, ecx
+    xor r8d, r8d
+    call svg_decode_xml
+    jmp .m_dec_done
+.m_png:
+    lea rdx, [rax + IMG_PIXELS]
+    lea rcx, [rax + IMG_WIDTH]
+    lea r8,  [rax + IMG_HEIGHT]
+    lea r9,  [rax + IMG_ALLOC_SIZE]
+    call png_decode
+    jmp .m_dec_done
+.m_gif:
+    mov rdx, rax
+    mov ecx, [r12 + DOC_IMAGE_COUNT]
+    call gif_decode
+    jmp .m_dec_done
+.m_bad_img:
+    pop rax
+    jmp .m_dfree
+
+.m_dec_done:
+    pop rcx                     ; ImageAsset*
+    test rax, rax
+    js .m_dfree
+    mov dword [rcx + IMG_VALID], 1
+    mov eax, [r12 + DOC_IMAGE_COUNT]
+    inc dword [r12 + DOC_IMAGE_COUNT]
+    inc eax                     ; img_idx_plus_1
+    mov [rsp + URL_SIZE + (MASK_BATCH_MAX * 16) + 24], eax
+
+    ; Assign CE_MASK_IMG_IDX = img_idx + 1 to every element matching raw URL [r13]
+    mov r8, r13
+    shl r8, 4
+    mov r9, [rsp + URL_SIZE + r8 + 0]   ; raw_ptr
+    mov r10, [rsp + URL_SIZE + r8 + 8]  ; raw_len
+    xor ecx, ecx
+.m_bind:
+    cmp ecx, [r12 + DOC_NODE_COUNT]
+    jae .m_dfree
+    push rcx
+    push r9
+    push r10
+    mov edi, ecx
+    call css_get_ext
+    pop r10
+    pop r9
+    pop rcx
+    test rax, rax
+    jz .m_bnext
+    test dword [rax + CE_POS_MASK], CEPM_HAS_MASK_MAIN
+    jz .m_bnext
+    cmp [rax + CE_MASK_URL_LEN], r10d
+    jne .m_bnext
+    push rax
+    push rcx
+    push r9
+    push r10
+    mov rdi, [rax + CE_MASK_URL_PTR]
+    mov rsi, r9
+    mov rdx, r10
+    call str_ncmp
+    mov edx, eax
+    pop r10
+    pop r9
+    pop rcx
+    pop rax
+    test edx, edx
+    jnz .m_bnext
+    mov edx, [rsp + URL_SIZE + (MASK_BATCH_MAX * 16) + 24]
+    mov [rax + CE_MASK_IMG_IDX], edx
+.m_bnext:
+    inc ecx
+    jmp .m_bind
+
+.m_dfree:
+    mov rdi, r15
+    call http_response_free
+    inc r13d
+    jmp .m_dloop
+
+.m_done:
+    add rsp, URL_SIZE + (MASK_BATCH_MAX * 16) + 64
     pop r15
     pop r14
     pop r13

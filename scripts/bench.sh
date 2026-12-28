@@ -8,7 +8,7 @@ if [[ ! -x "$BIN" ]]; then
 fi
 
 echo "============================================================"
-echo " Assemblium v0.9.0 — Reproducible Benchmark & Authenticity Report"
+echo " Assemblium v0.9.1 — Reproducible Benchmark & Authenticity Report"
 echo "============================================================"
 
 ELF_BYTES=$(wc -c < "$BIN")

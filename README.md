@@ -1,14 +1,14 @@
-# Assemblium v0.9.0
+# Assemblium v0.9.1
 
 **A real, working Chrome-architecture web browser authored 100% directly in pure x86-64 NASM assembly — zero C/C++/Rust/Go/Zig compiled into the binary, zero libc/`msvcrt`/`ucrt`, zero `libpthread`, zero `libX11`, zero `libwayland-client`, zero `libasound`, zero FreeType, zero OpenSSL/quiche, zero `libbrotli`/`libwebp`/`libavcodec`/`ffmpeg`, zero `pdf.js`/Poppler, zero OpenGL/Vulkan/Mesa, zero `libseccomp`, zero third-party shared libraries.**
 
-Now shipping **natively across all 3 desktop OSes — Linux x86-64 (raw syscalls, 0 shared libraries), Windows x86-64 (pure Win32/Winsock2/Crypt32/BCrypt, zero `msvcrt`/`ucrt`), and macOS x86-64 (Intel & Apple Silicon via Rosetta 2, pure AppKit/CoreGraphics `objc_msgSend`)** — all from **51 shared pure-NASM core modules** under **`1.00 MB`** (Linux static ELF: **789.6 KB / `808,520` bytes**!), passing **31/31 automated test suites** and hardened by a **160,000-input adversarial fuzzing pass across 25 subsystems (`0` faults, `0` hangs, `0` RWX mappings)**:
+Now shipping **natively across all 3 desktop OSes — Linux x86-64 (raw syscalls, 0 shared libraries), Windows x86-64 (pure Win32/Winsock2/Crypt32/BCrypt, zero `msvcrt`/`ucrt`), and macOS x86-64 (Intel & Apple Silicon via Rosetta 2, pure AppKit/CoreGraphics `objc_msgSend`)** — all from **51 shared pure-NASM core modules** under **`1.00 MB`** (Linux static ELF: **797.9 KB / `817,096` bytes**!), passing **31/31 automated test suites** and hardened by a **160,000-input adversarial fuzzing pass across 25 subsystems (`0` faults, `0` hangs, `0` RWX mappings)**:
 
-- **Native 3-OS Pure-ASM Release & Chrome-Parity Visual Fidelity (`v0.9.0`):**
-  - **Linux x86-64 (`./assemblium`, `789.6 KB`):** 100% raw Linux syscalls (`ld --nostdlib -static`), `0` shared libraries (`ldd` → `not a dynamic executable`), `FROM scratch` Docker image `< 1.00 MB`, Landlock + `seccomp-bpf` Multi-Process Site Isolation, raw X11 & raw Wayland, raw ALSA PCM, raw `clone`+`futex` workers.
-  - **Windows x86-64 (`assemblium.exe`, `791.5 KB` / `810,496 B`):** Pure `nasm -f win64` linked via `lld-link /nodefaultlib` importing **only standard Windows OS DLLs** (`kernel32`, `ws2_32`, `user32`, `gdi32`, `bcrypt`, `crypt32`, `winmm` — zero `msvcrt`/`ucrt`). Features strict W^X `VirtualAlloc`/`VirtualProtect` (`803×` JS JIT speedup verified on `windows-latest`), native Win32 GDI `StretchDIBits` 60 FPS window, `WSAPoll` Winsock2, `BCryptGenRandom`, live Windows `"ROOT"` CA store validation via `CertOpenSystemStoreA` feeding our pure-ASM fail-closed X.509 verifier, and `C:\Windows\Fonts\` TrueType typography.
-  - **macOS x86-64 (Intel & Apple Silicon via Rosetta 2, `assemblium-macos-x64`, `870.1 KB` / `890,976 B`):** Pure `nasm -f macho64` linked against Apple system frameworks only (`libSystem`, `libobjc`, `AppKit`, `CoreGraphics`, `Foundation`, `AudioToolbox`) and ad-hoc signed with `macos/entitlements.plist`. Features native AppKit/CoreGraphics `objc_msgSend` 60 FPS window, fail-closed `/etc/ssl/cert.pem` X.509 verification, strict W^X JITs under Rosetta 2 (`395×` JS JIT speedup verified on Apple Silicon `macos-15`), and `/System/Library/Fonts/Supplemental/` TrueType typography.
-  - **Chrome Side-by-Side Visual Perfection Pass (`css.asm`, `layout.asm`, `svg.asm`):** General-purpose CSS4/Flexbox/Grid/Float/SVG upgrades — root `rem` & percentage `font-size`, CSS Display §2.7 flex/grid child blockification, `row-reverse`/`column-reverse`, single-side `margin-left/right: auto`, `min-width: max-content`, CSS Grid intrinsic track sizing, floated `display: table` media wrapping, `data:image/svg+xml` CSS `background-image` decoding, and inline `<svg>` `width: 100%; height: auto` aspect sizing — visually verified side-by-side against headless Chrome across `github.com/torvalds/linux`, `preactjs.com`, `en.wikipedia.org/wiki/X86-64`, `svelte.dev`, `react.dev`, `google.com/?hl=en`, `news.ycombinator.com`, and `lobste.rs` with zero site-specific hacks.
+- **Native 3-OS Pure-ASM Release & Near-Pixel-Perfect Chrome Visual Fidelity (`v0.9.1`):**
+  - **Linux x86-64 (`./assemblium`, `797.9 KB`):** 100% raw Linux syscalls (`ld --nostdlib -static`), `0` shared libraries (`ldd` → `not a dynamic executable`), `FROM scratch` Docker image `< 1.00 MB`, Landlock + `seccomp-bpf` Multi-Process Site Isolation, raw X11 & raw Wayland, raw ALSA PCM, raw `clone`+`futex` workers.
+  - **Windows x86-64 (`assemblium.exe`, `< 1.00 MB`):** Pure `nasm -f win64` linked via `lld-link /nodefaultlib` importing **only standard Windows OS DLLs** (`kernel32`, `ws2_32`, `user32`, `gdi32`, `bcrypt`, `crypt32`, `winmm` — zero `msvcrt`/`ucrt`). Features strict W^X `VirtualAlloc`/`VirtualProtect` (`803×` JS JIT speedup verified on `windows-latest`), native Win32 GDI `StretchDIBits` 60 FPS window, `WSAPoll` Winsock2, `BCryptGenRandom`, live Windows `"ROOT"` CA store validation via `CertOpenSystemStoreA` feeding our pure-ASM fail-closed X.509 verifier, and `C:\Windows\Fonts\` TrueType typography.
+  - **macOS x86-64 (Intel & Apple Silicon via Rosetta 2, `assemblium-macos-x64`, `< 1.00 MB`):** Pure `nasm -f macho64` linked against Apple system frameworks only (`libSystem`, `libobjc`, `AppKit`, `CoreGraphics`, `Foundation`, `AudioToolbox`) and ad-hoc signed with `macos/entitlements.plist`. Features native AppKit/CoreGraphics `objc_msgSend` 60 FPS window, fail-closed `/etc/ssl/cert.pem` X.509 verification, strict W^X JITs under Rosetta 2 (`395×` JS JIT speedup verified on Apple Silicon `macos-15`), and `/System/Library/Fonts/Supplemental/` TrueType typography.
+  - **Chrome Side-by-Side Visual Perfection Pass (`css.asm`, `layout.asm`, `fb.asm`, `svg.asm`, `ttf.asm`):** General-purpose CSS4/Flexbox/Grid/Paint/Typography upgrades — CSS `mask-image` / `-webkit-mask-image` alpha-tinted SVG icons (inline data-URI & external URL), exterior-clipped + `inset` ring + smooth 8-ring Gaussian `box-shadow`, `color: inherit`/`currentColor` on links, multi-row CSS Grid `grid-template-areas` & `minmax(0, calc(...))`, `flex-basis: 0%` / `flex: 1 1 0%` + `flex-flow` + `line-height` half-leading, bold serif TrueType (`DejaVuSerif-Bold.ttf`), and SVG `<use href="#symbol">` scaling — visually verified side-by-side against headless Chrome across `github.com/torvalds/linux`, `preactjs.com`, `en.wikipedia.org/wiki/X86-64`, `svelte.dev`, `react.dev`, `google.com/?hl=en`, `news.ycombinator.com`, and `lobste.rs` with zero site-specific hacks.
 - **Under-1-MB Core Subsystems:**
   - **Real HTML5 `<video>` + `<audio>` (`mp4.asm`, `h264.asm`, `audio_dec.asm`):** ISO-BMFF MP4 demuxer + ITU-T H.264/AVC Baseline decoder (**44.92–46.24 dB PSNR** vs `ffmpeg libx264` across I & P frames) + synced PCM audio + `<video>`/`<audio>` controls.
   - **Pure-ASM WebGPU (`navigator.gpu`) + WGSL → Native AVX2/FMA3 W^X SIMD JIT (`webgpu.asm`):** 8-wide 256-bit AVX2/FMA3 (`vfmadd231ps`/`vmulps`/`vsqrtps`/`vblendvps`, CPUID-gated SSE2 fallback, `0` RWX) rendering a live 3D raymarched SDF scene with live AVX2 disassembly in `F12`.
@@ -19,7 +19,7 @@ Now shipping **natively across all 3 desktop OSes — Linux x86-64 (raw syscalls
   - **Real Unmodified Third-Party Proofs:** **DOOM (`ozkl/doomgeneric.wasm` + `freedoom1.wad`)** at **1,359–1,628 FPS** (836/836 funcs W^X JIT), **SQLite 3.55.0** (1,451/1,451 funcs W^X JIT in 8.2 ms), **WebAssembly Core Spec 14,499/14,518 (99.87%)**, **TC39 Test262 173/200 (86.5%, `0` crashes)**, unmodified **React 18.3.1 / Preact 10.24.3 / htmx 2.0.4**, and canonical **W3C Acid1 & Acid2 (`0` red pixels)**.
   - **Post-Quantum Hybrid TLS 1.3 (`X25519MLKEM768`, FIPS 203 `0x11EC`) + QUIC v1 / HTTP/3 + HTTP/2 + Fail-Closed X.509 + RFC 7932 Brotli (`br`) + WOFF2 + Stock Playwright `connectOverCDP()` + Stdio MCP Server (`--mcp`).**
 
-![Assemblium v0.9.0 Live Demo](demo/assemblium-demo.gif)
+![Assemblium v0.9.1 Live Demo](demo/assemblium-demo.gif)
 
 ---
 
@@ -37,9 +37,9 @@ irm https://raw.githubusercontent.com/abedelez/assemblium/main/scripts/install.p
 
 | Platform | Binary Format | Dependencies | Build Command |
 |---|---|---|---|
-| **Linux x86-64** | Static ELF (`789.6 KB` / `808,520 B`) | **0 shared libraries** (raw syscalls only; `FROM scratch` Docker `436.6 KB` compressed) | `make assemblium` |
-| **Windows x86-64** | Native PE (`791.5 KB` / `810,496 B`) | Windows OS DLLs only (`kernel32`, `ws2_32`, `user32`, `gdi32`, `bcrypt`, `crypt32`, `winmm` — **0 `msvcrt`/`ucrt`**) | `make windows` |
-| **macOS x86-64 (Intel & Apple Silicon via Rosetta 2)** | Ad-hoc signed Mach-O (`870.1 KB` / `890,976 B`) | Apple system frameworks only (`libSystem`, `libobjc`, `AppKit`, `CoreGraphics`, `Foundation`, `AudioToolbox`) | `make macos` |
+| **Linux x86-64** | Static ELF (`797.9 KB` / `817,096 B`) | **0 shared libraries** (raw syscalls only; `FROM scratch` Docker `< 1.00 MB`) | `make assemblium` |
+| **Windows x86-64** | Native PE (`< 1.00 MB`, verified on `windows-latest`) | Windows OS DLLs only (`kernel32`, `ws2_32`, `user32`, `gdi32`, `bcrypt`, `crypt32`, `winmm` — **0 `msvcrt`/`ucrt`**) | `make windows` |
+| **macOS x86-64 (Intel & Apple Silicon via Rosetta 2)** | Ad-hoc signed Mach-O (`< 1.00 MB`, verified on `macos-15`) | Apple system frameworks only (`libSystem`, `libobjc`, `AppKit`, `CoreGraphics`, `Foundation`, `AudioToolbox`) | `make macos` |
 
 ---
 
@@ -47,7 +47,7 @@ irm https://raw.githubusercontent.com/abedelez/assemblium/main/scripts/install.p
 
 Every unmodified third-party proof artifact is verified by exact SHA-256 hash (`scripts/fetch_third_party.sh`, `tests/test_frameworks.py`, `tests/test_wasm_real.py`, `tests/run_all.py`). External `.wasm` / `.wad` / npm bundles live strictly inside gitignored `build/third_party/` — zero C code or copyrighted WADs are linked into `./assemblium` or committed to git.
 
-| Artifact | Upstream Source | Exact SHA-256 | Verified Result in Assemblium v0.9.0 |
+| Artifact | Upstream Source | Exact SHA-256 | Verified Result in Assemblium v0.9.1 |
 |---|---|---|---|
 | **W3C Acid1** | `w3.org/Style/CSS/Test/CSS1/current/test5526c.htm` | `6dcacbb4314074283548010682dcb632abe459852f38f18c41abc8a33d321097` | Visual & layout pass (`acid1_real.png`) |
 | **W3C Acid2** | `webstandards.org/files/acid2/test.html` | `ccffefa07119107ccd77271292c0d23d67b9753402b1176f6f620b0e61840a17` | Iconic yellow smiley face, **`0` red pixels** (`acid2_real.png`) |
@@ -77,29 +77,29 @@ $ readelf -d ./assemblium
 
 There is no dynamic section in this file.
 $ wc -c ./assemblium
-808520 ./assemblium
+817096 ./assemblium
 ```
 
 | Engine | Language / Runtime | Binary / Image Size | Shared Libs | Cold Launch (p50) | 12k-Row Extract | Peak RSS (Real Pages) | Source |
 |---|---|---:|---:|---:|---:|---:|---|
-| **Assemblium v0.9.0** | **100% Pure x86-64 NASM ASM** | **789.6 KB** (static ELF & `FROM scratch`) | **0** | **0.061 ms** | **12.73 ms** (`108,010` nodes) | **6.1–13.2 MB** (Example 6.1 MB · Google 8.2 MB · Wiki 13.2 MB) | **Measured live (this host)** |
+| **Assemblium v0.9.1** | **100% Pure x86-64 NASM ASM** | **797.9 KB** (static ELF & `FROM scratch`) | **0** | **0.057 ms** | **12.73 ms** (`108,010` nodes) | **6.5–13.5 MB** (Example 6.5 MB · Google 8.5 MB · Wiki 13.5 MB) | **Measured live (this host)** |
 | Chromium (Blink + V8) | C++ / Rust | ~250–350 MB (~1.2 GB container) | ~60+ `.so` | 16.7 ms (live `--version`) | ~150–400 ms | ~150–450 MB | Live (`--version`) + Cited |
 | Lightpanda (Headless) | Zig + V8 | ~70–90 MB | glibc/sys | ~15–40 ms | ~20–45 ms | ~25–60 MB | Cited upstream reference |
 | Obscura / Servo-class | Rust / C++ | ~40–120 MB | glibc/sys | ~40–120 ms | ~40–100 ms | ~50–150 MB | Cited reference range |
 | Blood Browser (Minimal) | C / minimal | ~1–15 MB | libc/TLS | ~5–25 ms | n/a | ~10–30 MB | Cited reference range |
 
-### Additional Verified v0.9.0 Measurements
+### Additional Verified v0.9.1 Measurements
 | Metric | Measured Result |
 |---|---|
-| **Total pure-ASM source (all 3 OSes)** | **238,449 lines** of x86-64 NASM Intel-syntax assembly across **75 `.asm`/`.inc` files** (**51 shared core modules**, 8 Linux, 6 Windows x64, 6 macOS x64) |
-| **1280×800 headless `--screenshot` (TrueType AA)** | **5.67 ms p50** (124.5 KB PNG, zero X11/libpng/FreeType) |
-| **Pure-ASM JS Interpreter vs W^X x86-64 JS JIT (`--js-bench`)** | **23,993 µs → 75 µs (`319×–335×` speedup, bit-identical `1002505`)** |
+| **Total pure-ASM source (all 3 OSes)** | **241,081 lines** of x86-64 NASM Intel-syntax assembly across **75 `.asm`/`.inc` files** (**51 shared core modules**, 8 Linux, 6 Windows x64, 6 macOS x64) |
+| **1280×800 headless `--screenshot` (TrueType AA)** | **5.11 ms p50** (124.5 KB PNG, zero X11/libpng/FreeType) |
+| **Pure-ASM JS Interpreter vs W^X x86-64 JS JIT (`--js-bench`)** | **25,475 µs → 71 µs (`358×` speedup, bit-identical `1002505`)** |
 | **WebGPU WGSL → 8-Wide AVX2/FMA3 W^X JIT (`tests/test_webgpu.py`)** | `COMPUTE1_MAX_ERR = 0.0`, live `vfmadd231ps` (96) / `vmulps` (148) / `vsqrtps` (24) / `vblendvps` (72), **`0` RWX** |
 | **H.264/AVC Baseline MP4 (`tests/test_video_mp4.py`)** | **44.92 dB min I-frame / 44.98–46.24 dB P-frame PSNR** against `ffmpeg libx264` + synced PCM audio |
 | **Chrome MV3 `declarativeNetRequest` (`tests/test_extensions.py`)** | **`0.047–0.120 µs/req`** (12 rules) · **`0.452–1.296 µs/req`** (512 rules) — intercepted before socket open |
 | **2-Process WebRTC Video Call (`tests/test_webrtc_video.py`)** | **34.05–34.67 dB PSNR** across 5×320×240 VP8 frames over DTLS-SRTP AES-128-GCM; tampered SRTP packet REJECTED |
 | **Native PDF 1.4–1.7 Viewer (`tests/test_pdf_view.py`)** | Classic `xref`, PDF 1.5+ `/XRef` streams + PNG Up predictor, damaged-xref fallback, FlateDecode + DCTDecode JPEG |
-| **Adversarial Fuzzing (`tests/fuzz/run_fuzz.py`)** | **160,000 inputs across 25 subsystems in 4.15 s · `0` faults · `0` hangs · `0` RWX (`rwxp`) mappings** |
+| **Adversarial Fuzzing (`tests/fuzz/run_fuzz.py`)** | **160,000 inputs across 25 subsystems in 3.19 s · `0` faults · `0` hangs · `0` RWX (`rwxp`) mappings** |
 | **Live JS-Heavy Websites / SPAs (`tests/test_live_spas.py`)** | **6/6 PASS** (`react.dev`, `preactjs.com`, `vuejs.org`, `svelte.dev`, `github.com/torvalds/linux`, `htmx.org`) — live PQ TLS 1.3 + `h2`/`h3` + `br` |
 | **Stock Playwright `connectOverCDP()` (`tests/test_playwright.py`)** | Unmodified `playwright-core`: `goto`, `title`, `evaluate('21 * 2') == 42`, `screenshot` PNG |
 
@@ -134,10 +134,10 @@ $ wc -c ./assemblium
 ![Native PDF Viewer rendering multi-page PDF with JPEG XObject and Bezier paths](demo/screenshots/pdf_viewer.png)
 ![Live 2-Process WebRTC Video Call over DTLS-SRTP](demo/screenshots/webrtc_video_call.png)
 
-### Real Unmodified DOOM (`ozkl/doomgeneric.wasm` + `freedoom1.wad`), Canonical W3C Acid2 (`0` Red Pixels) & `assemblium://about` v0.9.0
+### Real Unmodified DOOM (`ozkl/doomgeneric.wasm` + `freedoom1.wad`), Canonical W3C Acid2 (`0` Red Pixels) & `assemblium://about` v0.9.1
 ![Real Unmodified DOOM on W^X WASM JIT with F12 Disassembler](demo/screenshots/doom_real_wasm.png)
 ![Canonical Unmodified W3C Acid2](demo/screenshots/acid2_real.png)
-![assemblium://about v0.9.0](demo/screenshots/about_gui.png)
+![assemblium://about v0.9.1](demo/screenshots/about_gui.png)
 
 ---
 
@@ -188,7 +188,7 @@ Drop this into your **Claude Code**, **Cursor**, or **Codex** `mcpServers` confi
 
 ---
 
-## Honest Scope & Explicit Limitations (v0.9.0)
+## Honest Scope & Explicit Limitations (v0.9.1)
 
 Assemblium is an experimental pure-assembly browser engine — **not** a full Blink/Gecko/V8 replacement for arbitrary complex web applications.
 
@@ -203,7 +203,7 @@ Assemblium is an experimental pure-assembly browser engine — **not** a full Bl
 ## Build, Verification, Fuzzing & Release Packaging
 
 ```bash
-make                                  # Linux x64: builds stripped ./assemblium (789.6 KB) and ./assemblium-debug
+make                                  # Linux x64: builds stripped ./assemblium (797.9 KB) and ./assemblium-debug
 make windows                          # Windows x64: builds pure NASM assemblium.exe (< 1.00 MB, lld-link /nodefaultlib)
 make macos                            # macOS x64 (Rosetta 2): builds & ad-hoc signs assemblium-macos-x64 (< 1.00 MB)
 make verify                           # Verifies ELF size (< 1.00 MB), ldd, and readelf -d
@@ -212,14 +212,14 @@ make test                             # Runs all 31 automated test suites
 python3 tests/test_native_smoke.py --bin ./assemblium   # Cross-OS native smoke suite (Linux / Windows / macOS)
 python3 tests/fuzz/run_fuzz.py        # Runs 160,000-input adversarial fuzz suite across all 25 subsystems (PROT_NONE guard pages, 0 faults, 0 RWX)
 bash scripts/bench_compare.sh         # Reproducible live benchmark & engine comparison table
-make release                          # Packages build/release/assemblium-v0.9.0-linux-x86_64.tar.gz + SHA256SUMS
+make release                          # Packages build/release/assemblium-v0.9.1-linux-x86_64.tar.gz + SHA256SUMS
 ```
 
-### `FROM scratch` Docker Image (`789.6 KB`)
+### `FROM scratch` Docker Image (`797.9 KB`)
 ```bash
-docker build -t assemblium:v0.9.0 .
+docker build -t assemblium:v0.9.1 .
 docker run --rm -v /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro \
-  assemblium:v0.9.0 --headless --markdown https://example.com/
+  assemblium:v0.9.1 --headless --markdown https://example.com/
 ```
 
 ---

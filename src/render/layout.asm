@@ -7,7 +7,7 @@ extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero
 extern str_eq_ci, str_casecmp, str_eq, u64_to_dec, dec_to_i64
 extern fb_clear, fb_fill_rect, fb_fill_rect_clipped, fb_draw_rect_outline
 extern fb_fill_rounded_rect, fb_fill_rounded_rect_r, fb_draw_hline, fb_draw_text
-extern fb_blit_image_scaled, fb_blit_image_tiled, fb_measure_text
+extern fb_blit_image_scaled, fb_blit_image_tiled, fb_blit_alpha_mask, fb_measure_text
 extern fb_set_clip, fb_clear_clip
 extern fb_fill_linear_gradient, fb_fill_radial_gradient, fb_draw_box_shadow
 extern fb_draw_text_styled, fb_measure_text_styled
@@ -20,6 +20,7 @@ extern data_uri_decode, png_decode, gif_decode, inflate_zlib, svg_decode_xml
 
 %define LFLAG_FIXED         0x40
 %define LFLAG_STICKY        0x80
+%define LFLAG_SHADOW_INSET  0x00010000      ; LKIND_BOX_SHADOW: CSS inset shadow flag
 %define LFLAG_DEFER_C       0x00040000      ; temporary: deferred center align inside auto-width STF box
 %define LFLAG_DEFER_R       0x00080000      ; temporary: deferred right align inside auto-width STF box
 %define LFLAG_FLOAT_FG      0x00100000      ; CSS2.1 Appendix E Step 5 float layer
@@ -36,6 +37,7 @@ extern data_uri_decode, png_decode, gif_decode, inflate_zlib, svg_decode_xml
 %define LKIND_BOX_SHADOW    12              ; box-shadow (FG=col, PTR_lo=sx, PTR_hi=sy, LEN=blur, BG=spread)
 %define LKIND_CLIP_PUSH     13              ; push overflow clip rect (X, Y, W, H in doc coords)
 %define LKIND_CLIP_POP      14              ; pop overflow clip rect
+%define LKIND_MASK_IMAGE    15              ; CSS mask-image alpha-tinted icon (FG=tint_argb, LEN=img_idx)
 %define COL_FIND_MATCH      0xFFFFEB3B
 %define COL_FIND_ACTIVE     0xFFFF9800
 
@@ -46,7 +48,8 @@ extern data_uri_decode, png_decode, gif_decode, inflate_zlib, svg_decode_xml
 %define TSTYLE_UPPERCASE    0x08
 %define TSTYLE_UNDERLINE    0x10
 %define TSTYLE_STRIKE       0x20
-%define LCTX_TS_NOWRAP      0x40            ; internal LCTX_TSTYLE flag: white-space: nowrap
+%define TSTYLE_SERIF        0x40
+%define LCTX_TS_NOWRAP      0x80            ; internal LCTX_TSTYLE flag: white-space: nowrap
 
 ; Note: CE_* and CEEF_* (CE_SIZE = 320) are defined in include/abi.inc!
 
@@ -76,6 +79,11 @@ extern data_uri_decode, png_decode, gif_decode, inflate_zlib, svg_decode_xml
 %define CEPM_FS_SET         0x00400000
 %define CEPM_LEFT_PCT       0x00800000
 %define CEPM_TOP_PCT        0x01000000
+%define CEPM_SHADOW_INSET   0x02000000
+%define CEPM_HAS_MASK       0x04000000
+%define CEPM_SERIF          0x08000000
+%define CEPM_BASIS_ZERO     0x10000000
+%define CEPM_ROTATED        0x20000000
 
 section .bss
 align 8
@@ -601,7 +609,7 @@ lay_get_text_params:
     or ecx, LFLAG_MONO
 .f_extra:
     mov r8d, [rbx + LCTX_TSTYLE]
-    and r8d, (TSTYLE_ITALIC | TSTYLE_UPPERCASE | TSTYLE_STRIKE)
+    and r8d, (TSTYLE_ITALIC | TSTYLE_UPPERCASE | TSTYLE_STRIKE | TSTYLE_SERIF)
     or edx, r8d
     ret
 
@@ -686,6 +694,19 @@ lay_emit_text_slice:
     mov dword [rax + LITEM_KIND], LKIND_TEXT
     mov esi, [rbx + LCTX_CUR_X]
     mov edx, [rbx + LCTX_CUR_Y]
+    ; CSS2.1 §10.8.1 half-leading: vertically center text inside explicit tall CSS line-height!
+    mov ecx, [rbx + LCTX_LINE_MIN_H]
+    test ecx, ecx
+    jle .ets_no_lead
+    mov edi, [rsp + 0]          ; px_size
+    lea ecx, [edi + 4]
+    cmp r8d, ecx
+    jle .ets_no_lead
+    mov ecx, r8d
+    sub ecx, edi
+    sar ecx, 1                  ; half_lead = (line_h - px_size) / 2
+    add edx, ecx
+.ets_no_lead:
     mov [rax + LITEM_X], esi
     mov [rax + LITEM_Y], edx
     mov [rax + LITEM_W], r15d
@@ -1268,6 +1289,15 @@ lay_node_should_skip:
     jle .skip
     cmp dword [rdx + CE_TY], -500
     jle .skip
+    ; Offscreen-anchored rotated corner ribbons (e.g. top:-64px; right:-64px; transform:rotate(45deg))
+    test dword [rdx + CE_POS_MASK], CEPM_ROTATED
+    jz .chk_attrs
+    cmp dword [rdx + CE_TOP], -16
+    jg .chk_attrs
+    cmp dword [rdx + CE_RIGHT], -16
+    jle .skip
+    cmp dword [rdx + CE_LEFT], -16
+    jle .skip
 
 .chk_attrs:
     ; Closed <dialog> without open attribute -> skip!
@@ -1543,6 +1573,17 @@ lay_measure_intrinsic_w:
     xor eax, eax
     cmp dword [rsp + 8], 0
     jne .chk_ce_w
+    ; CSS Flexbox §9.2: flex-basis: 0px / 0% (CEPM_BASIS_ZERO) overrides width: 100%!
+    test dword [r13 + CE_POS_MASK], CEPM_BASIS_ZERO
+    jz .chk_fb_nz
+    mov eax, [r13 + CE_MIN_W]
+    cmp eax, 1
+    jge .fbz_ret
+    mov eax, 1
+.fbz_ret:
+    mov edx, eax
+    jmp .ret_pop
+.chk_fb_nz:
     mov eax, [r13 + CE_FLEX_BASIS]
     test eax, eax
     jnz .resolve_expl_w
@@ -1694,6 +1735,32 @@ lay_measure_intrinsic_w:
     jg .limg_fin
     mov r15d, eax
 .limg_fin:
+    ; Honor CSS explicit height with width:auto (e.g. aspect-ratio SVG height: 54px; width: auto!)
+    test r13, r13
+    jz .limg_fin2
+    cmp dword [r13 + CE_WIDTH], 0
+    jne .limg_fin2
+    mov ecx, [r13 + CE_HEIGHT]
+    test ecx, ecx
+    jle .limg_fin2
+    mov eax, [r12 + NODE_IMG_INDEX]
+    test eax, eax
+    js .limg_fin2
+    mov rdx, [rbx + LCTX_IMAGES]
+    test rdx, rdx
+    jz .limg_fin2
+    imul rax, IMG_SIZE
+    mov edi, [rdx + rax + IMG_HEIGHT]
+    test edi, edi
+    jle .limg_fin2
+    mov eax, [rdx + rax + IMG_WIDTH]
+    imul eax, ecx
+    xor edx, edx
+    div edi
+    cmp eax, 1
+    jl .limg_fin2
+    mov r15d, eax
+.limg_fin2:
     test r15d, r15d
     jg .limg_ok
     cmp r14d, TAG_SVG
@@ -1887,6 +1954,18 @@ lay_measure_intrinsic_w:
     jz .cm_nw
     or dword [rbx + LCTX_TSTYLE], TSTYLE_UPPERCASE
 .cm_nw:
+    test dword [r13 + CE_POS_MASK], CEPM_SERIF
+    jz .cm_clr_serif
+    or dword [rbx + LCTX_TSTYLE], TSTYLE_SERIF
+    cmp dword [r13 + CE_FONT_SIZE], 36
+    jl .cm_nw2
+    cmp dword [r13 + CE_FONT_WEIGHT], 500
+    jl .cm_nw2
+    mov dword [rbx + LCTX_BOLD], 1
+    jmp .cm_nw2
+.cm_clr_serif:
+    and dword [rbx + LCTX_TSTYLE], ~TSTYLE_SERIF
+.cm_nw2:
     test byte [r13 + CE_EXTRA_FLAGS], CEEF_NOWRAP
     jnz .cm_set_nw
     test dword [r13 + CE_POS_MASK], CEPM_WS_NOWRAP
@@ -4025,6 +4104,55 @@ lay_layout_flex:
 
     ; --- Apply per-item align-self / align-items (start/center/end/stretch) ---
 .apply_align:
+    ; CSS Flexbox §9.4: single-row flex container with explicit height/min-height aligns items within that height!
+    cmp dword [rbp - 80], 0
+    jne .al_go
+    mov eax, [rbp - 84]
+    cmp eax, [rbp - 64]
+    jne .al_go
+    mov edi, [rbp - 112]
+    call css_get_ext
+    test rax, rax
+    jz .al_go
+    mov ecx, [rax + CE_HEIGHT]
+    cmp ecx, 0
+    jg .al_ch_h
+    jl .al_ch_pct
+    mov ecx, [rax + CE_MIN_H]
+    cmp ecx, 0
+    jle .al_go
+    jmp .al_ch_h
+.al_ch_pct:
+    ; Resolve percentage height (e.g. height: 100%) against active LCTX_CB_H!
+    mov edx, [rbx + LCTX_CB_H]
+    test edx, edx
+    jle .al_go
+    neg ecx
+    push rax
+    mov eax, ecx
+    imul eax, edx
+    xor edx, edx
+    mov ecx, 10000
+    div ecx
+    mov ecx, eax
+    pop rax
+    test ecx, ecx
+    jle .al_go
+.al_ch_h:
+    cmp ecx, 2048
+    jg .al_go
+    mov r8, [rbp - 40]          ; container_node_ptr
+    test dword [r8 + NODE_FLAGS], NFLAG_BOX_BORDER
+    jz .al_ch_cmp
+    sub ecx, [r8 + NODE_STYLE_P_TOP]
+    sub ecx, [r8 + NODE_STYLE_P_BOT]
+    sub ecx, [rax + CE_BT_W]
+    sub ecx, [rax + CE_BB_W]
+.al_ch_cmp:
+    cmp ecx, [rbp - 92]
+    jle .al_go
+    mov [rbp - 92], ecx
+.al_go:
     xor r12d, r12d              ; k = 0
 .al_loop:
     cmp r12d, [rbp - 96]
@@ -4466,6 +4594,376 @@ lay_layout_grid:
     mov dword [rbp - 68], 0     ; max_row_h = 0
     mov dword [rbp - 72], 0     ; cur_col = 0
 
+    ; Check if any child has an explicit multi-row grid-area span (row_start > 0 && row_span >= 2)
+    xor r12d, r12d
+    xor r13d, r13d              ; has_mrow = 0
+.g_chk_mrow:
+    cmp r12d, [rbp - 48]
+    jge .g_mrow_dec
+    lea rax, [rbp - 352]
+    mov edi, [rax + r12 * 4]
+    call css_get_ext
+    test rax, rax
+    jz .g_cm_n
+    mov ecx, [rax + CE_GRID_ROW_SPAN]
+    mov edx, ecx
+    shr edx, 16
+    test edx, edx
+    jz .g_cm_n
+    and ecx, 0xFFFF
+    cmp ecx, 2
+    jl .g_cm_n
+    mov r13d, 1
+.g_cm_n:
+    inc r12d
+    jmp .g_chk_mrow
+
+.g_mrow_dec:
+    test r13d, r13d
+    jz .g_single_pass
+
+    ; --- CSS Grid Level 1 Multi-Row Area Layout (2-pass: single-row tracks, then multi-row spanners) ---
+    sub rsp, 160                ; [rsp+0..63]=row_y[16], [rsp+64..127]=row_h[16], [rsp+128]=cur_y, [rsp+132]=max_bot, [rsp+136]=start_y, [rsp+140]=pass_r
+    mov eax, [rbp - 64]
+    mov [rsp + 128], eax        ; cur_y
+    mov [rsp + 132], eax        ; max_bot
+    mov [rsp + 136], eax        ; start_y
+    xor ecx, ecx
+.gmr_init:
+    cmp ecx, 16
+    jge .gmr_pass1
+    mov dword [rsp + rcx * 4], -1
+    mov dword [rsp + 64 + rcx * 4], 0
+    inc ecx
+    jmp .gmr_init
+
+.gmr_pass1:
+    ; Pass 1: place single-row items grouped by explicit row_idx r = 0..15
+    mov dword [rsp + 140], 0    ; r = 0
+.gmr_rloop:
+    mov r14d, [rsp + 140]       ; r
+    cmp r14d, 16
+    jge .gmr_pass1_auto
+    mov eax, [rsp + 128]        ; cur_y
+    mov [rsp + r14 * 4], eax    ; row_y[r] = cur_y
+    xor r12d, r12d              ; k = 0
+    xor r15d, r15d              ; row_has_item = 0
+.gmr_p1_k:
+    cmp r12d, [rbp - 48]
+    jge .gmr_r_done
+    lea rax, [rbp - 352]
+    mov r13d, [rax + r12 * 4]
+    mov edi, r13d
+    call css_get_ext
+    test rax, rax
+    jz .gmr_p1_kn
+    mov ecx, [rax + CE_GRID_ROW_SPAN]
+    mov edx, ecx
+    shr edx, 16                 ; first_row + 1
+    test edx, edx
+    jz .gmr_p1_kn
+    dec edx                     ; first_row (0-based)
+    cmp edx, r14d
+    jne .gmr_p1_kn
+    and ecx, 0xFFFF             ; row_span
+    cmp ecx, 2
+    jge .gmr_p1_kn              ; defer multi-row spanners to Pass 2!
+
+    ; Compute column range from CE_GRID_COL_SPAN
+    mov ecx, [rax + CE_GRID_COL_SPAN]
+    mov esi, ecx
+    shr esi, 16                 ; col_start + 1
+    and ecx, 0xFFFF             ; span
+    cmp ecx, 1
+    jge .gmr1_sp_ok
+    mov ecx, 1
+.gmr1_sp_ok:
+    cmp ecx, [rbp - 40]
+    jle .gmr1_sp_c
+    mov ecx, [rbp - 40]
+.gmr1_sp_c:
+    test esi, esi
+    jz .gmr1_c0
+    dec esi
+    cmp esi, [rbp - 40]
+    jl .gmr1_col_ok
+    mov esi, [rbp - 40]
+    dec esi
+    jmp .gmr1_col_ok
+.gmr1_c0:
+    xor esi, esi
+.gmr1_col_ok:
+    ; Compute [cell_x (eax), cell_r (edx)] for (col=esi, span=ecx)
+    cmp dword [rbp - 92], 0
+    jle .gmr1_eq
+    test esi, esi
+    jnz .gmr1_c1
+    mov eax, [rbp - 52]
+    mov edx, [rbp - 92]
+    lea edi, [ecx - 1]
+    test edi, edi
+    jle .gmr1_c0r
+    mov r8d, [rbp - 60]
+    add r8d, [rbp - 44]
+    imul r8d, edi
+    add edx, r8d
+.gmr1_c0r:
+    add edx, eax
+    jmp .gmr1_snap
+.gmr1_c1:
+    mov eax, [rbp - 52]
+    add eax, [rbp - 92]
+    add eax, [rbp - 44]
+    lea edi, [esi - 1]
+    mov r8d, [rbp - 60]
+    add r8d, [rbp - 44]
+    imul edi, r8d
+    add eax, edi
+    mov edx, [rbp - 60]
+    imul edx, ecx
+    lea edi, [ecx - 1]
+    imul edi, [rbp - 44]
+    add edx, edi
+    add edx, eax
+    jmp .gmr1_snap
+.gmr1_eq:
+    mov eax, [rbp - 60]
+    add eax, [rbp - 44]
+    imul eax, esi
+    add eax, [rbp - 52]
+    mov edx, [rbp - 60]
+    imul edx, ecx
+    lea edi, [ecx - 1]
+    imul edi, [rbp - 44]
+    add edx, edi
+    add edx, eax
+.gmr1_snap:
+    lea edi, [esi + ecx]
+    cmp edi, [rbp - 40]
+    jl .gmr1_walk
+    mov edx, [rbp - 56]
+.gmr1_walk:
+    mov [rbx + LCTX_LEFT_X], eax
+    mov [rbx + LCTX_RIGHT_X], edx
+    mov [rbx + LCTX_CUR_X], eax
+    mov [rbx + LCTX_LINE_MAX_X], eax
+    mov eax, [rsp + 128]        ; cur_y
+    mov [rbx + LCTX_CUR_Y], eax
+    mov dword [rbx + LCTX_LINE_H], 0
+    mov r10, [rbx + LCTX_LAY]
+    mov eax, [r10 + LAY_ITEM_COUNT]
+    mov [rbx + LCTX_LINE_START_I], eax
+    mov eax, [r10 + LAY_HIT_COUNT]
+    mov [rbx + LCTX_LINE_START_H], eax
+
+    mov edi, r13d
+    call lay_walk_node
+    xor edi, edi
+    call lay_flush_line
+
+    mov r15d, 1
+    mov eax, [rbx + LCTX_CUR_Y]
+    cmp eax, [rsp + 132]
+    jle .gmr1_rh
+    mov [rsp + 132], eax        ; max_bot
+.gmr1_rh:
+    sub eax, [rsp + 128]
+    cmp eax, [rsp + 64 + r14 * 4]
+    jle .gmr_p1_kn
+    mov [rsp + 64 + r14 * 4], eax
+.gmr_p1_kn:
+    inc r12d
+    jmp .gmr_p1_k
+
+.gmr_r_done:
+    test r15d, r15d
+    jz .gmr_r_next
+    mov eax, [rsp + 128]
+    add eax, [rsp + 64 + r14 * 4]
+    add eax, [rbp - 76]         ; + row_gap
+    mov [rsp + 128], eax
+    cmp eax, [rsp + 132]
+    jle .gmr_r_next
+    mov [rsp + 132], eax
+.gmr_r_next:
+    inc dword [rsp + 140]
+    jmp .gmr_rloop
+
+.gmr_pass1_auto:
+    ; Place any children without explicit grid-area row below single-row tracks
+    xor r12d, r12d
+.gmr_auto_k:
+    cmp r12d, [rbp - 48]
+    jge .gmr_pass2
+    lea rax, [rbp - 352]
+    mov r13d, [rax + r12 * 4]
+    mov edi, r13d
+    call css_get_ext
+    test rax, rax
+    jz .gmr_auto_do
+    mov ecx, [rax + CE_GRID_ROW_SPAN]
+    shr ecx, 16
+    test ecx, ecx
+    jnz .gmr_auto_kn
+.gmr_auto_do:
+    mov eax, [rbp - 52]
+    mov [rbx + LCTX_LEFT_X], eax
+    mov [rbx + LCTX_CUR_X], eax
+    mov [rbx + LCTX_LINE_MAX_X], eax
+    mov eax, [rbp - 56]
+    mov [rbx + LCTX_RIGHT_X], eax
+    mov eax, [rsp + 128]
+    mov [rbx + LCTX_CUR_Y], eax
+    mov dword [rbx + LCTX_LINE_H], 0
+    mov edi, r13d
+    call lay_walk_node
+    xor edi, edi
+    call lay_flush_line
+    mov eax, [rbx + LCTX_CUR_Y]
+    add eax, [rbp - 76]
+    mov [rsp + 128], eax
+    cmp eax, [rsp + 132]
+    jle .gmr_auto_kn
+    mov [rsp + 132], eax
+.gmr_auto_kn:
+    inc r12d
+    jmp .gmr_auto_k
+
+.gmr_pass2:
+    ; Pass 2: place all multi-row spanning items (row_span >= 2) at row_y[first_row]!
+    xor r12d, r12d
+.gmr_p2_k:
+    cmp r12d, [rbp - 48]
+    jge .gmr_done
+    lea rax, [rbp - 352]
+    mov r13d, [rax + r12 * 4]
+    mov edi, r13d
+    call css_get_ext
+    test rax, rax
+    jz .gmr_p2_kn
+    mov ecx, [rax + CE_GRID_ROW_SPAN]
+    mov r14d, ecx
+    shr r14d, 16
+    test r14d, r14d
+    jz .gmr_p2_kn
+    and ecx, 0xFFFF
+    cmp ecx, 2
+    jl .gmr_p2_kn
+    dec r14d                    ; first_row (0..15)
+    cmp r14d, 15
+    jle .gmr2_rf_ok
+    mov r14d, 15
+.gmr2_rf_ok:
+    mov r15d, [rsp + r14 * 4]   ; start_y = row_y[first_row]
+    cmp r15d, 0
+    jge .gmr2_y_ok
+    mov r15d, [rsp + 136]
+.gmr2_y_ok:
+    ; Compute column range from CE_GRID_COL_SPAN
+    mov ecx, [rax + CE_GRID_COL_SPAN]
+    mov esi, ecx
+    shr esi, 16
+    and ecx, 0xFFFF
+    cmp ecx, 1
+    jge .gmr2_sp_ok
+    mov ecx, 1
+.gmr2_sp_ok:
+    cmp ecx, [rbp - 40]
+    jle .gmr2_sp_c
+    mov ecx, [rbp - 40]
+.gmr2_sp_c:
+    test esi, esi
+    jz .gmr2_c0
+    dec esi
+    cmp esi, [rbp - 40]
+    jl .gmr2_col_ok
+    mov esi, [rbp - 40]
+    dec esi
+    jmp .gmr2_col_ok
+.gmr2_c0:
+    xor esi, esi
+.gmr2_col_ok:
+    cmp dword [rbp - 92], 0
+    jle .gmr2_eq
+    test esi, esi
+    jnz .gmr2_c1
+    mov eax, [rbp - 52]
+    mov edx, [rbp - 92]
+    lea edi, [ecx - 1]
+    test edi, edi
+    jle .gmr2_c0r
+    mov r8d, [rbp - 60]
+    add r8d, [rbp - 44]
+    imul r8d, edi
+    add edx, r8d
+.gmr2_c0r:
+    add edx, eax
+    jmp .gmr2_snap
+.gmr2_c1:
+    mov eax, [rbp - 52]
+    add eax, [rbp - 92]
+    add eax, [rbp - 44]
+    lea edi, [esi - 1]
+    mov r8d, [rbp - 60]
+    add r8d, [rbp - 44]
+    imul edi, r8d
+    add eax, edi
+    mov edx, [rbp - 60]
+    imul edx, ecx
+    lea edi, [ecx - 1]
+    imul edi, [rbp - 44]
+    add edx, edi
+    add edx, eax
+    jmp .gmr2_snap
+.gmr2_eq:
+    mov eax, [rbp - 60]
+    add eax, [rbp - 44]
+    imul eax, esi
+    add eax, [rbp - 52]
+    mov edx, [rbp - 60]
+    imul edx, ecx
+    lea edi, [ecx - 1]
+    imul edi, [rbp - 44]
+    add edx, edi
+    add edx, eax
+.gmr2_snap:
+    lea edi, [esi + ecx]
+    cmp edi, [rbp - 40]
+    jl .gmr2_walk
+    mov edx, [rbp - 56]
+.gmr2_walk:
+    mov [rbx + LCTX_LEFT_X], eax
+    mov [rbx + LCTX_RIGHT_X], edx
+    mov [rbx + LCTX_CUR_X], eax
+    mov [rbx + LCTX_LINE_MAX_X], eax
+    mov [rbx + LCTX_CUR_Y], r15d
+    mov dword [rbx + LCTX_LINE_H], 0
+    mov r10, [rbx + LCTX_LAY]
+    mov eax, [r10 + LAY_ITEM_COUNT]
+    mov [rbx + LCTX_LINE_START_I], eax
+    mov eax, [r10 + LAY_HIT_COUNT]
+    mov [rbx + LCTX_LINE_START_H], eax
+
+    mov edi, r13d
+    call lay_walk_node
+    xor edi, edi
+    call lay_flush_line
+
+    mov eax, [rbx + LCTX_CUR_Y]
+    cmp eax, [rsp + 132]
+    jle .gmr_p2_kn
+    mov [rsp + 132], eax
+.gmr_p2_kn:
+    inc r12d
+    jmp .gmr_p2_k
+
+.gmr_done:
+    mov eax, [rsp + 132]
+    add rsp, 160
+    mov [rbx + LCTX_CUR_Y], eax
+    jmp .g_walk_abs
+
+.g_single_pass:
     xor r12d, r12d              ; k = 0
 .gitem_loop:
     cmp r12d, [rbp - 48]
@@ -6819,6 +7317,18 @@ lay_walk_node:
     mov r8, [rsp + 144]
     test r8, r8
     jz .st_link_pre
+    test dword [r8 + CE_POS_MASK], CEPM_SERIF
+    jz .st_clr_serif
+    or dword [rbx + LCTX_TSTYLE], TSTYLE_SERIF
+    cmp dword [r8 + CE_FONT_SIZE], 36
+    jl .st_tdec_go
+    cmp dword [r8 + CE_FONT_WEIGHT], 500
+    jl .st_tdec_go
+    mov dword [rbx + LCTX_BOLD], 1
+    jmp .st_tdec_go
+.st_clr_serif:
+    and dword [rbx + LCTX_TSTYLE], ~TSTYLE_SERIF
+.st_tdec_go:
     mov ecx, [r8 + CE_TEXT_DEC]
     test ecx, ecx
     jz .st_link_pre
@@ -7516,6 +8026,19 @@ lay_walk_node:
     mov dword [rbx + LCTX_SCALE], 1
 .h1_wt:
     movzx eax, byte [r13 + NODE_STYLE_WEIGHT]
+    test eax, eax
+    jnz .h1_wt_set
+    mov r8, [rsp + 144]
+    test r8, r8
+    jz .h1_wt_set
+    test dword [r8 + CE_POS_MASK], CEPM_SERIF
+    jz .h1_wt_set
+    cmp dword [r8 + CE_FONT_SIZE], 36
+    jl .h1_wt_set
+    cmp dword [r8 + CE_FONT_WEIGHT], 500
+    jl .h1_wt_set
+    mov eax, 1
+.h1_wt_set:
     mov [rbx + LCTX_BOLD], eax
     mov dword [rsp + 60], 1
     jmp .gb_flt_check
@@ -8437,6 +8960,48 @@ lay_walk_node:
     mov r9d, eax
 
 .img_chk_clamp:
+    ; Honor CSS explicit CE_WIDTH / CE_HEIGHT (preserving aspect ratio when one axis is auto!)
+    mov r10, [rsp + 144]
+    test r10, r10
+    jz .img_chk_vp
+    mov ecx, [r10 + CE_WIDTH]
+    mov esi, [r10 + CE_HEIGHT]
+    test ecx, ecx
+    jg .img_css_w
+    test esi, esi
+    jle .img_chk_vp
+    ; width: auto, height: explicit -> iw = max(1, iw * CE_HEIGHT / ih), ih = CE_HEIGHT
+    mov eax, r8d
+    imul eax, esi
+    xor edx, edx
+    div r9d
+    cmp eax, 1
+    jge .img_cw_ok
+    mov eax, 1
+.img_cw_ok:
+    mov r8d, eax
+    mov r9d, esi
+    jmp .img_chk_vp
+.img_css_w:
+    test esi, esi
+    jg .img_css_both
+    ; width: explicit, height: auto -> ih = max(1, ih * CE_WIDTH / iw), iw = CE_WIDTH
+    mov eax, r9d
+    imul eax, ecx
+    xor edx, edx
+    div r8d
+    cmp eax, 1
+    jge .img_ch_ok
+    mov eax, 1
+.img_ch_ok:
+    mov r8d, ecx
+    mov r9d, eax
+    jmp .img_chk_vp
+.img_css_both:
+    mov r8d, ecx
+    mov r9d, esi
+
+.img_chk_vp:
     ; Clamp iw to available viewport width preserving aspect ratio
     mov ecx, [rbx + LCTX_RIGHT_X]
     sub ecx, [rbx + LCTX_LEFT_X]
@@ -9618,8 +10183,42 @@ lay_walk_node:
     mov [rsp + 196], edi        ; box_w
 
     ; If positioned (relative/absolute/fixed), establish containing block for abs descendants!
+    ; Even for static boxes, propagate definite CE_HEIGHT into LCTX_CB_H so height:100% chains resolve!
     test dword [r13 + NODE_FLAGS], (NFLAG_POS_REL | NFLAG_POS_ABS | NFLAG_POS_FIXED)
+    jnz .set_pos_cb
+    mov r8, [rsp + 144]
+    test r8, r8
     jz .chk_body_box
+    mov eax, [r8 + CE_HEIGHT]
+    test eax, eax
+    jz .chk_body_box
+    jg .scb_px
+    ; Percentage height on static box -> resolve against parent LCTX_CB_H ([rsp + 212])!
+    neg eax
+    mov edx, [rsp + 212]
+    test edx, edx
+    jle .chk_body_box
+    imul eax, edx
+    xor edx, edx
+    mov ecx, 10000
+    div ecx
+    test eax, eax
+    jle .chk_body_box
+.scb_px:
+    test dword [r13 + NODE_FLAGS], NFLAG_BOX_BORDER
+    jz .scb_st
+    sub eax, [r13 + NODE_STYLE_P_TOP]
+    sub eax, [r13 + NODE_STYLE_P_BOT]
+    sub eax, [r8 + CE_BT_W]
+    sub eax, [r8 + CE_BB_W]
+    test eax, eax
+    jns .scb_st
+    xor eax, eax
+.scb_st:
+    mov [rbx + LCTX_CB_H], eax
+    jmp .chk_body_box
+
+.set_pos_cb:
     mov eax, [rsp + 192]
     mov r8, [rsp + 144]
     test r8, r8
@@ -9645,7 +10244,8 @@ lay_walk_node:
     jz .cb_h_st
     mov eax, [r8 + CE_HEIGHT]
     test eax, eax
-    jns .cb_h_st
+    jg .cb_h_st
+    jz .cb_h_zero
     ; Resolve percentage height against parent CB_H ([rsp + 212]) for nested height:100% children!
     neg eax
     mov edx, [rsp + 212]
@@ -9657,7 +10257,24 @@ lay_walk_node:
     div ecx
     jmp .cb_h_st
 .cb_h_zero:
+    ; Fall back to CE_MIN_H (e.g. min-height: 32px on relative input wrappers) for top: 50% abs icons,
+    ; or preserve parent fixed-height bar CB_H (<= 128px) for static-flow height:100% chains inside pos:rel!
     xor eax, eax
+    mov r8, [rsp + 144]
+    test r8, r8
+    jz .cb_h_st
+    mov ecx, [r8 + CE_MIN_H]
+    test ecx, ecx
+    jg .cb_h_use_c
+    test dword [r13 + NODE_FLAGS], NFLAG_POS_REL
+    jz .cb_h_st
+    mov ecx, [rsp + 212]
+    test ecx, ecx
+    jle .cb_h_st
+    cmp ecx, 128
+    jg .cb_h_st
+.cb_h_use_c:
+    mov eax, ecx
 .cb_h_st:
     mov [rbx + LCTX_CB_H], eax
 
@@ -9693,6 +10310,9 @@ lay_walk_node:
     or edx, [r8 + CE_MAX_H]
     movzx esi, byte [r8 + CE_EXTRA_FLAGS]
     and esi, (CEEF_GRAD_LINEAR | CEEF_GRAD_RADIAL)
+    or edx, esi
+    mov esi, [r8 + CE_POS_MASK]
+    and esi, CEPM_HAS_MASK
     or edx, esi
 .cab_test:
     cmp dword [rsp + 336], 0
@@ -9744,12 +10364,19 @@ lay_walk_node:
     mov ecx, [r9 + CE_SHADOW_BLUR]
     mov [r8 + LITEM_LEN], ecx
     mov [r8 + LITEM_NODE_IDX], r12d
+    xor edi, edi
     movzx ecx, byte [r13 + NODE_STYLE_RADIUS]
     test ecx, ecx
-    jz .chk_real_bg
+    jz .sh_chk_inset
     shl ecx, 8
-    or ecx, LFLAG_ROUNDED
-    mov [r8 + LITEM_FLAGS], ecx
+    or edi, ecx
+    or edi, LFLAG_ROUNDED
+.sh_chk_inset:
+    test dword [r9 + CE_POS_MASK], CEPM_SHADOW_INSET
+    jz .sh_set_fl
+    or edi, LFLAG_SHADOW_INSET
+.sh_set_fl:
+    mov [r8 + LITEM_FLAGS], edi
 
 .chk_real_bg:
     ; Check CSS4 linear-gradient / radial-gradient BEFORE solid background!
@@ -9801,6 +10428,13 @@ lay_walk_node:
     jmp .chk_bg_image
 
 .chk_solid_bg:
+    ; CSS mask-image: NEVER paint an opaque solid rectangle when mask-image is active!
+    mov r9, [rsp + 144]
+    test r9, r9
+    jz .chk_solid_bg_go
+    test dword [r9 + CE_POS_MASK], CEPM_HAS_MASK
+    jnz .chk_bg_image
+.chk_solid_bg_go:
     test al, SFLAG_HAS_BG
     jz .chk_unstyled_btn_bg
     push rax
@@ -9873,10 +10507,79 @@ lay_walk_node:
     mov [r8 + LITEM_NODE_IDX], r12d
 
 .chk_bg_image:
-    ; Optional CSS background-image: url(data:...)!
+    ; Optional CSS mask-image / -webkit-mask-image (external or data:image/svg+xml)!
     mov r9, [rsp + 144]
     test r9, r9
     jz .chk_box_bdr
+    test dword [r9 + CE_POS_MASK], CEPM_HAS_MASK
+    jz .chk_bg_url
+    mov ecx, [r9 + CE_MASK_IMG_IDX]
+    test ecx, ecx
+    jg .mi_have_idx
+    ; Try inline data: URI decode (e.g. data:image/svg+xml,...)
+    cmp dword [r9 + CE_MASK_URL_LEN], 0
+    jle .chk_box_bdr
+    push rax
+    push r9
+    mov rdi, [r9 + CE_MASK_URL_PTR]
+    mov esi, [r9 + CE_MASK_URL_LEN]
+    call lay_load_data_uri_image
+    pop r9
+    mov ecx, eax
+    pop rax
+    test ecx, ecx
+    js .chk_box_bdr             ; mask failed to load -> omit solid square cleanly!
+    jmp .mi_emit
+.mi_have_idx:
+    dec ecx                     ; CE_MASK_IMG_IDX stores img_idx + 1
+.mi_emit:
+    push rax
+    push r9
+    push rcx
+    call lay_alloc_item
+    pop rcx                     ; img_idx
+    pop r9
+    mov r8, rax
+    pop rax
+    test r8, r8
+    jz .chk_box_bdr
+    mov [rsp + 188], edx        ; reuse bg_img_idx so width/height gets patched cleanly!
+    mov dword [r8 + LITEM_KIND], LKIND_MASK_IMAGE
+    ; Inset CSS mask-image by element horizontal padding (preserving ecx = img_idx!)
+    mov eax, [rbx + LCTX_RIGHT_X]
+    sub eax, [rbx + LCTX_LEFT_X]
+    mov edi, [rbx + LCTX_LEFT_X]
+    mov r10d, [r13 + NODE_STYLE_P_LEFT]
+    mov r11d, [r13 + NODE_STYLE_P_RIGHT]
+    add r11d, r10d
+    cmp eax, r11d
+    jle .mi_box_raw
+    test r11d, r11d
+    jle .mi_box_raw
+    add edi, r10d
+    sub eax, r11d
+.mi_box_raw:
+    mov [r8 + LITEM_X], edi
+    mov esi, [rbx + LCTX_CUR_Y]
+    mov [r8 + LITEM_Y], esi
+    mov [r8 + LITEM_W], eax
+    mov dword [r8 + LITEM_H], 0
+    mov [r8 + LITEM_LEN], ecx   ; img_idx
+    ; Tint color = element background-color (fallback foreground color if bg alpha==0)
+    mov edi, [r13 + NODE_STYLE_BG]
+    test edi, 0xFF000000
+    jnz .mi_tint_ok
+    mov edi, [r13 + NODE_STYLE_FG]
+    test edi, 0xFF000000
+    jnz .mi_tint_ok
+    mov edi, 0xFF202122
+.mi_tint_ok:
+    mov [r8 + LITEM_FG], edi
+    mov [r8 + LITEM_NODE_IDX], r12d
+    jmp .chk_box_bdr
+
+.chk_bg_url:
+    ; Optional CSS background-image: url(data:...)!
     cmp dword [r9 + CE_BG_URL_LEN], 0
     jle .chk_box_bdr
     push rax
@@ -10604,7 +11307,16 @@ lay_walk_node:
     js .stf_p2
     movsxd rdx, edx
     shl rdx, 6
-    mov [r10 + rdx + LITEM_W], eax
+    mov ecx, eax
+    cmp dword [r10 + rdx + LITEM_KIND], LKIND_MASK_IMAGE
+    jne .stf_bg_w
+    mov esi, [r13 + NODE_STYLE_P_LEFT]
+    add esi, [r13 + NODE_STYLE_P_RIGHT]
+    cmp ecx, esi
+    jle .stf_bg_w
+    sub ecx, esi
+.stf_bg_w:
+    mov [r10 + rdx + LITEM_W], ecx
 .stf_p2:
     mov edx, [rsp + 52]         ; border_item_idx
     test edx, edx
@@ -10899,7 +11611,28 @@ lay_walk_node:
     js .patch_bdr_sides
     movsxd rdx, edx
     shl rdx, 6
-    mov [rsi + rdx + LITEM_H], ecx
+    mov eax, ecx
+    cmp dword [rsi + rdx + LITEM_KIND], LKIND_MASK_IMAGE
+    jne .pbi_set_h
+    test eax, eax
+    jg .pbi_set_h
+    ; Empty CSS mask-image icon box with unresolved percentage height -> use square min(w, 48)!
+    mov eax, [rsi + rdx + LITEM_W]
+    cmp eax, 48
+    jle .pbi_mh_ok
+    mov eax, 48
+.pbi_mh_ok:
+    test eax, eax
+    jle .pbi_set_h
+    mov ecx, eax
+    mov [rsp + 320], ecx
+    mov edi, [rsp + 56]
+    add edi, ecx
+    cmp edi, [rbx + LCTX_CUR_Y]
+    jle .pbi_set_h
+    mov [rbx + LCTX_CUR_Y], edi
+.pbi_set_h:
+    mov [rsi + rdx + LITEM_H], eax
 .patch_bdr_sides:
     ; Patch left/right border heights & bottom border Y!
     mov edx, [rsp + 176]        ; bdr_r_idx
@@ -12143,6 +12876,8 @@ layout_paint:
     je .paint_image
     cmp eax, LKIND_BG_IMAGE
     je .paint_bg_image
+    cmp eax, LKIND_MASK_IMAGE
+    je .paint_mask_image
     cmp eax, LKIND_CANVAS
     je .paint_canvas
     cmp eax, LKIND_INPUT
@@ -12369,9 +13104,14 @@ layout_paint:
     mov [rsp + 16], rdi         ; spread
     mov [rsp + 24], r10         ; col
     mov eax, [rcx + LITEM_FLAGS]
+    mov edi, eax
     shr eax, 8
     and eax, 0xFF
-    mov [rsp + 32], rax         ; radius
+    test edi, LFLAG_SHADOW_INSET
+    jz .pbs_rad_st
+    or eax, 0x10000
+.pbs_rad_st:
+    mov [rsp + 32], rax         ; radius | (inset << 16)
     mov rdi, r12
     mov esi, [rcx + LITEM_X]
     ; edx = screen_y
@@ -12768,6 +13508,49 @@ layout_paint:
     add rsp, 56
     jmp .next_item
 
+.paint_mask_image:
+    mov eax, [rcx + LITEM_LEN]  ; img_idx
+    test eax, eax
+    js .next_item
+    cmp eax, [rbx + BS_DOC + DOC_IMAGE_COUNT]
+    jae .next_item
+    mov r10, [rbx + BS_DOC + DOC_IMAGES_PTR]
+    imul rax, rax, IMG_SIZE
+    add r10, rax
+    cmp dword [r10 + IMG_VALID], 0
+    je .next_item
+    cmp qword [r10 + IMG_PIXELS], 0
+    je .next_item
+    push rcx
+    push rdx
+    push r10
+    sub rsp, 8
+    mov eax, [rcx + LITEM_FG]   ; tint_argb
+    mov ecx, [rcx + LITEM_FLAGS]
+    call lay_blend_opacity
+    mov r11d, eax               ; final tint_argb
+    add rsp, 8
+    pop r10
+    pop rdx
+    pop rcx
+    ; fb_blit_alpha_mask(rdi=fb, rsi=x, rdx=screen_y, rcx=w, r8=h, r9=pixels,
+    ;                    [rsp+8]=src_w, [rsp+16]=src_h, [rsp+24]=tint_argb)
+    sub rsp, 32
+    mov eax, [r10 + IMG_WIDTH]
+    mov [rsp + 0], rax          ; src_w
+    mov eax, [r10 + IMG_HEIGHT]
+    mov [rsp + 8], rax          ; src_h
+    mov [rsp + 16], r11         ; tint_argb
+    mov rdi, r12                ; fb
+    mov esi, [rcx + LITEM_X]
+    ; edx = screen_y
+    mov r8d, [rcx + LITEM_H]
+    mov r9, [r10 + IMG_PIXELS]
+    mov ecx, [rcx + LITEM_W]
+    call fb_blit_alpha_mask
+    add rsp, 32
+    jmp .next_item
+
 .paint_canvas:
     push rcx                    ; [rsp+24] = LayoutItem*
     push rdx                    ; [rsp+16] = screen_y
@@ -12821,9 +13604,37 @@ layout_paint:
     mov r11d, 1                 ; inset = 1px
     mov eax, [rcx + LITEM_NODE_IDX]
     cmp eax, [rbx + BS_FOCUSED_NODE]
-    jne .pin_outer
+    jne .pin_chk_nobdr
     mov r9d, COL_INPUT_FOCUS
     mov r11d, 2                 ; 2px focus ring
+    jmp .pin_outer
+.pin_chk_nobdr:
+    ; Respect CSS border: none / border: 0 on <input> (avoids double border inside wrapper!)
+    test eax, eax
+    js .pin_outer
+    push rcx
+    push rdx
+    push r10
+    mov edi, eax
+    call css_get_ext
+    pop r10
+    pop rdx
+    pop rcx
+    test rax, rax
+    jz .pin_outer
+    mov edi, [rax + CE_BDR_STYLE_MASK]
+    test edi, 0xF0              ; explicit border-style set?
+    jz .pin_outer
+    test edi, 0x0F              ; any side solid?
+    jnz .pin_outer
+    mov edi, [rax + CE_BT_W]
+    or edi, [rax + CE_BR_W]
+    or edi, [rax + CE_BB_W]
+    or edi, [rax + CE_BL_W]
+    test edi, edi
+    jnz .pin_outer
+    xor r11d, r11d              ; border: none -> 0px inset, skip UA outer border!
+    jmp .pin_inner
 .pin_outer:
     push r10
     push r11
@@ -12838,6 +13649,7 @@ layout_paint:
     pop r11
     pop r10
 
+.pin_inner:
     ; Inner rounded fill inset by r11d (respecting CSS background color!)
     mov rcx, [rsp + 8]
     mov edx, [rsp]

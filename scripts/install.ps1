@@ -1,9 +1,9 @@
-# Assemblium v0.9.0 Windows x86-64 Installer
+# Assemblium v0.9.1 Windows x86-64 Installer
 # Usage: irm https://raw.githubusercontent.com/assemblium/assemblium/main/scripts/install.ps1 | iex
 
 $ErrorActionPreference = "Stop"
 
-$Version = "v0.9.0"
+$Version = "v0.9.1"
 $Repo = if ($env:ASSEMBLIUM_REPO) { $env:ASSEMBLIUM_REPO } else { "assemblium/assemblium" }
 $Archive = "assemblium-$Version-windows-x86_64.zip"
 $BaseUrl = "https://github.com/$Repo/releases/download/$Version"

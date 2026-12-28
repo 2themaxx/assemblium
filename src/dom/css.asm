@@ -58,6 +58,11 @@ extern str_casecmp, str_eq, str_eq_ci, str_find_substr_ci, dec_to_i64, hex_to_u6
 %define CEPM_FS_SET         0x00400000
 %define CEPM_LEFT_PCT       0x00800000
 %define CEPM_TOP_PCT        0x01000000
+%define CEPM_SHADOW_INSET   0x02000000
+%define CEPM_HAS_MASK       0x04000000
+%define CEPM_SERIF          0x08000000
+%define CEPM_BASIS_ZERO     0x10000000
+%define CEPM_ROTATED        0x20000000
 
 ; Dynamic mmap-backed CSS Custom Properties (--var: val), 4096 entries * 256 bytes = 1 MB virtual
 %define CSS_MAX_VARS        4096
@@ -117,6 +122,8 @@ alignb 8
 g_grid_areas:       resb (64 * 24)      ; (dword node_idx, dword pad, qword ptr, qword len)
 g_content_esc_pos:  resd 1
 g_content_esc_buf:  resb 4096           ; decoded UTF-8 strings for CSS content:"\xxxx" escapes
+g_mask_url_pos:     resd 1
+g_mask_url_pool:    resb 65536          ; persistent pool for var()-expanded mask-image URLs
 
 section .rodata
 
@@ -271,6 +278,11 @@ cp_border_bw:       db "border-bottom-width", 0
 cp_border_lw:       db "border-left-width", 0
 cp_border_rad:      db "border-radius", 0
 cp_flex_dir:        db "flex-direction", 0
+cp_flex_flow:       db "flex-flow", 0
+cp_mask:            db "mask", 0
+cp_mask_image:      db "mask-image", 0
+cp_webkit_mask:     db "-webkit-mask", 0
+cp_webkit_mask_img: db "-webkit-mask-image", 0
 cp_just_cont:       db "justify-content", 0
 cp_align_items:     db "align-items", 0
 cp_align_self:      db "align-self", 0
@@ -341,6 +353,14 @@ cv_translatey_lp:   db "translatey(", 0
 cv_scale_lp:        db "scale(", 0
 cv_scalex_lp:       db "scalex(", 0
 cv_scaley_lp:       db "scaley(", 0
+cv_rotate_lp:       db "rotate(", 0
+cv_unset:           db "unset", 0
+cv_serif:           db "serif", 0
+cv_georgia:         db "georgia", 0
+cv_times:           db "times", 0
+cv_garamond:        db "garamond", 0
+cv_display_font:    db "display", 0
+cv_wrap_reverse:    db "wrap-reverse", 0
 cv_lin_grad_lp:     db "linear-gradient(", 0
 cv_rad_grad_lp:     db "radial-gradient(", 0
 cv_rep_lin_grad_lp: db "repeating-linear-gradient(", 0
@@ -6004,6 +6024,72 @@ _css_check_mono_family:
     ret
 
 ; ============================================================================
+; Internal: _css_check_serif_family(rdi=val, rsi=len) -> eax = 1 if serif, 0 no
+; Detects serif font stacks (e.g. "DM Serif Display", Georgia, serif) while
+; explicitly excluding "sans-serif" (checks char before "serif" != '-').
+; ============================================================================
+_css_check_serif_family:
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi
+    mov r12, rsi
+    ; Check "georgia"
+    lea rdx, [rel cv_georgia]
+    mov ecx, 7
+    call str_find_substr_ci
+    test rax, rax
+    jns .syes
+    ; Check "times"
+    mov rdi, rbx
+    mov rsi, r12
+    lea rdx, [rel cv_times]
+    mov ecx, 5
+    call str_find_substr_ci
+    test rax, rax
+    jns .syes
+    ; Check "garamond"
+    mov rdi, rbx
+    mov rsi, r12
+    lea rdx, [rel cv_garamond]
+    mov ecx, 8
+    call str_find_substr_ci
+    test rax, rax
+    jns .syes
+    ; Scan all occurrences of "serif" — accept if NOT preceded by '-' (sans-serif)
+    xor r13, r13
+.sloop:
+    cmp r13, r12
+    jae .sno
+    lea rdi, [rbx + r13]
+    mov rsi, r12
+    sub rsi, r13
+    lea rdx, [rel cv_serif]
+    mov ecx, 5
+    call str_find_substr_ci
+    test rax, rax
+    js .sno
+    add r13, rax                ; absolute offset of "serif"
+    test r13, r13
+    jz .syes
+    cmp byte [rbx + r13 - 1], '-'
+    jne .syes
+    add r13, 5
+    jmp .sloop
+.sno:
+    xor eax, eax
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.syes:
+    mov eax, 1
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
 ; Internal: css_parse_font_shorthand(rdi=node, rsi=ext, rdx=val, rcx=len)
 ; ============================================================================
 css_parse_font_shorthand:
@@ -6042,6 +6128,10 @@ css_parse_font_shorthand:
     mov [r15 + CE_FONT_SIZE], eax
     mov eax, [rdx + CE_LINE_HEIGHT]
     mov [r15 + CE_LINE_HEIGHT], eax
+    mov eax, [rdx + CE_POS_MASK]
+    and eax, CEPM_SERIF
+    and dword [r15 + CE_POS_MASK], ~CEPM_SERIF
+    or [r15 + CE_POS_MASK], eax
     jmp .done
 
 .chk_mono:
@@ -6049,8 +6139,25 @@ css_parse_font_shorthand:
     mov rsi, r13
     call _css_check_mono_family
     test eax, eax
-    jz .scan_init
+    jz .chk_serif_sh
     or byte [rbx + NODE_STYLE_FLAGS], SFLAG_MONO
+    test r15, r15
+    jz .scan_init
+    and dword [r15 + CE_POS_MASK], ~CEPM_SERIF
+    jmp .scan_init
+.chk_serif_sh:
+    and byte [rbx + NODE_STYLE_FLAGS], ~SFLAG_MONO
+    test r15, r15
+    jz .scan_init
+    mov rdi, r12
+    mov rsi, r13
+    call _css_check_serif_family
+    test eax, eax
+    jz .clr_serif_sh
+    or dword [r15 + CE_POS_MASK], CEPM_SERIF
+    jmp .scan_init
+.clr_serif_sh:
+    and dword [r15 + CE_POS_MASK], ~CEPM_SERIF
 
 .scan_init:
     xor r14, r14
@@ -6292,7 +6399,7 @@ css_parse_inline_prop:
     push r13
     push r14
     push r15
-    sub rsp, 568                ; [rsp..23]=tmp, [rsp+24]=saved_node_ptr, [rsp+32..543]=var_buf[512]
+    sub rsp, 600                ; [rsp..23]=tmp, [rsp+24]=saved_node_ptr, [rsp+32..543]=var_buf[512], [rsp+544..599]=scratch
     mov rbx, rdi                ; node_ptr
     mov rax, [rel g_css_cur_node_ptr]
     mov [rsp + 24], rax
@@ -6423,6 +6530,34 @@ css_parse_inline_prop:
     call str_eq_ci
     test eax, eax
     jnz .do_bg_repeat
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel cp_mask_image]
+    mov ecx, 10
+    call str_eq_ci
+    test eax, eax
+    jnz .do_mask_image
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel cp_webkit_mask_img]
+    mov ecx, 18
+    call str_eq_ci
+    test eax, eax
+    jnz .do_mask_image
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel cp_mask]
+    mov ecx, 4
+    call str_eq_ci
+    test eax, eax
+    jnz .do_mask_image
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel cp_webkit_mask]
+    mov ecx, 12
+    call str_eq_ci
+    test eax, eax
+    jnz .do_mask_image
 
     ; --- display ---
     mov rdi, r12
@@ -6836,6 +6971,13 @@ css_parse_inline_prop:
     jnz .do_flex_dir
     mov rdi, r12
     mov rsi, r13
+    lea rdx, [rel cp_flex_flow]
+    mov ecx, 9
+    call str_eq_ci
+    test eax, eax
+    jnz .do_flex_flow
+    mov rdi, r12
+    mov rsi, r13
     lea rdx, [rel cp_just_cont]
     mov ecx, 15
     call str_eq_ci
@@ -7190,6 +7332,28 @@ css_parse_inline_prop:
 
 ; ---- Property Handlers ----
 .do_color:
+    ; CSS Color 4: color: inherit / unset / currentColor inherits parent's foreground!
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_inherit]
+    mov ecx, 7
+    call str_eq_ci
+    test eax, eax
+    jnz .col_inherit
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_unset]
+    mov ecx, 5
+    call str_eq_ci
+    test eax, eax
+    jnz .col_inherit
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_currentcolor]
+    mov ecx, 12
+    call str_eq_ci
+    test eax, eax
+    jnz .col_inherit
     mov rdi, r14
     mov rsi, r15
     mov rdx, rsp
@@ -7199,6 +7363,138 @@ css_parse_inline_prop:
     mov eax, [rsp]
     mov [rbx + NODE_STYLE_FG], eax
     or byte [rbx + NODE_STYLE_FLAGS], SFLAG_HAS_FG
+    jmp .done
+.col_inherit:
+    mov rax, [rel g_css_cur_parent]
+    test rax, rax
+    jz .col_inh_def
+    mov eax, [rax + NODE_STYLE_FG]
+    jmp .col_inh_set
+.col_inh_def:
+    mov eax, 0xFF1F2328
+.col_inh_set:
+    mov [rbx + NODE_STYLE_FG], eax
+    or byte [rbx + NODE_STYLE_FLAGS], SFLAG_HAS_FG
+    jmp .done
+
+.do_mask_image:
+    mov r8, [rel g_css_cur_ext]
+    test r8, r8
+    jz .done
+    ; Check "none"
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_none]
+    mov ecx, 4
+    push r8
+    call str_eq_ci
+    pop r8
+    test eax, eax
+    jz .mi_find_url
+    and dword [r8 + CE_POS_MASK], ~CEPM_HAS_MASK
+    mov qword [r8 + CE_MASK_URL_PTR], 0
+    mov dword [r8 + CE_MASK_URL_LEN], 0
+    mov dword [r8 + CE_MASK_IMG_IDX], 0
+    jmp .done
+.mi_find_url:
+    ; Locate "url(" anywhere inside mask / mask-image / -webkit-mask-image value
+    push r8
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_url_lp]
+    mov ecx, 4
+    call str_find_substr_ci
+    pop r8
+    test rax, rax
+    js .done
+    lea r9, [r14 + rax + 4]     ; start after "url("
+    mov r10, r15
+    sub r10, rax
+    sub r10, 4                  ; remaining length
+    ; Trim leading ws
+.mi_lws:
+    test r10, r10
+    jle .done
+    cmp byte [r9], ' '
+    ja .mi_chk_q
+    inc r9
+    dec r10
+    jmp .mi_lws
+.mi_chk_q:
+    movzx ecx, byte [r9]
+    cmp cl, '"'
+    je .mi_quoted
+    cmp cl, "'"
+    je .mi_quoted
+    ; Unquoted URL: scan until ')' (respecting balanced parens just in case)
+    xor r11, r11
+.mi_unq:
+    cmp r11, r10
+    jae .mi_trim_end
+    cmp byte [r9 + r11], ')'
+    je .mi_trim_end
+    inc r11
+    jmp .mi_unq
+.mi_quoted:
+    inc r9
+    dec r10
+    xor r11, r11
+.mi_qscan:
+    cmp r11, r10
+    jae .mi_trim_end
+    movzx eax, byte [r9 + r11]
+    cmp al, '\'
+    jne .mi_qchk
+    lea rdx, [r11 + 1]
+    cmp rdx, r10
+    jae .mi_trim_end
+    add r11, 2
+    jmp .mi_qscan
+.mi_qchk:
+    cmp al, cl
+    je .mi_trim_end
+    inc r11
+    jmp .mi_qscan
+.mi_trim_end:
+    ; Trim trailing whitespace from [r9 .. r9 + r11)
+.mi_rws:
+    test r11, r11
+    jle .done
+    cmp byte [r9 + r11 - 1], ' '
+    ja .mi_have_url
+    dec r11
+    jmp .mi_rws
+.mi_have_url:
+    ; If r9 is inside the stack var_buf [rsp .. rsp+1024), copy to persistent g_mask_url_pool!
+    mov rax, r9
+    sub rax, rsp
+    cmp rax, 1024
+    jae .mi_store_ptr
+    mov eax, [rel g_mask_url_pos]
+    lea rcx, [rax + r11 + 1]
+    cmp rcx, 65536
+    ja .done
+    lea rdi, [rel g_mask_url_pool]
+    add rdi, rax
+    push rdi
+    push r8
+    push r11
+    mov rsi, r9
+    mov rdx, r11
+    call mem_copy
+    pop r11
+    pop r8
+    pop r9
+    mov byte [r9 + r11], 0
+    mov eax, [rel g_mask_url_pos]
+    add eax, r11d
+    inc eax
+    mov [rel g_mask_url_pos], eax
+.mi_store_ptr:
+    mov [r8 + CE_MASK_URL_PTR], r9
+    mov [r8 + CE_MASK_URL_LEN], r11d
+    mov dword [r8 + CE_MASK_IMG_IDX], 0
+    or dword [r8 + CE_POS_MASK], CEPM_HAS_MASK
     jmp .done
 
 .do_bg_col:
@@ -7815,15 +8111,45 @@ css_parse_inline_prop:
     jmp .done
 
 .do_font_family:
+    mov r8, [rel g_css_cur_ext]
     mov rdi, r14
     mov rsi, r15
+    push r8
     call _css_check_mono_family
+    pop r8
     test eax, eax
     jz .ff_not_mono
     or byte [rbx + NODE_STYLE_FLAGS], SFLAG_MONO
+    test r8, r8
+    jz .done
+    and dword [r8 + CE_POS_MASK], ~CEPM_SERIF
     jmp .done
 .ff_not_mono:
     and byte [rbx + NODE_STYLE_FLAGS], ~SFLAG_MONO
+    test r8, r8
+    jz .done
+    mov rdi, r14
+    mov rsi, r15
+    push r8
+    call _css_check_serif_family
+    pop r8
+    test eax, eax
+    jz .ff_not_serif
+    or dword [r8 + CE_POS_MASK], CEPM_SERIF
+    ; Display serif faces (e.g. "DM Serif Display", "Playfair Display") have heavy display strokes
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_display_font]
+    mov ecx, 7
+    push r8
+    call str_find_substr_ci
+    pop r8
+    test rax, rax
+    js .done
+    mov byte [rbx + NODE_STYLE_WEIGHT], 1
+    jmp .done
+.ff_not_serif:
+    and dword [r8 + CE_POS_MASK], ~CEPM_SERIF
     jmp .done
 
 .do_text_align:
@@ -8258,6 +8584,138 @@ css_parse_inline_prop:
     mov byte [rbx + NODE_STYLE_FLEX_DIR], (FLEX_DIR_ROW | 0x80)
     jmp .done
 
+.do_flex_flow:
+    ; CSS Flexbox: flex-flow: <flex-direction> || <flex-wrap>
+    xor r9, r9
+.ffw_loop:
+    cmp r9, r15
+    jae .done
+    cmp byte [r14 + r9], ' '
+    jbe .ffw_ws
+    mov r10, r9
+.ffw_sc:
+    cmp r9, r15
+    jae .ffw_tok
+    cmp byte [r14 + r9], ' '
+    jbe .ffw_tok
+    inc r9
+    jmp .ffw_sc
+.ffw_ws:
+    inc r9
+    jmp .ffw_loop
+.ffw_tok:
+    mov r11, r9
+    sub r11, r10
+    push r9
+    push r10
+    push r11
+    lea rdi, [r14 + r10]
+    mov rsi, r11
+    lea rdx, [rel cv_column]
+    mov ecx, 6
+    call str_eq_ci
+    pop r11
+    pop r10
+    pop r9
+    test eax, eax
+    jz .ffw_colr
+    mov byte [rbx + NODE_STYLE_FLEX_DIR], FLEX_DIR_COL
+    jmp .ffw_loop
+.ffw_colr:
+    push r9
+    push r10
+    push r11
+    lea rdi, [r14 + r10]
+    mov rsi, r11
+    lea rdx, [rel cv_col_reverse]
+    mov ecx, 14
+    call str_eq_ci
+    pop r11
+    pop r10
+    pop r9
+    test eax, eax
+    jz .ffw_row
+    mov byte [rbx + NODE_STYLE_FLEX_DIR], (FLEX_DIR_COL | 0x80)
+    jmp .ffw_loop
+.ffw_row:
+    push r9
+    push r10
+    push r11
+    lea rdi, [r14 + r10]
+    mov rsi, r11
+    lea rdx, [rel cv_row]
+    mov ecx, 3
+    call str_eq_ci
+    pop r11
+    pop r10
+    pop r9
+    test eax, eax
+    jz .ffw_rowr
+    mov byte [rbx + NODE_STYLE_FLEX_DIR], FLEX_DIR_ROW
+    jmp .ffw_loop
+.ffw_rowr:
+    push r9
+    push r10
+    push r11
+    lea rdi, [r14 + r10]
+    mov rsi, r11
+    lea rdx, [rel cv_row_reverse]
+    mov ecx, 11
+    call str_eq_ci
+    pop r11
+    pop r10
+    pop r9
+    test eax, eax
+    jz .ffw_wrap
+    mov byte [rbx + NODE_STYLE_FLEX_DIR], (FLEX_DIR_ROW | 0x80)
+    jmp .ffw_loop
+.ffw_wrap:
+    push r9
+    push r10
+    push r11
+    lea rdi, [r14 + r10]
+    mov rsi, r11
+    lea rdx, [rel cv_wrap]
+    mov ecx, 4
+    call str_eq_ci
+    pop r11
+    pop r10
+    pop r9
+    test eax, eax
+    jnz .ffw_set_w
+    push r9
+    push r10
+    push r11
+    lea rdi, [r14 + r10]
+    mov rsi, r11
+    lea rdx, [rel cv_wrap_reverse]
+    mov ecx, 12
+    call str_eq_ci
+    pop r11
+    pop r10
+    pop r9
+    test eax, eax
+    jz .ffw_nowrap
+.ffw_set_w:
+    or byte [rbx + NODE_STYLE_FLEX_GROW], 0x80
+    jmp .ffw_loop
+.ffw_nowrap:
+    push r9
+    push r10
+    push r11
+    lea rdi, [r14 + r10]
+    mov rsi, r11
+    lea rdx, [rel cv_nowrap]
+    mov ecx, 6
+    call str_eq_ci
+    pop r11
+    pop r10
+    pop r9
+    test eax, eax
+    jz .ffw_loop
+    and byte [rbx + NODE_STYLE_FLEX_GROW], 0x7F
+    jmp .ffw_loop
+
 .do_just_cont:
     mov rdi, r14
     mov rsi, r15
@@ -8547,6 +9005,7 @@ css_parse_inline_prop:
     test eax, eax
     jz .fb_len
     mov dword [r8 + CE_FLEX_BASIS], 0
+    and dword [r8 + CE_POS_MASK], ~CEPM_BASIS_ZERO
     jmp .done
 .fb_len:
     mov rdi, r14
@@ -8563,12 +9022,20 @@ css_parse_inline_prop:
     test eax, eax
     js .done
     mov [r8 + CE_FLEX_BASIS], eax
+    jz .fb_set_zero
+    and dword [r8 + CE_POS_MASK], ~CEPM_BASIS_ZERO
     jmp .done
 .fb_pct:
     test eax, eax
     js .done
+    jz .fb_set_zero
     neg eax
     mov [r8 + CE_FLEX_BASIS], eax
+    and dword [r8 + CE_POS_MASK], ~CEPM_BASIS_ZERO
+    jmp .done
+.fb_set_zero:
+    mov dword [r8 + CE_FLEX_BASIS], 0
+    or dword [r8 + CE_POS_MASK], CEPM_BASIS_ZERO
     jmp .done
 
 .do_flex_short:
@@ -8588,6 +9055,7 @@ css_parse_inline_prop:
     jz .done
     mov byte [r8 + CE_FLEX_SHRINK], 0
     mov dword [r8 + CE_FLEX_BASIS], 0
+    and dword [r8 + CE_POS_MASK], ~CEPM_BASIS_ZERO
     jmp .done
 .fxs_auto:
     mov rdi, r14
@@ -8607,6 +9075,7 @@ css_parse_inline_prop:
     jz .done
     mov byte [r8 + CE_FLEX_SHRINK], 1
     mov dword [r8 + CE_FLEX_BASIS], 0
+    and dword [r8 + CE_POS_MASK], ~CEPM_BASIS_ZERO
     jmp .done
 .fxs_init:
     mov rdi, r14
@@ -8623,6 +9092,7 @@ css_parse_inline_prop:
     jz .done
     mov byte [r8 + CE_FLEX_SHRINK], 1
     mov dword [r8 + CE_FLEX_BASIS], 0
+    and dword [r8 + CE_POS_MASK], ~CEPM_BASIS_ZERO
     jmp .done
 .fxs_tokens:
     ; Tokenize up to 3 tokens: tok0=grow, tok1=shrink, tok2=basis
@@ -8670,6 +9140,7 @@ css_parse_inline_prop:
     test eax, eax
     jz .fxs_t2_len
     mov dword [r8 + CE_FLEX_BASIS], 0
+    and dword [r8 + CE_POS_MASK], ~CEPM_BASIS_ZERO
     jmp .done
 .fxs_t2_len:
     push r8
@@ -8686,9 +9157,21 @@ css_parse_inline_prop:
     je .fxs_t2_px
     cmp edx, 2
     jne .done
+    test eax, eax
+    jz .fxs_t2_zero
     neg eax
-.fxs_t2_px:
     mov [r8 + CE_FLEX_BASIS], eax
+    and dword [r8 + CE_POS_MASK], ~CEPM_BASIS_ZERO
+    jmp .done
+.fxs_t2_px:
+    test eax, eax
+    jz .fxs_t2_zero
+    mov [r8 + CE_FLEX_BASIS], eax
+    and dword [r8 + CE_POS_MASK], ~CEPM_BASIS_ZERO
+    jmp .done
+.fxs_t2_zero:
+    mov dword [r8 + CE_FLEX_BASIS], 0
+    or dword [r8 + CE_POS_MASK], CEPM_BASIS_ZERO
     jmp .done
 .fxs_t0:
     push r8
@@ -8720,6 +9203,9 @@ css_parse_inline_prop:
     test r8, r8
     jz .fxs_next
     mov byte [r8 + CE_FLEX_SHRINK], 1
+    ; Per CSS Flexbox §7.1.1: flex: <number> (1-value or 2-value) defaults flex-basis to 0%!
+    mov dword [r8 + CE_FLEX_BASIS], 0
+    or dword [r8 + CE_POS_MASK], CEPM_BASIS_ZERO
     jmp .fxs_next
 .fxs_t1:
     test r8, r8
@@ -8950,9 +9436,17 @@ css_parse_inline_prop:
     mov r9, [rdi + rsi + 8]     ; areas_ptr
     mov r10, [rdi + rsi + 16]   ; areas_len
     xor rcx, rcx
+    ; Track multi-row grid-area spans across ALL quoted rows!
+    ; [rsp+544] = best_first_col (-1), [rsp+548] = best_col_span (0)
+    ; [rsp+552] = cur_row_idx (0), [rsp+556] = first_row (-1), [rsp+560] = row_span (0)
+    mov dword [rsp + 544], -1
+    mov dword [rsp + 548], 0
+    mov dword [rsp + 552], 0
+    mov dword [rsp + 556], -1
+    mov dword [rsp + 560], 0
 .ga_row_scan:
     cmp rcx, r10
-    jae .done
+    jae .ga_commit
     movzx eax, byte [r9 + rcx]
     cmp al, '"'
     je .ga_row_open
@@ -8965,7 +9459,7 @@ css_parse_inline_prop:
     inc rcx
     xor r11d, r11d              ; matches in this row = 0
     xor edi, edi                ; cur_col_idx in this row = 0
-    mov dword [rsp + 48], -1    ; first_col = -1
+    mov dword [rsp + 564], -1   ; row_first_col = -1
 .ga_tok_ws:
     cmp rcx, r10
     jae .ga_row_end
@@ -9013,9 +9507,9 @@ css_parse_inline_prop:
     pop rcx
     test rax, rax
     jnz .ga_tok_next_col
-    cmp dword [rsp + 48], 0
+    cmp dword [rsp + 564], 0
     jge .ga_inc_m
-    mov [rsp + 48], edi         ; record 0-based first_col!
+    mov [rsp + 564], edi        ; record 0-based row_first_col!
 .ga_inc_m:
     inc r11d
 .ga_tok_next_col:
@@ -9025,13 +9519,34 @@ css_parse_inline_prop:
     inc rcx
 .ga_row_end:
     test r11d, r11d
-    jz .ga_row_scan
-    ; Pack ((first_col + 1) << 16) | span into CE_GRID_COL_SPAN!
-    mov eax, [rsp + 48]
+    jz .ga_next_row
+    cmp dword [rsp + 556], 0
+    jge .ga_row_cont
+    mov eax, [rsp + 552]
+    mov [rsp + 556], eax        ; first_row = cur_row_idx
+    mov eax, [rsp + 564]
+    mov [rsp + 544], eax        ; best_first_col
+    mov [rsp + 548], r11d       ; best_col_span
+.ga_row_cont:
+    inc dword [rsp + 560]       ; row_span++
+.ga_next_row:
+    inc dword [rsp + 552]       ; cur_row_idx++
+    jmp .ga_row_scan
+.ga_commit:
+    cmp dword [rsp + 548], 0
+    jle .done
+    ; Pack ((first_col + 1) << 16) | col_span into CE_GRID_COL_SPAN!
+    mov eax, [rsp + 544]
     inc eax
     shl eax, 16
-    or eax, r11d
+    or eax, [rsp + 548]
     mov [r8 + CE_GRID_COL_SPAN], eax
+    ; Pack ((first_row + 1) << 16) | row_span into CE_GRID_ROW_SPAN!
+    mov eax, [rsp + 556]
+    inc eax
+    shl eax, 16
+    or eax, [rsp + 560]
+    mov [r8 + CE_GRID_ROW_SPAN], eax
     jmp .done
 
 .do_grid_cols:
@@ -9247,13 +9762,24 @@ css_parse_inline_prop:
     inc r10
     lea r8, [r8 + r10]
     sub r9, r10
-    ; Trim trailing ')' and whitespace
+    ; Track paren depth so nested calc(...) inside minmax(0, calc(...)) stays intact!
     xor r10, r10
+    xor r11d, r11d              ; nested paren depth
 .gc_mm_rp:
     cmp r10, r9
     jae .gc_mm_parse
-    cmp byte [r8 + r10], ')'
-    je .gc_mm_parse
+    movzx ecx, byte [r8 + r10]
+    cmp cl, '('
+    jne .gc_mm_chk_rp
+    inc r11d
+    jmp .gc_mm_inc
+.gc_mm_chk_rp:
+    cmp cl, ')'
+    jne .gc_mm_inc
+    test r11d, r11d
+    jz .gc_mm_parse
+    dec r11d
+.gc_mm_inc:
     inc r10
     jmp .gc_mm_rp
 .gc_mm_parse:
@@ -9361,7 +9887,7 @@ css_parse_inline_prop:
     pop rax
     cmp edx, 40
     jl .gc_store
-    cmp edx, 800
+    cmp edx, 1024
     jg .gc_store
     mov r8, [rel g_css_cur_ext]
     test r8, r8
@@ -9897,7 +10423,26 @@ css_parse_inline_prop:
     call str_eq_ci
     pop r8
     test eax, eax
+    jnz .dw_set_auto
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_initial]
+    mov ecx, 7
+    push r8
+    call str_eq_ci
+    pop r8
+    test eax, eax
+    jnz .dw_set_auto
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_unset]
+    mov ecx, 5
+    push r8
+    call str_eq_ci
+    pop r8
+    test eax, eax
     jz .dw_math
+.dw_set_auto:
     mov dword [r8 + CE_WIDTH], 0
     and dword [r8 + CE_POS_MASK], ~CEPM_WIDTH_ZERO
     jmp .done
@@ -10032,7 +10577,26 @@ css_parse_inline_prop:
     call str_eq_ci
     pop r8
     test eax, eax
+    jnz .dh_set_auto
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_initial]
+    mov ecx, 7
+    push r8
+    call str_eq_ci
+    pop r8
+    test eax, eax
+    jnz .dh_set_auto
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_unset]
+    mov ecx, 5
+    push r8
+    call str_eq_ci
+    pop r8
+    test eax, eax
     jz .dh_math
+.dh_set_auto:
     mov dword [r8 + CE_HEIGHT], 0
     and dword [r8 + CE_POS_MASK], ~CEPM_HEIGHT_ZERO
     jmp .done
@@ -10183,102 +10747,213 @@ css_parse_inline_prop:
     test eax, eax
     jz .bs_parse
     and dword [rbx + NODE_FLAGS], ~NFLAG_HAS_SHADOW
+    and dword [r8 + CE_POS_MASK], ~CEPM_SHADOW_INSET
     jmp .done
 .bs_parse:
-    or dword [rbx + NODE_FLAGS], NFLAG_HAS_SHADOW
-    mov dword [r8 + CE_SHADOW_X], 0
-    mov dword [r8 + CE_SHADOW_Y], 0
-    mov dword [r8 + CE_SHADOW_BLUR], 0
-    mov dword [r8 + CE_SHADOW_SPREAD], 0
-    mov dword [r8 + CE_SHADOW_COL], 0x40000000
-    xor r9, r9
-    xor r10d, r10d              ; num_idx 0=x, 1=y, 2=blur, 3=spread
-.bs_loop:
+    ; Iterate comma-separated shadow layers (at paren depth 0), picking first VISIBLE layer!
+    ; Skips alpha==0 layers (e.g. Tailwind ring-1: rgba(0,0,0,0) 0 0, ..., rgb(...) 0 0 0 1px inset)
+    xor r9, r9                  ; layer_start = 0
+.bs_layer_loop:
     cmp r9, r15
-    jae .bs_color
-    cmp byte [r14 + r9], ' '
-    jbe .bs_ws_inc
-    mov r11, r9
-    xor ecx, ecx
-.bs_scan:
-    cmp r9, r15
-    jae .bs_tend
-    movzx eax, byte [r14 + r9]
+    jae .bs_no_visible
+    ; Find end of current layer (top-level ',' or end of string)
+    mov r10, r9
+    xor ecx, ecx                ; paren depth
+.bs_find_comma:
+    cmp r10, r15
+    jae .bs_got_layer
+    movzx eax, byte [r14 + r10]
     cmp al, '('
-    jne .bss_rp
+    jne .bsfc_rp
     inc ecx
-    jmp .bss_inc
-.bss_rp:
+    jmp .bsfc_inc
+.bsfc_rp:
     cmp al, ')'
-    jne .bss_sp
+    jne .bsfc_cm
     test ecx, ecx
-    jz .bss_inc
+    jz .bsfc_inc
     dec ecx
-    jmp .bss_inc
-.bss_sp:
+    jmp .bsfc_inc
+.bsfc_cm:
     test ecx, ecx
-    jnz .bss_inc
+    jnz .bsfc_inc
+    cmp al, ','
+    je .bs_got_layer
+.bsfc_inc:
+    inc r10
+    jmp .bs_find_comma
+
+.bs_got_layer:
+    ; Layer slice is [r14 + r9 .. r14 + r10)
+    ; Scratch vars at [rsp+544..567] (disjoint from var_buf[512] at [rsp+32..543]!):
+    ; [rsp+544]=sx, [rsp+548]=sy, [rsp+552]=blur, [rsp+556]=spread, [rsp+560]=inset, [rsp+564]=col
+    mov dword [rsp + 544], 0
+    mov dword [rsp + 548], 0
+    mov dword [rsp + 552], 0
+    mov dword [rsp + 556], 0
+    mov dword [rsp + 560], 0
+    mov eax, [rbx + NODE_STYLE_FG]
+    test eax, 0xFF000000
+    jnz .bs_def_col
+    mov eax, 0x40000000
+.bs_def_col:
+    mov [rsp + 564], eax        ; default shadow color = currentColor (CSS Backgrounds 3!)
+
+    ; Scan tokens in layer [r9 .. r10) for inset keyword & up to 4 px lengths
+    push r9
+    push r10
+    mov r11, r9                 ; cursor inside layer
+    xor edi, edi                ; num_idx = 0..3
+.bs_tok_loop:
+    cmp r11, r10
+    jae .bs_tok_done
+    cmp byte [r14 + r11], ' '
+    jbe .bs_tws
+    mov rsi, r11                ; tok_start
+    xor ecx, ecx
+.bs_tscan:
+    cmp r11, r10
+    jae .bs_tend
+    movzx eax, byte [r14 + r11]
+    cmp al, '('
+    jne .bst_rp
+    inc ecx
+    jmp .bst_inc
+.bst_rp:
+    cmp al, ')'
+    jne .bst_sp
+    test ecx, ecx
+    jz .bst_inc
+    dec ecx
+    jmp .bst_inc
+.bst_sp:
+    test ecx, ecx
+    jnz .bst_inc
     cmp al, ' '
     jbe .bs_tend
-    cmp al, ','
-    je .bs_tend
-.bss_inc:
-    inc r9
-    jmp .bs_scan
-.bs_ws_inc:
-    inc r9
-    jmp .bs_loop
+.bst_inc:
+    inc r11
+    jmp .bs_tscan
+.bs_tws:
+    inc r11
+    jmp .bs_tok_loop
 .bs_tend:
-    cmp r10d, 4
-    jae .bs_chk_comma
-    movzx eax, byte [r14 + r11]
-    cmp al, '-'
-    je .bs_num
-    cmp al, '.'
-    je .bs_num
-    cmp al, '0'
-    jb .bs_chk_comma
-    cmp al, '9'
-    ja .bs_chk_comma
-.bs_num:
+    ; Token is [r14 + rsi .. r14 + r11)
+    mov rax, r11
+    sub rax, rsi                ; tok_len
+    ; Check "inset"
+    cmp rax, 5
+    jne .bs_chk_num
+    push rdi
+    push rsi
+    push r8
+    push r10
+    push r11
+    lea rdi, [r14 + rsi]
+    mov rsi, rax
+    lea rdx, [rel cv_inset_kw]
+    mov ecx, 5
+    call str_eq_ci
+    pop r11
+    pop r10
+    pop r8
+    pop rsi
+    pop rdi
+    test eax, eax
+    jz .bs_chk_num
+    mov dword [rsp + 16 + 560], 1
+    jmp .bs_tok_loop
+.bs_chk_num:
+    cmp edi, 4
+    jae .bs_tok_loop
+    movzx ecx, byte [r14 + rsi]
+    cmp cl, '-'
+    je .bs_try_px
+    cmp cl, '.'
+    je .bs_try_px
+    cmp cl, 'c'
+    je .bs_try_px
+    cmp cl, 'C'
+    je .bs_try_px
+    cmp cl, '0'
+    jb .bs_tok_loop
+    cmp cl, '9'
+    ja .bs_tok_loop
+.bs_try_px:
+    push rdi
+    push r8
+    push r10
+    push r11
+    lea rdi, [r14 + rsi]
+    mov rcx, r11
+    sub rcx, rsi
+    mov rsi, rcx
+    call css_parse_strict_signed_px
+    pop r11
+    pop r10
+    pop r8
+    pop rdi
+    test edx, edx
+    jz .bs_tok_loop
+    mov [rsp + 16 + 544 + rdi*4], eax
+    inc edi
+    jmp .bs_tok_loop
+
+.bs_tok_done:
+    pop r10                     ; layer_end
+    pop r9                      ; layer_start
+
+    ; Parse layer color via scan_shorthand_color on [r14 + r9 .. r14 + r10)
     push r8
     push r9
     push r10
-    lea rdi, [r14 + r11]
-    mov rsi, r9
-    sub rsi, r11
-    call css_parse_strict_signed_px
+    lea rdi, [r14 + r9]
+    mov rsi, r10
+    sub rsi, r9
+    lea rdx, [rsp + 24 + 564]
+    call scan_shorthand_color
     pop r10
     pop r9
     pop r8
-    test edx, edx
-    jz .bs_chk_comma
-    cmp r10d, 3
-    je .bs_spread
-    mov [r8 + CE_SHADOW_X + r10*4], eax
-    jmp .bs_ninc
-.bs_spread:
+
+    ; Check if this layer is visible: alpha > 0 AND (sx|sy|blur|spread) != 0!
+    mov eax, [rsp + 564]
+    test eax, 0xFF000000
+    jz .bs_next_layer
+    mov ecx, [rsp + 544]
+    or ecx, [rsp + 548]
+    or ecx, [rsp + 552]
+    or ecx, [rsp + 556]
+    test ecx, ecx
+    jz .bs_next_layer
+
+    ; Found visible shadow layer — commit it!
+    or dword [rbx + NODE_FLAGS], NFLAG_HAS_SHADOW
+    mov eax, [rsp + 544]
+    mov [r8 + CE_SHADOW_X], eax
+    mov eax, [rsp + 548]
+    mov [r8 + CE_SHADOW_Y], eax
+    mov eax, [rsp + 552]
+    mov [r8 + CE_SHADOW_BLUR], eax
+    mov eax, [rsp + 556]
     mov [r8 + CE_SHADOW_SPREAD], eax
-.bs_ninc:
-    inc r10d
-.bs_chk_comma:
-    cmp r9, r15
-    jae .bs_color
-    cmp byte [r14 + r9], ','
-    je .bs_color                ; stop at first shadow layer
-    jmp .bs_loop
-.bs_color:
-    push r8
-    mov rdi, r14
-    mov rsi, r9                 ; scan up to first comma (or end)
-    mov rdx, rsp
-    add rdx, 8
-    call scan_shorthand_color
-    pop r8
-    test eax, eax
-    jz .done
-    mov eax, [rsp]
+    mov eax, [rsp + 564]
     mov [r8 + CE_SHADOW_COL], eax
+    cmp dword [rsp + 560], 0
+    je .bs_clr_inset
+    or dword [r8 + CE_POS_MASK], CEPM_SHADOW_INSET
+    jmp .done
+.bs_clr_inset:
+    and dword [r8 + CE_POS_MASK], ~CEPM_SHADOW_INSET
+    jmp .done
+
+.bs_next_layer:
+    lea r9, [r10 + 1]           ; advance past ','
+    jmp .bs_layer_loop
+
+.bs_no_visible:
+    and dword [rbx + NODE_FLAGS], ~NFLAG_HAS_SHADOW
+    and dword [r8 + CE_POS_MASK], ~CEPM_SHADOW_INSET
     jmp .done
 
 .do_box_sizing:
@@ -10288,6 +10963,21 @@ css_parse_inline_prop:
     mov ecx, 10
     call str_eq_ci
     test eax, eax
+    jz .bsz_chk_inh
+    or dword [rbx + NODE_FLAGS], NFLAG_BOX_BORDER
+    jmp .done
+.bsz_chk_inh:
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_inherit]
+    mov ecx, 7
+    call str_eq_ci
+    test eax, eax
+    jz .bsz_content
+    mov rax, [rel g_css_cur_parent]
+    test rax, rax
+    jz .bsz_content
+    test dword [rax + NODE_FLAGS], NFLAG_BOX_BORDER
     jz .bsz_content
     or dword [rbx + NODE_FLAGS], NFLAG_BOX_BORDER
     jmp .done
@@ -10315,8 +11005,10 @@ css_parse_inline_prop:
     mov dword [r8 + CE_SCALE_X], 0
     mov dword [r8 + CE_SCALE_Y], 0
     and byte [r8 + CE_EXTRA_FLAGS], ~CEEF_HAS_TX_PCT
+    and dword [r8 + CE_POS_MASK], ~CEPM_ROTATED
     jmp .done
 .tr_scan_init:
+    and dword [r8 + CE_POS_MASK], ~CEPM_ROTATED
     xor r9, r9
 .tr_scan:
     cmp r9, r15
@@ -10375,6 +11067,24 @@ css_parse_inline_prop:
     test rax, rax
     jz .tr_y
 .tr_chk_sc:
+    ; rotate( -> mark CEPM_ROTATED (e.g. rotated corner ribbons)
+    lea rax, [r9 + 7]
+    cmp rax, r15
+    ja .tr_chk_sc2
+    push r8
+    push r9
+    lea rdi, [r14 + r9]
+    lea rsi, [rel cv_rotate_lp]
+    mov edx, 7
+    call str_casecmp
+    pop r9
+    pop r8
+    test rax, rax
+    jnz .tr_chk_sc2
+    or dword [r8 + CE_POS_MASK], CEPM_ROTATED
+    add r9, 7
+    jmp .tr_scan
+.tr_chk_sc2:
     ; scale( / scaleX( / scaleY(
     lea rax, [r9 + 6]
     cmp rax, r15
@@ -10690,7 +11400,7 @@ css_parse_inline_prop:
 .done:
     mov rax, [rsp + 24]
     mov [rel g_css_cur_node_ptr], rax
-    add rsp, 568
+    add rsp, 600
     pop r15
     pop r14
     pop r13
@@ -11118,6 +11828,18 @@ css_apply_decls_mode:
     jmp .call_prop
 
 .chk_imp_filter:
+    ; When imp_mode is 0 (normal) or 1 (!important), SKIP "--*" custom properties!
+    ; Pass 3a (imp_mode == 3) ALREADY evaluated all "--*" custom properties in full cascade order,
+    ; so re-running low-specificity "* { --tw-shadow: 0 0 #0000 }" here would clobber higher-specificity vars!
+    cmp r11d, 2
+    je .chk_imp_go
+    cmp r8, 3
+    jb .chk_imp_go
+    cmp byte [r12 + r15], '-'
+    jne .chk_imp_go
+    cmp byte [r12 + r15 + 1], '-'
+    je .loop
+.chk_imp_go:
     push r8
     mov rdi, rax
     mov rsi, r10
@@ -17794,7 +18516,7 @@ css_style_subtree:
     and cl, CEEF_NOWRAP
     or [r8 + CE_EXTRA_FLAGS], cl
     mov ecx, [rax + CE_POS_MASK]
-    and ecx, (CEPM_VIS_HIDDEN | CEPM_LIST_NONE | CEPM_WS_PRE | CEPM_WS_NOWRAP)
+    and ecx, (CEPM_VIS_HIDDEN | CEPM_LIST_NONE | CEPM_WS_PRE | CEPM_WS_NOWRAP | CEPM_SERIF)
     or [r8 + CE_POS_MASK], ecx
 
 .inh_disp:
@@ -18427,6 +19149,7 @@ css_apply_document:
     mov dword [rel g_fontface_url_len], 0
     mov dword [rel g_grid_area_cnt], 0
     mov dword [rel g_content_esc_pos], 0
+    mov dword [rel g_mask_url_pos], 0
     mov dword [rel g_css_cur_node], -1
     mov qword [rel g_css_cur_node_ptr], 0
     mov qword [rel g_css_cur_ext], 0

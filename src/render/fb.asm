@@ -16,7 +16,7 @@ fb_dbl_half:        dq 0.5
 fb_dbl_one:         dq 1.0
 fb_dbl_256:         dq 256.0
 fb_dbl_65536:       dq 65536.0
-fb_shadow_weights:  db 22, 38, 56, 68, 72
+fb_shadow_weights:  db 4, 8, 12, 16, 20, 25, 30, 35
 
 ; Exact quarter-wave sine table: round(sin(deg) * 16384) for deg = 0..90
 align 2
@@ -49,7 +49,7 @@ global fb_fill_rounded_rect, fb_fill_rounded_rect_r, fb_draw_hline
 global fb_fill_linear_gradient, fb_fill_radial_gradient, fb_draw_box_shadow
 global fb_draw_char, fb_draw_text, fb_draw_text_bold, fb_draw_text_scaled, fb_draw_text_mono
 global fb_draw_text_styled, fb_measure_text_styled
-global fb_measure_text, fb_measure_text_scaled, fb_blit_image_scaled, fb_blit_image_tiled
+global fb_measure_text, fb_measure_text_scaled, fb_blit_image_scaled, fb_blit_image_tiled, fb_blit_alpha_mask
 
 ; ----------------------------------------------------------------------------
 ; fb_init(rdi=fb_ptr, rsi=width, rdx=height) -> rax (0 ok, -1 err)
@@ -1877,6 +1877,252 @@ fb_blit_image_scaled:
     ret
 
 ; ----------------------------------------------------------------------------
+; fb_blit_alpha_mask(rdi=fb_ptr, rsi=dst_x, rdx=dst_y, rcx=dst_w, r8=dst_h,
+;                    r9=src_pixels, [rsp+8]=src_w, [rsp+16]=src_h, [rsp+24]=tint_argb)
+; Composites tint_argb through the aspect-fitted (contain+center) alpha channel
+; of src_pixels onto the framebuffer. Used for CSS mask-image / -webkit-mask-image.
+; ----------------------------------------------------------------------------
+fb_blit_alpha_mask:
+    mov r10d, [rsp + 8]         ; src_w
+    mov r11d, [rsp + 16]        ; src_h
+    mov eax, [rsp + 24]         ; tint_argb
+    cmp qword [rdi + FB_PIXELS], 0
+    je .ret_now
+    test r9, r9
+    jz .ret_now
+    test ecx, ecx
+    jle .ret_now
+    test r8d, r8d
+    jle .ret_now
+    test r10d, r10d
+    jle .ret_now
+    test r11d, r11d
+    jle .ret_now
+    test eax, 0xFF000000
+    jz .ret_now
+
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    push rbp
+    sub rsp, 72                 ; 6 pushes + ret = 56; + 72 = 128 (16-byte aligned!)
+
+    ; Preserve tint_argb, src_w, src_h, fb, src_pixels
+    mov [rsp + 0], rdi          ; fb_ptr
+    mov [rsp + 8], r9           ; src_pixels
+    mov [rsp + 32], r10d        ; src_w
+    mov [rsp + 36], r11d        ; src_h
+    mov [rsp + 56], eax         ; tint_argb
+    shr eax, 24
+    mov [rsp + 60], eax         ; tint_alpha (1..255)
+
+    ; Aspect-fit (contain + center) src_w x src_h into dst_w x dst_h
+    ; Compare dst_w * src_h vs dst_h * src_w
+    mov r12d, ecx               ; fit_w = dst_w
+    mov r13d, r8d               ; fit_h = dst_h
+    mov eax, ecx
+    imul eax, r11d              ; dst_w * src_h
+    mov ebx, r8d
+    imul ebx, r10d              ; dst_h * src_w
+    cmp eax, ebx
+    je .fit_ok
+    jg .fit_by_h
+    ; Width-constrained: fit_h = max(1, (dst_w * src_h) / src_w)
+    push rdx
+    xor edx, edx
+    div r10d
+    pop rdx
+    cmp eax, 1
+    jge .fh_ok
+    mov eax, 1
+.fh_ok:
+    mov r13d, eax
+    jmp .fit_ok
+.fit_by_h:
+    ; Height-constrained: fit_w = max(1, (dst_h * src_w) / src_h)
+    push rdx
+    mov eax, ebx
+    xor edx, edx
+    div r11d
+    pop rdx
+    cmp eax, 1
+    jge .fw_ok
+    mov eax, 1
+.fw_ok:
+    mov r12d, eax
+.fit_ok:
+    ; Center fitted rect inside [dst_x, dst_y, dst_w, dst_h)
+    mov eax, ecx
+    sub eax, r12d
+    sar eax, 1
+    add esi, eax                ; fit_x
+    mov eax, r8d
+    sub eax, r13d
+    sar eax, 1
+    add edx, eax                ; fit_y
+    mov [rsp + 16], esi         ; fit_x
+    mov [rsp + 20], edx         ; fit_y
+    mov [rsp + 24], r12d        ; fit_w
+    mov [rsp + 28], r13d        ; fit_h
+
+    mov rdi, [rsp + 0]
+    call _fb_get_clip           ; eax=cx0, edx=cy0, r10d=cx1, r11d=cy1
+    cmp eax, r10d
+    jge .done
+    cmp edx, r11d
+    jge .done
+    mov [rsp + 40], eax         ; eff_x0
+    mov [rsp + 44], r10d        ; eff_x1
+    mov [rsp + 48], edx         ; eff_y0
+    mov [rsp + 52], r11d        ; eff_y1
+
+    xor r12d, r12d              ; dy = 0
+.my_loop:
+    cmp r12d, [rsp + 28]
+    jge .done
+    mov eax, [rsp + 20]
+    add eax, r12d               ; py = fit_y + dy
+    cmp eax, [rsp + 48]
+    jl .m_next_y
+    cmp eax, [rsp + 52]
+    jge .done
+
+    mov rbx, [rsp + 0]
+    movsxd rdx, dword [rbx + FB_STRIDE]
+    movsxd r13, eax
+    imul r13, rdx
+    add r13, [rbx + FB_PIXELS]  ; dst_row
+
+    mov eax, r12d
+    imul eax, [rsp + 36]        ; dy * src_h
+    xor edx, edx
+    div dword [rsp + 28]        ; sy
+    mov ecx, [rsp + 32]
+    imul rax, rcx
+    shl rax, 2
+    add rax, [rsp + 8]
+    mov r14, rax                ; src_row
+
+    xor r15d, r15d              ; dx = 0
+.mx_loop:
+    cmp r15d, [rsp + 24]
+    jge .m_next_y
+    mov ebx, [rsp + 16]
+    add ebx, r15d               ; px = fit_x + dx
+    cmp ebx, [rsp + 40]
+    jl .m_next_x
+    cmp ebx, [rsp + 44]
+    jge .m_next_y
+
+    mov eax, r15d
+    imul eax, [rsp + 32]
+    xor edx, edx
+    div dword [rsp + 24]        ; sx
+
+    mov ecx, [r14 + rax * 4]
+    shr ecx, 24                 ; mask_a (0..255)
+    test ecx, ecx
+    jz .m_next_x
+    ; eff_a = (mask_a * tint_alpha + 127) / 255
+    imul ecx, [rsp + 60]
+    add ecx, 127
+    mov eax, ecx
+    shr eax, 8
+    lea ecx, [ecx + eax + 1]
+    shr ecx, 8
+    test ecx, ecx
+    jz .m_next_x
+
+    mov esi, [rsp + 56]         ; tint_argb
+    cmp ecx, 255
+    je .m_opaque
+
+    mov ebp, 255
+    sub ebp, ecx                ; inv_a
+    movsxd rbx, ebx
+    mov edi, [r13 + rbx * 4]    ; dst_pix
+
+    ; Blue
+    mov eax, esi
+    and eax, 0xFF
+    imul eax, ecx
+    mov edx, edi
+    and edx, 0xFF
+    imul edx, ebp
+    add eax, edx
+    add eax, 127
+    mov r8d, eax
+    shr r8d, 8
+    lea eax, [eax + r8d + 1]
+    shr eax, 8
+    mov r9d, eax
+
+    ; Green
+    mov eax, esi
+    shr eax, 8
+    and eax, 0xFF
+    imul eax, ecx
+    mov edx, edi
+    shr edx, 8
+    and edx, 0xFF
+    imul edx, ebp
+    add eax, edx
+    add eax, 127
+    mov r8d, eax
+    shr r8d, 8
+    lea eax, [eax + r8d + 1]
+    shr eax, 8
+    shl eax, 8
+    or r9d, eax
+
+    ; Red
+    mov eax, esi
+    shr eax, 16
+    and eax, 0xFF
+    imul eax, ecx
+    mov edx, edi
+    shr edx, 16
+    and edx, 0xFF
+    imul edx, ebp
+    add eax, edx
+    add eax, 127
+    mov r8d, eax
+    shr r8d, 8
+    lea eax, [eax + r8d + 1]
+    shr eax, 8
+    shl eax, 16
+    or r9d, eax
+    or r9d, 0xFF000000
+    mov [r13 + rbx * 4], r9d
+    jmp .m_next_x
+
+.m_opaque:
+    movsxd rbx, ebx
+    or esi, 0xFF000000
+    mov [r13 + rbx * 4], esi
+
+.m_next_x:
+    inc r15d
+    jmp .mx_loop
+
+.m_next_y:
+    inc r12d
+    jmp .my_loop
+
+.done:
+    add rsp, 72
+    pop rbp
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+.ret_now:
+    ret
+
+; ----------------------------------------------------------------------------
 ; fb_blit_image_tiled(rdi=fb_ptr, rsi=dst_x, rdx=dst_y, rcx=dst_w, r8=dst_h,
 ;                     r9=src_pixels, [rsp+8]=src_w, [rsp+16]=src_h,
 ;                     [rsp+24]=origin_x, [rsp+32]=origin_y, [rsp+40]=flags,
@@ -2796,11 +3042,205 @@ fb_fill_radial_gradient:
     ret
 
 ; ----------------------------------------------------------------------------
+; Internal: _fb_fill_rounded_rect_excl(rdi=fb, esi=rx, edx=ry, ecx=rw, r8d=rh,
+;   r9d=col, [rsp+8]=r, [rsp+16]=ex, [rsp+24]=ey, [rsp+32]=ew, [rsp+40]=eh, [rsp+48]=er)
+; Paints rounded rect [rx,ry,rw,rh] (radius r) EXCEPT pixels inside the
+; rounded exclusion box [ex,ey,ew,eh] (radius er). Used for both exterior
+; CSS box-shadow (clips interior border-box) and inset CSS box-shadow rings!
+; ----------------------------------------------------------------------------
+_fb_fill_rounded_rect_excl:
+    test ecx, ecx
+    jle .excl_ret
+    test r8d, r8d
+    jle .excl_ret
+    test r9d, 0xFF000000
+    jz .excl_ret
+
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 72                 ; 6 pushes + ret = 56; + 72 = 128 (16-byte aligned)
+
+    ; [rbp+16]=r, [rbp+24]=ex, [rbp+32]=ey, [rbp+40]=ew, [rbp+48]=eh, [rbp+56]=er
+    mov [rsp + 0], rdi          ; fb
+    mov [rsp + 8], esi          ; rx
+    mov [rsp + 12], edx         ; ry
+    mov [rsp + 16], ecx         ; rw
+    mov [rsp + 20], r8d         ; rh
+    mov [rsp + 24], r9d         ; col
+
+    ; Clamp outer r to min(rw/2, rh/2)
+    mov eax, [rbp + 16]
+    test eax, eax
+    jns .or_nn
+    xor eax, eax
+.or_nn:
+    mov ebx, ecx
+    shr ebx, 1
+    cmp eax, ebx
+    cmovg eax, ebx
+    mov ebx, r8d
+    shr ebx, 1
+    cmp eax, ebx
+    cmovg eax, ebx
+    mov [rsp + 28], eax         ; outer_r
+
+    ; Clamp inner er to min(ew/2, eh/2) if ew>0 && eh>0
+    mov eax, [rbp + 56]
+    test eax, eax
+    jns .ir_nn
+    xor eax, eax
+.ir_nn:
+    mov ebx, [rbp + 40]         ; ew
+    test ebx, ebx
+    jle .ir_zero
+    shr ebx, 1
+    cmp eax, ebx
+    cmovg eax, ebx
+    mov ebx, [rbp + 48]         ; eh
+    test ebx, ebx
+    jle .ir_zero
+    shr ebx, 1
+    cmp eax, ebx
+    cmovg eax, ebx
+    jmp .ir_set
+.ir_zero:
+    xor eax, eax
+.ir_set:
+    mov [rsp + 32], eax         ; inner_r
+
+    ; Active vertical clip bounds to avoid scanning off-screen rows
+    mov rdi, [rsp + 0]
+    call _fb_get_clip           ; eax=cx0, edx=cy0, r10d=cx1, r11d=cy1
+    cmp eax, r10d
+    jge .excl_done
+    cmp edx, r11d
+    jge .excl_done
+
+    mov r12d, [rsp + 12]        ; py_start = max(ry, cy0)
+    cmp r12d, edx
+    cmovl r12d, edx
+    mov r13d, [rsp + 12]
+    add r13d, [rsp + 20]        ; py_end = min(ry + rh, cy1)
+    cmp r13d, r11d
+    cmovg r13d, r11d
+
+.excl_row:
+    cmp r12d, r13d
+    jge .excl_done
+
+    ; Outer span [r14d, r15d)
+    mov edi, r12d
+    sub edi, [rsp + 12]         ; ly = py - ry
+    mov esi, [rsp + 20]         ; rh
+    mov edx, [rsp + 28]         ; outer_r
+    call _fb_round_inset        ; eax = dx
+    mov r14d, [rsp + 8]
+    add r14d, eax               ; ox0 = rx + dx
+    mov r15d, [rsp + 8]
+    add r15d, [rsp + 16]
+    sub r15d, eax               ; ox1 = rx + rw - dx
+    cmp r14d, r15d
+    jge .excl_next
+
+    ; Check if py falls inside exclusion box [ey, ey + eh) with ew > 0 && eh > 0
+    mov eax, [rbp + 40]         ; ew
+    test eax, eax
+    jle .excl_full_span
+    mov ecx, [rbp + 48]         ; eh
+    test ecx, ecx
+    jle .excl_full_span
+    mov edx, [rbp + 32]         ; ey
+    cmp r12d, edx
+    jl .excl_full_span
+    add edx, ecx
+    cmp r12d, edx
+    jge .excl_full_span
+
+    ; Compute inner exclusion span [ebx, ecx)
+    mov edi, r12d
+    sub edi, [rbp + 32]         ; py - ey
+    mov esi, [rbp + 48]         ; eh
+    mov edx, [rsp + 32]         ; inner_r
+    call _fb_round_inset        ; eax = idx
+    mov ebx, [rbp + 24]
+    add ebx, eax                ; ix0 = ex + idx
+    mov ecx, [rbp + 24]
+    add ecx, [rbp + 40]
+    sub ecx, eax                ; ix1 = ex + ew - idx
+    cmp ebx, ecx
+    jge .excl_full_span
+
+    ; Save ix1 in [rsp+36]
+    mov [rsp + 36], ecx
+
+    ; Left segment: [ox0, min(ox1, ix0))
+    mov ecx, r15d
+    cmp ecx, ebx
+    cmovg ecx, ebx
+    sub ecx, r14d
+    test ecx, ecx
+    jle .excl_right_seg
+    mov rdi, [rsp + 0]
+    mov esi, r14d
+    mov edx, r12d
+    mov r8d, 1
+    mov r9d, [rsp + 24]
+    call fb_fill_rect
+
+.excl_right_seg:
+    ; Right segment: [max(ox0, ix1), ox1)
+    mov esi, [rsp + 36]         ; ix1
+    cmp esi, r14d
+    cmovl esi, r14d
+    mov ecx, r15d
+    sub ecx, esi
+    test ecx, ecx
+    jle .excl_next
+    mov rdi, [rsp + 0]
+    mov edx, r12d
+    mov r8d, 1
+    mov r9d, [rsp + 24]
+    call fb_fill_rect
+    jmp .excl_next
+
+.excl_full_span:
+    mov rdi, [rsp + 0]
+    mov esi, r14d
+    mov edx, r12d
+    mov ecx, r15d
+    sub ecx, r14d
+    mov r8d, 1
+    mov r9d, [rsp + 24]
+    call fb_fill_rect
+
+.excl_next:
+    inc r12d
+    jmp .excl_row
+
+.excl_done:
+    add rsp, 72
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+.excl_ret:
+    ret
+
+; ----------------------------------------------------------------------------
 ; fb_draw_box_shadow(rdi=fb, esi=x, edx=y, ecx=w, r8d=h, r9d=sx,
 ;                    [rsp+8]=sy, [rsp+16]=blur, [rsp+24]=spread,
-;                    [rsp+32]=col, [rsp+40]=radius)
-; Soft 5-ring alpha-attenuated rounded box shadow (crisp when blur == 0),
-; clipped cleanly via active clip rect and fb_fill_rounded_rect_r.
+;                    [rsp+32]=col, [rsp+40]=radius_and_flags)
+; radius_and_flags: bits 0..15 = radius, bit 16 = inset flag (1=inset, 0=exterior).
+; Exterior shadows clip the element's interior border-box cleanly (CSS Backgrounds 3).
+; Inset shadows paint crisp inner rings or soft inner halos inside the border-box.
+; Blurred shadows use 8 smooth Gaussian-attenuated rings.
 ; ----------------------------------------------------------------------------
 fb_draw_box_shadow:
     cmp qword [rdi + FB_PIXELS], 0
@@ -2813,43 +3253,58 @@ fb_draw_box_shadow:
     push r13
     push r14
     push r15
-    sub rsp, 72                 ; 6 pushes + ret = 56; + 72 = 128 (16-byte aligned)
+    sub rsp, 88                 ; 6 pushes + ret = 56; + 88 = 144 (16-byte aligned)
 
     ; Args via rbp:
-    ; [rbp+16] = sy, [rbp+24] = blur, [rbp+32] = spread, [rbp+40] = col, [rbp+48] = radius
+    ; [rbp+16] = sy, [rbp+24] = blur, [rbp+32] = spread, [rbp+40] = col, [rbp+48] = radius_flags
     mov eax, [rbp + 40]         ; col
     mov r10d, eax
     shr r10d, 24                ; base_alpha
     test r10d, r10d
     jz .done
 
-    ; Base shadow box with offset + spread
+    ; Save original element border-box [x, y, w, h, orig_r]
+    mov [rsp + 0], rdi          ; fb
+    mov [rsp + 32], esi         ; orig_x
+    mov [rsp + 36], edx         ; orig_y
+    mov [rsp + 40], ecx         ; orig_w
+    mov [rsp + 44], r8d         ; orig_h
+    mov [rsp + 12], r10d        ; base_alpha
+    and eax, 0x00FFFFFF
+    mov [rsp + 16], eax         ; rgb_mask
+
+    mov eax, [rbp + 48]         ; radius_flags
+    mov edx, eax
+    and edx, 0xFFFF
+    mov [rsp + 48], edx         ; orig_r
+    test eax, 0x10000           ; inset flag?
+    jnz .inset_shadow
+
+    ; --- Exterior CSS box-shadow ---
     mov r11d, [rbp + 32]        ; spread (signed)
-    mov r12d, esi
+    mov r12d, [rsp + 32]
     add r12d, r9d
     sub r12d, r11d              ; bx = x + sx - spread
-    mov r13d, edx
+    mov r13d, [rsp + 36]
     add r13d, [rbp + 16]
     sub r13d, r11d              ; by = y + sy - spread
-    lea r14d, [ecx + r11d * 2]  ; bw = w + 2*spread
-    lea r15d, [r8d + r11d * 2]  ; bh = h + 2*spread
+    mov r14d, [rsp + 40]
+    lea r14d, [r14d + r11d * 2] ; bw = w + 2*spread
+    mov r15d, [rsp + 44]
+    lea r15d, [r15d + r11d * 2] ; bh = h + 2*spread
     test r14d, r14d
     jle .done
     test r15d, r15d
     jle .done
 
-    ; br = max(0, radius + spread)
-    mov ecx, [rbp + 48]         ; radius
+    ; br = max(0, orig_r + spread)
+    mov ecx, [rsp + 48]
     add ecx, r11d
     test ecx, ecx
     jns .br_ok
     xor ecx, ecx
 .br_ok:
-    mov [rsp + 0], rdi          ; fb
     mov [rsp + 8], ecx          ; br
-    mov [rsp + 12], r10d        ; base_alpha
-    and eax, 0x00FFFFFF
-    mov [rsp + 16], eax         ; rgb_mask
 
     ; Clamp blur to [0..64]
     mov eax, [rbp + 24]
@@ -2861,17 +3316,17 @@ fb_draw_box_shadow:
 .blur_ok:
     mov [rsp + 20], eax         ; blur (1..64)
 
-    ; 5 concentric alpha-attenuated rings (outermost k=0 .. innermost k=4)
-    xor ebx, ebx                ; k = 0..4
+    ; 8 concentric Gaussian-attenuated rings (outermost k=0 .. innermost k=7)
+    xor ebx, ebx                ; k = 0..7
 .ring_loop:
-    cmp ebx, 5
+    cmp ebx, 8
     jge .done
 
-    ; exp = (blur * (4 - k)) >> 2
-    mov eax, 4
+    ; exp = (blur * (7 - k)) >> 3
+    mov eax, 7
     sub eax, ebx
     imul eax, [rsp + 20]
-    shr eax, 2                  ; exp
+    shr eax, 3                  ; exp
     mov [rsp + 24], eax
 
     ; layer_a = (base_alpha * weight[k] + 128) >> 8
@@ -2903,10 +3358,20 @@ fb_draw_box_shadow:
     mov r10d, [rsp + 8]
     add r10d, eax               ; br + exp
 
-    sub rsp, 16
-    mov [rsp], r10d
-    call fb_fill_rounded_rect_r
-    add rsp, 16
+    sub rsp, 48
+    mov [rsp + 0], r10d         ; r
+    mov eax, [rsp + 48 + 32]    ; orig_x
+    mov [rsp + 8], eax
+    mov eax, [rsp + 48 + 36]    ; orig_y
+    mov [rsp + 16], eax
+    mov eax, [rsp + 48 + 40]    ; orig_w
+    mov [rsp + 24], eax
+    mov eax, [rsp + 48 + 44]    ; orig_h
+    mov [rsp + 32], eax
+    mov eax, [rsp + 48 + 48]    ; orig_r
+    mov [rsp + 40], eax
+    call _fb_fill_rounded_rect_excl
+    add rsp, 48
 
     inc ebx
     jmp .ring_loop
@@ -2918,14 +3383,190 @@ fb_draw_box_shadow:
     mov ecx, r14d
     mov r8d, r15d
     mov r9d, [rbp + 40]         ; full col
-    mov eax, [rsp + 8]          ; br
-    sub rsp, 16
-    mov [rsp], eax
-    call fb_fill_rounded_rect_r
-    add rsp, 16
+    sub rsp, 48
+    mov eax, [rsp + 48 + 8]     ; br
+    mov [rsp + 0], eax
+    mov eax, [rsp + 48 + 32]    ; orig_x
+    mov [rsp + 8], eax
+    mov eax, [rsp + 48 + 36]    ; orig_y
+    mov [rsp + 16], eax
+    mov eax, [rsp + 48 + 40]    ; orig_w
+    mov [rsp + 24], eax
+    mov eax, [rsp + 48 + 44]    ; orig_h
+    mov [rsp + 32], eax
+    mov eax, [rsp + 48 + 48]    ; orig_r
+    mov [rsp + 40], eax
+    call _fb_fill_rounded_rect_excl
+    add rsp, 48
+    jmp .done
+
+    ; --- Inset CSS box-shadow (paints ONLY inside [orig_x, orig_y, orig_w, orig_h)) ---
+.inset_shadow:
+    mov r11d, [rbp + 32]        ; spread (signed)
+    mov eax, [rbp + 16]         ; sy
+    ; Compute inner cutout:
+    ; in_l = max(0, spread + sx), in_r = max(0, spread - sx)
+    ; in_t = max(0, spread + sy), in_b = max(0, spread - sy)
+    mov r12d, r11d
+    add r12d, r9d               ; spread + sx
+    test r12d, r12d
+    jns .il_ok
+    xor r12d, r12d
+.il_ok:
+    mov r13d, r11d
+    sub r13d, r9d               ; spread - sx
+    test r13d, r13d
+    jns .ir_ok
+    xor r13d, r13d
+.ir_ok:
+    mov r14d, r11d
+    add r14d, eax               ; spread + sy
+    test r14d, r14d
+    jns .it_ok
+    xor r14d, r14d
+.it_ok:
+    mov r15d, r11d
+    sub r15d, eax               ; spread - sy
+    test r15d, r15d
+    jns .ib_ok
+    xor r15d, r15d
+.ib_ok:
+    ; Base inner cutout rect [ex, ey, ew, eh]
+    mov eax, [rsp + 32]
+    add eax, r12d               ; ex = orig_x + in_l
+    mov [rsp + 52], eax
+    mov eax, [rsp + 36]
+    add eax, r14d               ; ey = orig_y + in_t
+    mov [rsp + 56], eax
+    mov eax, [rsp + 40]
+    sub eax, r12d
+    sub eax, r13d               ; ew = orig_w - in_l - in_r
+    mov [rsp + 60], eax
+    mov eax, [rsp + 44]
+    sub eax, r14d
+    sub eax, r15d               ; eh = orig_h - in_t - in_b
+    mov [rsp + 64], eax
+    mov eax, [rsp + 48]
+    sub eax, r11d
+    test eax, eax
+    jns .inr_ok
+    xor eax, eax
+.inr_ok:
+    mov [rsp + 68], eax         ; inner_r
+
+    ; Clamp blur to [0..32]
+    mov eax, [rbp + 24]
+    test eax, eax
+    jle .inset_crisp
+    cmp eax, 32
+    jle .ib_blur_ok
+    mov eax, 32
+.ib_blur_ok:
+    mov [rsp + 20], eax
+    xor ebx, ebx                ; k = 0..5 (6 soft inner rings)
+.inset_ring:
+    cmp ebx, 6
+    jge .done
+    mov eax, 5
+    sub eax, ebx
+    imul eax, [rsp + 20]
+    shr eax, 3                  ; exp = (blur * (5 - k)) >> 3
+    mov [rsp + 24], eax
+    lea rdx, [rel fb_shadow_weights]
+    movzx ecx, byte [rdx + rbx]
+    imul ecx, [rsp + 12]
+    add ecx, 128
+    shr ecx, 8
+    test ecx, ecx
+    jnz .ila_nz
+    mov ecx, 1
+.ila_nz:
+    cmp ecx, 255
+    jle .ila_ok
+    mov ecx, 255
+.ila_ok:
+    shl ecx, 24
+    or ecx, [rsp + 16]          ; layer_col
+
+    mov eax, [rsp + 24]         ; exp
+    mov rdi, [rsp + 0]
+    mov esi, [rsp + 32]
+    mov edx, [rsp + 36]
+    mov ecx, [rsp + 40]
+    mov r8d, [rsp + 44]
+    mov r9d, ecx                ; wait - ecx was orig_w, restore layer_col!
+    mov r9d, [rsp + 16]
+    ; recompute layer_col cleanly into r9d
+    lea r10, [rel fb_shadow_weights]
+    movzx r11d, byte [r10 + rbx]
+    imul r11d, [rsp + 12]
+    add r11d, 128
+    shr r11d, 8
+    test r11d, r11d
+    jnz .ila2_nz
+    mov r11d, 1
+.ila2_nz:
+    cmp r11d, 255
+    jle .ila2_ok
+    mov r11d, 255
+.ila2_ok:
+    shl r11d, 24
+    or r9d, r11d
+
+    sub rsp, 48
+    mov r10d, [rsp + 48 + 48]   ; orig_r
+    mov [rsp + 0], r10d
+    mov r10d, [rsp + 48 + 52]
+    add r10d, eax               ; ex + exp
+    mov [rsp + 8], r10d
+    mov r10d, [rsp + 48 + 56]
+    add r10d, eax               ; ey + exp
+    mov [rsp + 16], r10d
+    mov r10d, [rsp + 48 + 60]
+    sub r10d, eax
+    sub r10d, eax               ; ew - 2*exp
+    mov [rsp + 24], r10d
+    mov r10d, [rsp + 48 + 64]
+    sub r10d, eax
+    sub r10d, eax               ; eh - 2*exp
+    mov [rsp + 32], r10d
+    mov r10d, [rsp + 48 + 68]
+    sub r10d, eax
+    test r10d, r10d
+    jns .ir2_ok
+    xor r10d, r10d
+.ir2_ok:
+    mov [rsp + 40], r10d
+    call _fb_fill_rounded_rect_excl
+    add rsp, 48
+    inc ebx
+    jmp .inset_ring
+
+.inset_crisp:
+    mov rdi, [rsp + 0]
+    mov esi, [rsp + 32]
+    mov edx, [rsp + 36]
+    mov ecx, [rsp + 40]
+    mov r8d, [rsp + 44]
+    mov r9d, [rbp + 40]         ; full col
+    sub rsp, 48
+    mov eax, [rsp + 48 + 48]    ; orig_r
+    mov [rsp + 0], eax
+    mov eax, [rsp + 48 + 52]    ; ex
+    mov [rsp + 8], eax
+    mov eax, [rsp + 48 + 56]    ; ey
+    mov [rsp + 16], eax
+    mov eax, [rsp + 48 + 60]    ; ew
+    mov [rsp + 24], eax
+    mov eax, [rsp + 48 + 64]    ; eh
+    mov [rsp + 32], eax
+    mov eax, [rsp + 48 + 68]    ; inner_r
+    mov [rsp + 40], eax
+    call _fb_fill_rounded_rect_excl
+    add rsp, 48
 
 .done:
-    add rsp, 72
+    add rsp, 88
     pop r15
     pop r14
     pop r13
@@ -2968,9 +3609,13 @@ fb_measure_text_styled:
     test eax, eax
     jz .bitmap_measure
 
-    ; Set TrueType style (bits 0..2: Bold, Mono, Italic)
+    ; Set TrueType style (bits 0..2: Bold, Mono, Italic; bit 6 -> bit 3: Serif)
     mov edi, r15d
     and edi, 7
+    mov eax, r15d
+    and eax, 0x40
+    shr eax, 3
+    or edi, eax
     call ttf_set_style
 
     ; Check if synthetic bold (+1px/glyph) needed: (bold && !mono && !has_bold_font)
@@ -3157,9 +3802,13 @@ fb_draw_text_styled:
     test eax, eax
     jz .bitmap_styled
 
-    ; Activate requested TrueType style (bits 0..2: Bold, Mono, Italic)
+    ; Activate requested TrueType style (bits 0..2: Bold, Mono, Italic; bit 6 -> bit 3: Serif)
     mov edi, [rsp + 28]
     and edi, 7
+    mov eax, [rsp + 28]
+    and eax, 0x40
+    shr eax, 3
+    or edi, eax
     call ttf_set_style
 
     ; Determine whether synthetic bold fallback is needed

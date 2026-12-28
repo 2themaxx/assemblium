@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # scripts/bench_compare.sh
-# Reproducible comparison benchmark for Assemblium v0.9.0 (measured live on this host)
+# Reproducible comparison benchmark for Assemblium v0.9.1 (measured live on this host)
 # vs. Chromium, Lightpanda, Obscura, and Blood Browser (clearly labeling live host
 # measurements vs. published/cited upstream reference metrics).
 
@@ -19,7 +19,7 @@ SIZE_KB=$(awk "BEGIN {printf \"%.1f\", ${SIZE_BYTES}/1024}")
 ASM_LINES=$(wc -l "${ROOT_DIR}"/include/*.inc "${ROOT_DIR}"/src/*.asm "${ROOT_DIR}"/src/*/*.asm 2>/dev/null | tail -n 1 | awk '{print $1}')
 
 echo "================================================================================"
-echo " Assemblium v0.9.0 — Reproducible Comparison Benchmark"
+echo " Assemblium v0.9.1 — Reproducible Comparison Benchmark"
 echo "================================================================================"
 echo "Host CPU : $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs)"
 echo "Kernel   : $(uname -srm)"
@@ -94,13 +94,13 @@ fi
 
 echo "| Engine | Language / Runtime | Binary / Image Size | Shared Libs | Cold Launch (p50) | 12k-Row Extract | Peak RSS (Real Pages) | Source |"
 echo "|---|---|---:|---:|---:|---:|---:|---|"
-echo "| **Assemblium v0.9.0** | **100% Pure x86-64 NASM ASM** | **${SIZE_KB} KB** (static ELF & \`FROM scratch\`) | **0** | **${COLD_P50} ms** | **${EX12K_P50} ms** | **${RSS_GOOGLE}–${RSS_WIKI} MB** (Google/Wiki/SPA: ${RSS_SPA} MB) | **Measured live (this host)** |"
+echo "| **Assemblium v0.9.1** | **100% Pure x86-64 NASM ASM** | **${SIZE_KB} KB** (static ELF & \`FROM scratch\`) | **0** | **${COLD_P50} ms** | **${EX12K_P50} ms** | **${RSS_GOOGLE}–${RSS_WIKI} MB** (Google/Wiki/SPA: ${RSS_SPA} MB) | **Measured live (this host)** |"
 echo "| Chromium (Blink + V8) | C++ / Rust | ~250–350 MB (~1.2 GB container) | ~60+ .so | ${CHROMIUM_COLD} | ~150–400 ms | ~150–450 MB | ${CHROMIUM_SRC} |"
 echo "| Lightpanda (Headless) | Zig + V8 | ~70–90 MB | glibc/sys | ~15–40 ms | ~20–45 ms | ~25–60 MB | Cited upstream reference |"
 echo "| Obscura / Servo-class | Rust / C++ | ~40–120 MB | glibc/sys | ~40–120 ms | ~40–100 ms | ~50–150 MB | Cited reference range |"
 echo "| Blood Browser (Minimal) | C / minimal | ~1–15 MB | libc/TLS | ~5–25 ms | n/a | ~10–30 MB | Cited reference range |"
 echo ""
-echo "Additional Live Assemblium v0.9.0 Metrics:"
+echo "Additional Live Assemblium v0.9.1 Metrics:"
 echo "  - 1280x800 headless --screenshot p50 : ${SHOT_P50} ms"
 echo "  - Pure-ASM JS W^X x86-64 JIT speedup : ${JIT_SPEEDUP}"
 echo "  - Unmodified doomgeneric WASM JIT    : ${DOOM_FPS}"

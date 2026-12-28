@@ -348,7 +348,10 @@
 %define CE_SHADOW_SPREAD        308     ; dword (signed px)
 %define CE_GRID_MIN_PX          312     ; dword (px for repeat(auto-fit/fill, minmax(Xpx, 1fr)))
 %define CE_GRID_COL0_PX         316     ; dword (fixed px width of column 0 in mixed tracks e.g. 15.5rem 1fr)
-%define CE_SIZE                 320
+%define CE_MASK_URL_PTR         320     ; qword (CSS mask-image / -webkit-mask-image url(...) string)
+%define CE_MASK_URL_LEN         328     ; dword (length of mask URL string)
+%define CE_MASK_IMG_IDX         332     ; dword (0=unloaded, img_idx+1=loaded ImageAsset slot)
+%define CE_SIZE                 336
 
 ; CE_EXTRA_FLAGS bits
 %define CEEF_ML_AUTO            0x01

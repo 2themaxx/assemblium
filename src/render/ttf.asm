@@ -19,7 +19,7 @@ extern mem_alloc_pages, mem_zero
 %define TTF_MAX_EDGES       4096
 %define TTF_MAX_ISECTS      256
 %define TTF_BEZIER_STEPS    8
-%define TTF_MAX_FONTS       6
+%define TTF_MAX_FONTS       7
 
 ; Named font slot indices
 %define TF_SLOT_REG         0
@@ -28,11 +28,13 @@ extern mem_alloc_pages, mem_zero
 %define TF_SLOT_ARABIC      3
 %define TF_SLOT_FB1         4
 %define TF_SLOT_FB2         5
+%define TF_SLOT_SERIF_BOLD  6
 
 ; Style flag bits for ttf_set_style
 %define TTF_STYLE_BOLD      1
 %define TTF_STYLE_MONO      2
 %define TTF_STYLE_ITALIC    4
+%define TTF_STYLE_SERIF     8
 
 ; TtfFont descriptor (128 bytes each, for primary + up to 2 fallback fonts)
 %define TF_ACTIVE           0       ; dword
@@ -100,6 +102,8 @@ ttf_mono_fb_path:   db "/usr/share/fonts/truetype/liberation/LiberationMono-Regu
 ttf_arabic_path:    db "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf", 0
 ttf_fallback1_path: db "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", 0
 ttf_fallback2_path: db "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf", 0
+ttf_serif_bold_path: db "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf", 0
+ttf_serif_bold_fb:  db "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf", 0
 ttf_dbl_half:       dq 0.5
 ttf_dbl_quarter:    dq 0.25
 ttf_dbl_one:        dq 1.0
@@ -113,6 +117,8 @@ ttf_sub_offsets:    dq 0.125, 0.375, 0.625, 0.875
 ttf_order_reg:      db TF_SLOT_REG, TF_SLOT_ARABIC, TF_SLOT_FB1, TF_SLOT_FB2, -1
 ttf_order_bold:     db TF_SLOT_BOLD, TF_SLOT_REG, TF_SLOT_ARABIC, TF_SLOT_FB1, TF_SLOT_FB2, -1
 ttf_order_mono:     db TF_SLOT_MONO, TF_SLOT_REG, TF_SLOT_ARABIC, TF_SLOT_FB1, TF_SLOT_FB2, -1
+ttf_order_serif:    db TF_SLOT_FB2, TF_SLOT_REG, TF_SLOT_ARABIC, TF_SLOT_FB1, -1
+ttf_order_serif_b:  db TF_SLOT_SERIF_BOLD, TF_SLOT_FB2, TF_SLOT_BOLD, TF_SLOT_REG, TF_SLOT_ARABIC, TF_SLOT_FB1, -1
 
 ; Compact 42-entry Arabic Presentation Forms-B table for U+0621..U+064A
 ; Each entry: dw isolated, final, initial, medial (0 = form does not exist)
@@ -410,10 +416,10 @@ ttf_is_active:
 
 ; ============================================================================
 ; ttf_set_style(edi=style_flags)
-; bit 0 (1) = Bold, bit 1 (2) = Monospace, bit 2 (4) = Italic
+; bit 0 (1) = Bold, bit 1 (2) = Monospace, bit 2 (4) = Italic, bit 3 (8) = Serif
 ; ============================================================================
 ttf_set_style:
-    and edi, 7
+    and edi, 15
     mov [rel g_ttf_style], edi
     ret
 
@@ -1115,12 +1121,27 @@ ttf_init:
     inc dword [rel g_ttf_font_cnt]
 
 .load_fb2:
-    ; Slot 5 (Unicode fallback 2): DejaVuSerif.ttf
+    ; Slot 5 (Unicode fallback 2 / Serif Regular): DejaVuSerif.ttf
     lea rdi, [rel ttf_fallback2_path]
     lea rsi, [rbx + TF_SLOT_FB2 * TF_STRUCT_SIZE]
     call _ttf_load_file_into
     test eax, eax
+    jz .load_serif_bold
+    inc dword [rel g_ttf_font_cnt]
+
+.load_serif_bold:
+    ; Slot 6 (Serif Bold): DejaVuSerif-Bold.ttf -> fallback LiberationSerif-Bold.ttf
+    lea rdi, [rel ttf_serif_bold_path]
+    lea rsi, [rbx + TF_SLOT_SERIF_BOLD * TF_STRUCT_SIZE]
+    call _ttf_load_file_into
+    test eax, eax
+    jnz .sb_ok
+    lea rdi, [rel ttf_serif_bold_fb]
+    lea rsi, [rbx + TF_SLOT_SERIF_BOLD * TF_STRUCT_SIZE]
+    call _ttf_load_file_into
+    test eax, eax
     jz .finalize
+.sb_ok:
     inc dword [rel g_ttf_font_cnt]
 
 .finalize:
@@ -2496,9 +2517,19 @@ _ttf_get_glyph_slot:
     mov eax, [rel g_ttf_style]
     test eax, TTF_STYLE_MONO
     jnz .ord_mono
+    test eax, TTF_STYLE_SERIF
+    jnz .ord_serif_chk
     test eax, TTF_STYLE_BOLD
     jnz .ord_bold
     lea r15, [rel ttf_order_reg]
+    jmp .ord_go
+.ord_serif_chk:
+    test eax, TTF_STYLE_BOLD
+    jnz .ord_serif_bold
+    lea r15, [rel ttf_order_serif]
+    jmp .ord_go
+.ord_serif_bold:
+    lea r15, [rel ttf_order_serif_b]
     jmp .ord_go
 .ord_mono:
     lea r15, [rel ttf_order_mono]

@@ -390,6 +390,7 @@ g_svg_xml_len:      resq 1
 g_svg_em_px:        resq 1
 g_svg_w:            resd 1
 g_svg_h:            resd 1
+g_svg_root_has_vb:  resd 1
 g_svg_edge_cnt:     resd 1
 g_svg_seg_cnt:      resd 1
 g_svg_sp:           resd 1
@@ -3391,6 +3392,17 @@ _svg_draw_line:
     movsd xmm1, [rsp + 8]
     movsd xmm2, [rsp + 16]
     call _svg_add_seg
+    ; Inside <use>/<symbol> with CSS-styled stroke (e.g. Feather/Lucide icons), fall back to currentColor
+    cmp dword [rel g_svg_use_dep], 0
+    jle .dl_stroke
+    call _svg_cur_state
+    cmp byte [rax + SST_HAS_STROKE], 0
+    jne .dl_stroke
+    mov byte [rax + SST_HAS_STROKE], 1
+    mov byte [rax + SST_STROKE_IS_CC], 1
+    movsd xmm0, [rel svg_d2]
+    movsd [rax + SST_STROKE_W], xmm0
+.dl_stroke:
     call _svg_stroke_segs
     add rsp, 40
     ret
@@ -3477,7 +3489,18 @@ _svg_draw_poly:
     test ebx, ebx
     jz .only_stroke
     call _svg_fill_edges
+    jmp .do_stroke_poly
 .only_stroke:
+    cmp dword [rel g_svg_use_dep], 0
+    jle .do_stroke_poly
+    call _svg_cur_state
+    cmp byte [rax + SST_HAS_STROKE], 0
+    jne .do_stroke_poly
+    mov byte [rax + SST_HAS_STROKE], 1
+    mov byte [rax + SST_STROKE_IS_CC], 1
+    movsd xmm0, [rel svg_d2]
+    movsd [rax + SST_STROKE_W], xmm0
+.do_stroke_poly:
     call _svg_stroke_segs
 .done:
     add rsp, 64
@@ -5337,13 +5360,28 @@ _svg_draw_use:
 .dom_sym:
     call _svg_push_state
     call _svg_apply_common_attrs
-    ; If target <symbol> has viewBox and <use> had width/height, map it
-    movsd xmm0, [rbp - 80]
-    ucomisd xmm0, [rel svg_d0]
+    ; If target <symbol> has viewBox, map it using <use width/height>, OR outer <svg> canvas
+    ; ONLY when outer <svg> itself had no viewBox (avoids double-scaling viewBox on <svg> + <symbol>!)
+    movsd xmm4, [rbp - 80]
+    movsd xmm5, [rbp - 88]
+    ucomisd xmm4, [rel svg_d0]
+    ja .ds_w_ok
+    cmp dword [rel g_svg_root_has_vb], 0
+    jne .dom_sym_kids
+    cvtsi2sd xmm4, dword [rel g_svg_w]
+.ds_w_ok:
+    ucomisd xmm5, [rel svg_d0]
+    ja .ds_h_ok
+    cmp dword [rel g_svg_root_has_vb], 0
+    jne .dom_sym_kids
+    cvtsi2sd xmm5, dword [rel g_svg_h]
+.ds_h_ok:
+    ucomisd xmm4, [rel svg_d0]
     jbe .dom_sym_kids
-    movsd xmm0, [rbp - 88]
-    ucomisd xmm0, [rel svg_d0]
+    ucomisd xmm5, [rel svg_d0]
     jbe .dom_sym_kids
+    movsd [rbp - 80], xmm4
+    movsd [rbp - 88], xmm5
     lea rdi, [rel sa_viewbox]
     mov esi, 7
     lea rdx, [rbp - 96]
@@ -5519,6 +5557,8 @@ _svg_setup_canvas:
     call _svg_parse_viewbox
     mov [rbp - 116], eax
 .no_vb:
+    mov eax, [rbp - 116]
+    mov [rel g_svg_root_has_vb], eax
 
     ; Check preserveAspectRatio="none"
     lea rdi, [rel sa_par]
