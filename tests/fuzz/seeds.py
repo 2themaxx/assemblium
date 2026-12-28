@@ -552,6 +552,37 @@ def generate_seed_dir(seed_root: str) -> None:
             _read_trunc("demo/mandelbrot.wasm", 8192),
             _read_trunc("demo/doom.wasm", 24576),
         ],
+        "mp4": [
+            b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomavc1\x00\x00\x00\x08moov",
+            b"\x00\x00\x00\x14ftypmp42\x00\x00\x00\x00mp42\x00\x00\x00\x20moov\x00\x00\x00\x18trak\x00\x00\x00\x10mdia\x00\x00\x00\x08minf",
+            _read_trunc("demo/assemblium-demo.mp4", 16384),
+        ],
+        "h264": [
+            b"\x00\x00\x00\x01\x67\x42\x00\x1e\x9a\x74\x05\x01\xed\x00\x80\x00\x00\x00\x01\x68\xce\x3c\x80\x00\x00\x00\x01\x65\x88\x84\x21\xa0",
+            b"\x00\x00\x01\x67\x42\xc0\x0d\xd9\x00\xa0\x47\xfe\xb0\x11\x00\x00\x03\x00\x01\x00\x00\x03\x00\x3c\x0f\x14\x29\x96\x00\x00\x01\x68\xeb\xe3\xcb\x22\xc0",
+        ],
+        "audio_dec": [
+            b"RIFF\x34\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x02\x00\x44\xac\x00\x00\x10\xb1\x02\x00\x04\x00\x10\x00data\x10\x00\x00\x00" + b"\x00\x10\x00\xf0" * 4,
+            b"RIFF\x40\x00\x00\x00WAVEfmt \x14\x00\x00\x00\x11\x00\x01\x00\x44\xac\x00\x00\x00\x00\x00\x00\x08\x00\x04\x00\x02\x00\x09\x00data\x10\x00\x00\x00" + b"\x12\x34\x56\x78" * 4,
+        ],
+        "wgsl_jit": [
+            b"@group(0) @binding(0) var<storage, read_write> outBuf: array<f32>;\n@compute @workgroup_size(8) fn main(@builtin(global_invocation_id) gid: vec3<u32>) { let i = gid.x; outBuf[i] = clamp(sqrt(abs(outBuf[i])) * 2.5 + 1.0, 0.0, 100.0); }\n",
+            b"@fragment fn fs_main(@builtin(position) p: vec4f) -> @location(0) vec4f { let uv = p.xy / 320.0; return vec4f(uv.x, uv.y, sin(uv.x + uv.y), 1.0); }\n",
+        ],
+        "extensions_mv3": [
+            b"https://ads.doubleclick.net/pagead/ad-banner.js?id=123",
+            b"https://www.google-analytics.com/analytics.js",
+            b"https://example.com/static/tracker.js?v=1",
+            b"http://127.0.0.1:8080/index.html",
+        ],
+        "vp8_enc": [
+            bytes([(i * 13) & 255 for i in range(64 * 64 * 4)]),
+            bytes([((i // 4) ^ (i * 7)) & 255 for i in range(32 * 32 * 4)]),
+        ],
+        "pdf_view": [
+            b"%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >> endobj\n4 0 obj << /Length 44 >> stream\nBT /F1 18 Tf 72 720 Td (Hello PDF!) Tj ET\nendstream endobj\nxref\n0 5\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \n0000000202 00000 n \ntrailer << /Size 5 /Root 1 0 R >>\nstartxref\n296\n%%EOF\n",
+            b"%PDF-1.5\n1 0 obj << /Type /XRef /W [1 2 1] /Size 2 /Length 8 >> stream\n\x00\x00\x00\xff\x01\x00\x09\x00\nendstream endobj\nstartxref\n9\n%%EOF\n",
+        ],
     }
 
     adv = _make_adv_media_seeds()

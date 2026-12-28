@@ -24,7 +24,7 @@ extern http_fetch, http_fetch_batch_same_origin, http_response_free, http_set_pr
 extern dom_init, dom_reset, dom_free, html_parse, dom_get_attr
 extern css_apply_document, css_parse_external_sheet, css_get_fontface_url
 extern css_set_viewport, css_get_import_url
-extern js_vm_init, js_vm_free, js_run_scripts, js_trigger_click, js_vm_get_jit_used
+extern js_vm_init, js_vm_free, js_run_scripts, js_eval, js_trigger_click, js_vm_get_jit_used
 extern js_has_raf, js_tick_timers, js_dispatch_key
 extern js_jit_bench, js_jit_reset_wasm
 extern cli_render_markdown, cli_render_text, cli_render_links
@@ -32,17 +32,23 @@ extern png_decode, png_encode, jpeg_decode
 extern gif_decode, gif_tick_animations, gif_reset_animations
 extern svg_decode_xml, svg_render_dom_node
 extern webp_decode, webm_decode, webm_tick_videos, webm_reset_videos
+extern mp4_is_mp4, mp4_decode, mp4_tick_videos, mp4_reset_videos, mp4_video_control, mp4_video_get_state
 extern woff_load, woff2_load
 extern storage_init, sw_intercept_fetch
+extern ext_init, ext_load_dir, ext_get_loaded_count, ext_get_blocked_count, ext_reset_page_stats
+extern ext_match_content_css, ext_match_content_js
 extern alsa_init, wasi_set_wad_path
 extern ttf_init, ttf_is_active
 extern canvas_reset_all
 extern webgl_reset
+extern webgpu_reset, webgpu_get_jit_count, webgpu_get_jit_entry
 extern audio_reset, audio_write_wav
 extern pdf_export_file
+extern pdf_view_is_pdf, pdf_view_load, pdf_view_render_page, pdf_view_handle_click, pdf_view_handle_key, pdf_view_close
 extern fb_init, fb_resize, fb_free
 extern layout_init, layout_free, layout_build, layout_paint, layout_hit_test
 extern devtools_handle_click, devtools_handle_key
+extern devtools_set_wgsl_jit_cb, devtools_pick_node_at, devtools_paint_picker_overlay, devtools_apply_style_edit
 extern x11_connect, x11_set_title, x11_present, x11_poll_event, x11_close
 extern wl_is_available, wl_connect, wl_set_title, wl_present, wl_poll_event, wl_close
 extern cdp_init, cdp_close, cdp_serve_once
@@ -52,7 +58,7 @@ extern mcp_serve_loop
 
 section .rodata
 str_version:
-    db "Assemblium 0.7.0 (Linux x86-64, pure NASM assembly, 0 shared libraries)", 10, 0
+    db "Assemblium 0.8.0 (Linux x86-64, pure NASM assembly, 0 shared libraries)", 10, 0
 str_usage:
     db "Usage: assemblium [OPTIONS] [URL]", 10
     db "Options:", 10
@@ -79,7 +85,8 @@ str_usage:
     db "  --insecure                    Disable X.509 cert verification (opt-in)", 10
     db "  --js-bench                    Benchmark pure-ASM JS interpreter vs x86-64 JIT", 10
     db "  --devtools                    Open GUI with F12 DevTools drawer active", 10
-    db "  --devtools-tab <0..4>         Initial DevTools tab (0=Elem 1=Net 2=Con 3=JIT 4=Sys)", 10
+    db "  --devtools-tab <0..5>         Initial DevTools tab (0=Elem 1=Net 2=Con 3=JIT 4=Sys 5=Perf)", 10
+    db "  --load-extension=<dir>        Load unpacked Chrome Manifest V3 extension(s)", 10
     db "  --find <query>                Open Ctrl+F Find Bar with query", 10
     db "  --mcp                         Run stdio Model Context Protocol (MCP) server", 10
     db "  --remote-debugging-port=<N>   Start Playwright-compatible CDP server on 127.0.0.1:N", 10, 0
@@ -97,6 +104,8 @@ opt_audio_out:  db "--audio-out", 0
 opt_font:       db "--font", 0
 opt_data_dir:   db "--data-dir", 0
 opt_wad:        db "--wad", 0
+opt_load_ext:   db "--load-extension", 0
+opt_load_ext_eq:db "--load-extension=", 0
 opt_width:      db "--width", 0
 opt_height:     db "--height", 0
 opt_http3:      db "--http3", 0
@@ -204,7 +213,7 @@ str_post:       db "post"
 str_https_pre:  db "https://"
 str_file_pre:   db "file://"
 str_about_url:  db "assemblium://about", 0
-str_console_wel:db "Assemblium v0.7.0 JS Console (CSS4 + ES2022+ JS, React 18/Preact/htmx, W^X JS/WASM+WASI JIT, WebRTC, WebGL)", 10, 0
+str_console_wel:db "Assemblium v0.8.0 JS Console (CSS4 + ES2022+ 86.5% Test262, W^X JS/WASM/WGSL AVX2 JIT, H.264 MP4, MV3, PDF, WebRTC Video)", 10, 0
 str_err_html_1: db "<html><body style='background:#fff;color:#1f2328;padding:32px'><h1>Connection / TLS Error</h1><p>Assemblium could not load: <b>", 0
 str_err_html_2: db "</b></p><p>Possible cause: TLS X.509 certificate verification failed (fail-closed), DNS error, or network unreachable.</p></body></html>", 0
 
@@ -222,8 +231,8 @@ about_html_p1:
     db "a{color:#58a6ff;}"
     db "</style></head><body>"
     db "<div class='hero'><center>"
-    db "<h1>Assemblium v0.7.0</h1>"
-    db "<p class='dim'>100% Pure x86-64 NASM Assembly Web Browser &mdash; Zero C/Rust, Zero libc, Zero Shared Libraries</p>"
+    db "<h1>Assemblium v0.8.0</h1>"
+    db "<p class='dim'>100% Pure x86-64 NASM Assembly Web Browser &mdash; Under 1 MB Static ELF, Zero C/Rust, Zero libc, Zero Shared Libraries</p>"
     db "<p class='ok'>Static ELF: ", 0
 about_html_p2:
     db " KB (", 0
@@ -239,28 +248,28 @@ about_html_p3c:
     db "<div class='grid'>"
     db "<div class='card'><h2>Security, Isolation &amp; Modern Net</h2>"
     db "<p><span class='pq'>Post-Quantum TLS 1.3:</span> FIPS 203 ML-KEM-768 + X25519 (0x11EC) over QUIC v1 / HTTP/3</p>"
-    db "<p><span class='ok'>Brotli &amp; WebRTC:</span> RFC 7932 Brotli (br), WOFF2, STUN/ICE/DTLS/SCTP WebRTC DataChannel</p>"
-    db "<p><span class='ok'>Site Isolation &amp; Storage:</span> Landlock + seccomp-bpf + memfd SHM, ServiceWorker, HTTP Cache &amp; IndexedDB</p>"
-    db "<p><span class='ok'>Automation &amp; Display:</span> Stock Playwright CDP, MCP stdio, Raw X11, Raw Wayland &amp; Raw ALSA</p>"
+    db "<p><span class='ok'>MV3 Extensions &amp; WebRTC Video:</span> Chrome Manifest V3 DNR (&lt;1 us), 2-Process VP8 + DTLS-SRTP Video Call</p>"
+    db "<p><span class='ok'>Site Isolation &amp; Storage:</span> Landlock + seccomp-bpf + memfd SHM, Brotli, WOFF2, ServiceWorker &amp; IndexedDB</p>"
+    db "<p><span class='ok'>Automation &amp; Interactive F12:</span> Box-Model Picker, Live CSS Editor, Perf Flamegraph, Playwright CDP &amp; MCP</p>"
     db "</div>"
-    db "<div class='card'><h2>ES2022+ JS, WASI JIT &amp; Standards</h2>"
-    db "<p><span class='cy'>ES2022+ &amp; Frameworks:</span> Runs unmodified React 18, Preact, htmx, ES Modules, Proxy, Promise &amp; live SPAs</p>"
-    db "<p><span class='cy'>Full wasm32 + WASI JIT:</span> W^X x86-64 JIT running unmodified doomgeneric + freedoom1.wad &amp; sqlite3.wasm</p>"
-    db "<p><span class='cy'>W3C Acid1/Acid2 &amp; Unicode:</span> Canonical Acid2 smiley (0 red px), Unicode BMP TrueType, WOFF2, WebP/WebM</p>"
-    db "<p><span class='cy'>Graphics &amp; Export:</span> CSS2.1/CSS3 Grid &amp; Flexbox, SSE2 3D WebGL, SVG, PNG/JPEG/GIF, PDF 1.4</p>"
+    db "<div class='card'><h2>JIT Compilers, Media &amp; Web Standards</h2>"
+    db "<p><span class='cy'>WebGPU AVX2 + WASI + JS JIT:</span> 3 strict W^X JITs &mdash; WGSL AVX2/FMA 3D, DOOM (1,614 FPS), SQLite 3.55, 99.87% WASM</p>"
+    db "<p><span class='cy'>H.264 MP4 &amp; Native PDF Viewer:</span> Pure-ASM H.264 Baseline (45 dB PSNR) + ALSA Audio + Built-In PDF 1.4-1.7 Renderer</p>"
+    db "<p><span class='cy'>ES2022+ &amp; Frameworks:</span> 86.5% TC39 Test262 (173/200), unmodified React 18, Preact 10, htmx 2 &amp; live SPAs</p>"
+    db "<p><span class='cy'>Chrome-Grade CSS4 &amp; Acid2:</span> @layer/@supports/Nesting/oklch/RTL Arabic BiDi + Canonical Acid2 (0 red px)</p>"
     db "</div></div>"
     db "<div class='grid'>"
     db "<div class='card'><h2>Live Post-Quantum HTTPS / HTTP/3 / Brotli Sites</h2>"
-    db "<p><a href='https://www.google.com/?hl=en'>Google Search (Live PQ X25519MLKEM768 + HTTP/3 + X.509)</a></p>"
-    db "<p><a href='https://en.wikipedia.org/wiki/X86-64'>Wikipedia: x86-64 (Unicode BMP TrueType + JPEG + SVG + HTTP/2)</a></p>"
-    db "<p><a href='https://news.ycombinator.com/'>Hacker News</a> &middot; <a href='https://preactjs.com/'>PreactJS SPA</a> &middot; <a href='https://github.com/torvalds/linux'>GitHub Linux</a></p>"
+    db "<p><a href='https://www.google.com/?hl=en'>Google Search (Live PQ X25519MLKEM768 + HTTP/3 + RTL Arabic)</a></p>"
+    db "<p><a href='https://react.dev/'>React.dev</a> &middot; <a href='https://github.com/torvalds/linux'>GitHub Linux</a> &middot; <a href='https://en.wikipedia.org/wiki/X86-64'>Wikipedia x86-64</a></p>"
+    db "<p><a href='https://svelte.dev/'>Svelte.dev</a> &middot; <a href='https://preactjs.com/'>PreactJS</a> &middot; <a href='https://news.ycombinator.com/'>Hacker News</a> &middot; <a href='https://lobste.rs/'>Lobsters</a></p>"
     db "<p><a href='https://cloudflare.com/'>Cloudflare (Live HTTP/3 + Brotli)</a> &middot; <a href='https://htmx.org/'>htmx.org</a></p>"
     db "</div>"
     db "<div class='card'><h2>Third-Party Proofs &amp; Built-In Demos</h2>"
-    db "<p><a href='file://demo/doom_real.html'>Real Unmodified DOOM (ozkl/doomgeneric.wasm + freedoom1.wad)</a></p>"
-    db "<p><a href='file://tests/fixtures/acid2_w3c.html'>Canonical W3C Acid2</a> &middot; <a href='file://tests/fixtures/acid1_w3c.htm'>Canonical W3C Acid1</a> &middot; <a href='file://demo/webrtc.html'>WebRTC P2P</a></p>"
-    db "<p><a href='file://demo/offline_pwa.html'>Offline PWA (SW + IDB)</a> &middot; <a href='file://demo/webgl.html'>SSE2 3D WebGL</a> &middot; <a href='file://demo/video.html'>VP8 WebM</a></p>"
-    db "<p><a href='file://demo/wasm_demo.html'>WASM Mandelbrot</a> &middot; <a href='file://demo/raycaster.html'>3D Raycaster</a> &middot; <a href='file://demo/audio.html'>Web Audio</a></p>"
+    db "<p><a href='file://demo/doom_real.html'>Real Unmodified DOOM</a> &middot; <a href='file://demo/webgpu.html'>WebGPU AVX2 3D</a> &middot; <a href='file://demo/video_mp4.html'>H.264 MP4 Video</a></p>"
+    db "<p><a href='file://demo/webrtc_video.html'>WebRTC Video Call</a> &middot; <a href='file://tests/fixtures/acid2_w3c.html'>Canonical W3C Acid2</a> &middot; <a href='file://demo/offline_pwa.html'>Offline PWA</a></p>"
+    db "<p><a href='file://demo/webgl.html'>SSE2 3D WebGL</a> &middot; <a href='file://demo/wasm_demo.html'>WASM Mandelbrot</a> &middot; <a href='file://demo/raycaster.html'>3D Raycaster</a></p>"
+    db "<p><a href='file://demo/audio.html'>Web Audio DSP</a> &middot; <a href='file://demo/video.html'>VP8 WebM</a> &middot; <a href='file://tests/fixtures/acid1_w3c.htm'>Canonical W3C Acid1</a></p>"
     db "</div></div></body></html>", 0
 
 section .bss
@@ -332,7 +341,13 @@ _start:
     mov dword [rel g_state + BS_PREFER_H3], 1
     mov dword [rel g_state + BS_FOCUSED_NODE], -1
     mov dword [rel g_state + BS_HOVER_NODE], -1
+    mov dword [rel g_state + BS_PICKER_NODE], -1
+    mov dword [rel g_state + BS_SELECTED_NODE], -1
     mov dword [rel g_state + BS_HIST_POS], -1
+    call ext_init
+    lea rdi, [rel webgpu_get_jit_count]
+    lea rsi, [rel webgpu_get_jit_entry]
+    call devtools_set_wgsl_jit_cb
     mov dword [rel g_state + BS_CDP + CDP_LISTEN_FD], -1
     mov dword [rel g_state + BS_CDP + CDP_CLIENT_FD], -1
     mov dword [rel g_state + BS_TAB_COUNT], 1
@@ -427,7 +442,7 @@ _start:
     add rsp, 16
     cmp eax, 0
     jl .arg_next
-    cmp eax, DTAB_SYS
+    cmp eax, DTAB_PERF
     jg .arg_next
     mov [rel g_opt_dt_tab], eax
     mov dword [rel g_opt_devtools], 1
@@ -572,12 +587,40 @@ _start:
     lea rsi, [rel opt_wad]
     call str_cmp
     test rax, rax
-    jnz .chk_find
+    jnz .chk_load_ext
     inc rbx
     cmp rbx, r12
     jae .args_done
     mov rax, [r13 + rbx*8]
     mov [rel g_opt_wad], rax
+    jmp .arg_next
+
+.chk_load_ext:
+    mov rdi, r15
+    lea rsi, [rel opt_load_ext]
+    call str_cmp
+    test rax, rax
+    jnz .chk_load_ext_eq
+    inc rbx
+    cmp rbx, r12
+    jae .args_done
+    mov rdi, [r13 + rbx*8]
+    call ext_load_dir
+    call ext_get_loaded_count
+    mov [rel g_state + BS_EXT_LOADED], eax
+    jmp .arg_next
+
+.chk_load_ext_eq:
+    mov rdi, r15
+    lea rsi, [rel opt_load_ext_eq]
+    mov edx, 17
+    call str_casecmp
+    test rax, rax
+    jnz .chk_find
+    lea rdi, [r15 + 17]
+    call ext_load_dir
+    call ext_get_loaded_count
+    mov [rel g_state + BS_EXT_LOADED], eax
     jmp .arg_next
 
 .chk_find:
@@ -1130,6 +1173,12 @@ _start:
     pop rsi
     lea rdi, [rel g_state + BS_DOC]
     call webm_tick_videos
+    test eax, eax
+    jz .tick_mp4
+    mov dword [rel g_state + BS_NEEDS_REPAINT], 1
+.tick_mp4:
+    lea rdi, [rel g_state + BS_DOC]
+    call mp4_tick_videos
     test eax, eax
     jz .gui_chk_raf
     mov dword [rel g_state + BS_NEEDS_REPAINT], 1
@@ -1886,8 +1935,14 @@ browser_navigate_ex:
     add rsp, 1536
     lea rdi, [rbx + BS_DOC]
     call css_apply_document
+    call sys_now_us
+    push rax
     mov rdi, rbx
     call layout_build
+    call sys_now_us
+    pop rcx
+    sub rax, rcx
+    mov [rbx + BS_PERF_LAYOUT_US], eax
     mov dword [rbx + BS_SCROLL_Y], 0
     mov dword [rbx + BS_NEEDS_REPAINT], 1
 .fetch_fail:
@@ -1912,7 +1967,15 @@ browser_navigate_ex:
     call canvas_reset_all
     call gif_reset_animations
     call webm_reset_videos
+    call mp4_reset_videos
     call webgl_reset
+    call webgpu_reset
+    call pdf_view_close
+    mov dword [rbx + BS_PDF_MODE], 0
+    mov dword [rbx + BS_PICKER_NODE], -1
+    mov dword [rbx + BS_SELECTED_NODE], -1
+    call ext_reset_page_stats
+    mov dword [rbx + BS_EXT_BLOCKED], 0
     call audio_reset
     call js_jit_reset_wasm
     lea rdi, [rbx + BS_DOC]
@@ -1946,8 +2009,14 @@ browser_navigate_ex:
     mov dword [rbx + BS_HOVER_NODE], -1
     mov dword [rbx + BS_HOVER_URL_LEN], 0
     mov dword [rbx + BS_URL_FOCUSED], 0
+    call sys_now_us
+    push rax
     mov rdi, rbx
     call layout_build
+    call sys_now_us
+    pop rcx
+    sub rax, rcx
+    mov [rbx + BS_PERF_LAYOUT_US], eax
     mov dword [rbx + BS_NEEDS_REPAINT], 1
     call sys_get_rss_kb
     mov [rbx + BS_RSS_KB], rax
@@ -2002,11 +2071,37 @@ browser_navigate_ex:
     mov rdi, rbx
     call history_push
 .skip_hist:
+    ; Record network stage timings for F12 Perf Flamegraph
+    mov eax, [rsp + RESP_DNS_US]
+    mov [rbx + BS_PERF_DNS_US], eax
+    mov eax, [rsp + RESP_TLS_US]
+    mov [rbx + BS_PERF_TLS_US], eax
+    mov eax, [rsp + RESP_ELAPSED_US]
+    sub eax, [rsp + RESP_DNS_US]
+    sub eax, [rsp + RESP_TLS_US]
+    test eax, eax
+    jns .perf_http_ok
+    xor eax, eax
+.perf_http_ok:
+    mov [rbx + BS_PERF_HTTP_US], eax
+    mov dword [rbx + BS_PERF_DECOMP_US], 0
+    mov dword [rbx + BS_PERF_HTML_US], 0
+    mov dword [rbx + BS_PERF_CSS_US], 0
+    mov dword [rbx + BS_PERF_LAYOUT_US], 0
+    mov dword [rbx + BS_PERF_JS_US], 0
+    mov dword [rbx + BS_PERF_JIT_US], 0
 
     call canvas_reset_all
     call gif_reset_animations
     call webm_reset_videos
+    call mp4_reset_videos
     call webgl_reset
+    call webgpu_reset
+    call pdf_view_close
+    mov dword [rbx + BS_PDF_MODE], 0
+    mov dword [rbx + BS_PICKER_NODE], -1
+    mov dword [rbx + BS_SELECTED_NODE], -1
+    call ext_reset_page_stats
     call audio_reset
     call js_jit_reset_wasm
     lea rdi, [rbx + BS_DOC]
@@ -2016,19 +2111,82 @@ browser_navigate_ex:
     lea rdi, [rbx + BS_DOC]
     call js_vm_init
 
+    ; Native Built-In PDF 1.4-1.7 Viewer check (%PDF- header)
+    mov rdi, [rsp + RESP_BODY_PTR]
+    mov rsi, [rsp + RESP_BODY_LEN]
+    call pdf_view_is_pdf
+    test eax, eax
+    jz .not_pdf_doc
+    mov rdi, [rsp + RESP_BODY_PTR]
+    mov rsi, [rsp + RESP_BODY_LEN]
+    lea rdx, [rbx + BS_URL_BUF]
+    mov ecx, [rbx + BS_URL_LEN]
+    call pdf_view_load
+    test eax, eax
+    jnz .not_pdf_doc
+    mov dword [rbx + BS_PDF_MODE], 1
+    mov dword [rbx + BS_SCROLL_Y], 0
+    mov dword [rbx + BS_NEEDS_REPAINT], 1
+    mov rdi, rsp
+    call http_response_free
+    call sys_get_rss_kb
+    mov [rbx + BS_RSS_KB], rax
+    jmp .done_ok
+.not_pdf_doc:
+
     lea rax, [rbx + BS_CUR_URL]
     mov [rbx + BS_DOC + DOC_BASE_URL_PTR], rax
 
+    call sys_now_us
+    push rax
     lea rdi, [rbx + BS_DOC]
-    mov rsi, [rsp + RESP_BODY_PTR]
-    mov rdx, [rsp + RESP_BODY_LEN]
+    mov rsi, [rsp + 8 + RESP_BODY_PTR]
+    mov rdx, [rsp + 8 + RESP_BODY_LEN]
     call html_parse
+    call sys_now_us
+    pop rcx
+    sub rax, rcx
+    mov [rbx + BS_PERF_HTML_US], eax
 
     mov rdi, rsp
     call http_response_free
 
+    call sys_now_us
+    push rax
     lea rdi, [rbx + BS_DOC]
     call js_run_scripts
+    ; Inject matching Manifest V3 extension content_scripts JS
+    call ext_get_loaded_count
+    test eax, eax
+    jz .mv3_js_done
+    sub rsp, 32
+    xor r14d, r14d
+.mv3_js_loop:
+    lea rdi, [rbx + BS_URL_BUF]
+    mov esi, [rbx + BS_URL_LEN]
+    mov edx, r14d
+    lea rcx, [rsp + 0]
+    lea r8, [rsp + 8]
+    call ext_match_content_js
+    test eax, eax
+    jz .mv3_js_pop
+    lea rdi, [rbx + BS_DOC]
+    mov rsi, [rsp + 0]
+    mov rdx, [rsp + 8]
+    lea rcx, [rsp + 16]
+    mov r8d, 16
+    xor r9d, r9d
+    call js_eval
+    inc r14d
+    jmp .mv3_js_loop
+.mv3_js_pop:
+    add rsp, 32
+.mv3_js_done:
+    call sys_now_us
+    pop rcx
+    sub rax, rcx
+    mov [rbx + BS_PERF_JS_US], eax
+
     lea rdi, [rbx + BS_DOC]
     call js_vm_get_jit_used
     mov [rbx + BS_JIT_USED], eax
@@ -2063,9 +2221,42 @@ browser_navigate_ex:
     mov rdi, rbx
     call browser_load_subresources
 
+    ; Inject matching Manifest V3 extension content_scripts CSS before cascade
+    call ext_get_loaded_count
+    test eax, eax
+    jz .mv3_css_done
+    sub rsp, 16
+    xor r14d, r14d
+.mv3_css_loop:
+    lea rdi, [rbx + BS_URL_BUF]
+    mov esi, [rbx + BS_URL_LEN]
+    mov edx, r14d
+    lea rcx, [rsp + 0]
+    lea r8, [rsp + 8]
+    call ext_match_content_css
+    test eax, eax
+    jz .mv3_css_pop
+    lea rdi, [rbx + BS_DOC]
+    mov rsi, [rsp + 0]
+    mov rdx, [rsp + 8]
+    call css_parse_external_sheet
+    inc r14d
+    jmp .mv3_css_loop
+.mv3_css_pop:
+    add rsp, 16
+.mv3_css_done:
+    call ext_get_blocked_count
+    mov [rbx + BS_EXT_BLOCKED], eax
+
+    call sys_now_us
+    push rax
     lea rdi, [rbx + BS_DOC]
     call css_apply_document
     mov dword [rbx + BS_DOC + DOC_DIRTY], 0
+    call sys_now_us
+    pop rcx
+    sub rax, rcx
+    mov [rbx + BS_PERF_CSS_US], eax
 
     ; Fetch any @import url(...) stylesheets collected by css.asm (up to 8)
     sub rsp, URL_MAX_LEN + RESP_SIZE + 544
@@ -2181,8 +2372,14 @@ browser_navigate_ex:
     mov dword [rbx + BS_HOVER_URL_LEN], 0
     mov dword [rbx + BS_URL_FOCUSED], 0
 
+    call sys_now_us
+    push rax
     mov rdi, rbx
     call layout_build
+    call sys_now_us
+    pop rcx
+    sub rax, rcx
+    mov [rbx + BS_PERF_LAYOUT_US], eax
     mov dword [rbx + BS_NEEDS_REPAINT], 1
 
     call sys_get_rss_kb
@@ -2240,6 +2437,8 @@ browser_load_subresources:
     cmp ecx, TAG_IMG
     je .is_img
     cmp ecx, TAG_VIDEO
+    je .is_video
+    cmp ecx, TAG_AUDIO
     je .is_video
     jmp .scan_next
 
@@ -2513,7 +2712,10 @@ browser_load_subresources:
     add r15, rax
 
     cmp dword [r15 + RESP_STATUS], 0
-    je .proc_next
+    jne .proc_log_sub
+    test dword [r15 + RESP_CERT_VERIFIED], 4
+    jz .proc_next
+.proc_log_sub:
 
     imul rax, r13, URL_MAX_LEN
     lea rsi, [rel g_sub_urls]
@@ -2576,7 +2778,19 @@ browser_load_subresources:
     add rax, [r12 + DOC_IMAGES_PTR]
     push rax
     mov rsi, [r15 + RESP_BODY_LEN]
-    mov rdx, rax
+    push rdi
+    push rsi
+    call mp4_is_mp4
+    pop rsi
+    pop rdi
+    test eax, eax
+    jz .hv_webm
+    mov rdx, [rsp]
+    mov ecx, [r12 + DOC_IMAGE_COUNT]
+    call mp4_decode
+    jmp .img_decoded
+.hv_webm:
+    mov rdx, [rsp]
     mov ecx, [r12 + DOC_IMAGE_COUNT]
     call webm_decode
     jmp .img_decoded
@@ -2890,8 +3104,14 @@ tab_switch:
     mov dword [rbx + BS_HOVER_URL_LEN], 0
     mov dword [rbx + BS_URL_FOCUSED], 0
 
+    call sys_now_us
+    push rax
     mov rdi, rbx
     call layout_build
+    call sys_now_us
+    pop rcx
+    sub rax, rcx
+    mov [rbx + BS_PERF_LAYOUT_US], eax
     call gui_update_title
     mov dword [rbx + BS_NEEDS_REPAINT], 1
 
@@ -3043,8 +3263,14 @@ tab_close:
     call url_parse
     lea rax, [rbx + BS_CUR_URL]
     mov [rbx + BS_DOC + DOC_BASE_URL_PTR], rax
+    call sys_now_us
+    push rax
     mov rdi, rbx
     call layout_build
+    call sys_now_us
+    pop rcx
+    sub rax, rcx
+    mov [rbx + BS_PERF_LAYOUT_US], eax
     call gui_update_title
     mov dword [rbx + BS_NEEDS_REPAINT], 1
 
@@ -3386,6 +3612,24 @@ gui_handle_event:
     jmp .cont
 
 .on_mouse_move:
+    mov eax, [rbx + EV_X]
+    mov [r12 + BS_MOUSE_X], eax
+    mov eax, [rbx + EV_Y]
+    mov [r12 + BS_MOUSE_Y], eax
+    ; Live Chrome Box-Model DOM Picker hover!
+    cmp dword [r12 + BS_PICKER_ACTIVE], 0
+    je .mm_normal
+    mov rdi, r12
+    mov esi, [rbx + EV_X]
+    mov edx, [rbx + EV_Y]
+    mov ecx, CHROME_HEADER_H
+    call devtools_pick_node_at
+    cmp eax, [r12 + BS_PICKER_NODE]
+    je .cont
+    mov [r12 + BS_PICKER_NODE], eax
+    mov dword [r12 + BS_NEEDS_REPAINT], 1
+    jmp .cont
+.mm_normal:
     sub rsp, 16
     mov rdi, r12
     mov esi, [rbx + EV_X]
@@ -3456,6 +3700,39 @@ gui_handle_event:
     jmp .cont
 
 .hit_browser:
+    ; If Box-Model Picker is active and user clicks in viewport, select that DOM node in Elements/Styles!
+    cmp dword [r12 + BS_PICKER_ACTIVE], 0
+    je .hb_chk_pdf
+    cmp dword [rbx + EV_Y], CHROME_HEADER_H
+    jl .hb_chk_pdf
+    mov rdi, r12
+    mov esi, [rbx + EV_X]
+    mov edx, [rbx + EV_Y]
+    mov ecx, CHROME_HEADER_H
+    call devtools_pick_node_at
+    mov [r12 + BS_SELECTED_NODE], eax
+    mov [r12 + BS_PICKER_NODE], eax
+    mov dword [r12 + BS_PICKER_ACTIVE], 0
+    mov dword [r12 + BS_DEVTOOLS_OPEN], 1
+    mov dword [r12 + BS_DEVTOOLS_TAB], DTAB_ELEMENTS
+    mov dword [r12 + BS_NEEDS_REPAINT], 1
+    jmp .cont
+.hb_chk_pdf:
+    ; If native PDF viewer is active and user clicks below browser header, forward to PDF toolbar/nav!
+    cmp dword [r12 + BS_PDF_MODE], 0
+    je .hb_normal
+    cmp dword [rbx + EV_Y], CHROME_HEADER_H
+    jl .hb_normal
+    mov edi, [rbx + EV_X]
+    mov esi, [rbx + EV_Y]
+    mov edx, CHROME_HEADER_H
+    mov ecx, [r12 + BS_FB + FB_WIDTH]
+    call pdf_view_handle_click
+    test eax, eax
+    jz .cont
+    mov dword [r12 + BS_NEEDS_REPAINT], 1
+    jmp .cont
+.hb_normal:
     mov dword [r12 + BS_CONSOLE_FOCUSED], 0
     sub rsp, 16
     mov rdi, r12
@@ -3490,7 +3767,37 @@ gui_handle_event:
     je .click_input
     cmp ecx, HKIND_BUTTON
     je .click_button
+    cmp ecx, HKIND_VIDEO_PLAY
+    je .click_vid_play
+    cmp ecx, HKIND_VIDEO_MUTE
+    je .click_vid_mute
+    cmp ecx, HKIND_VIDEO_SEEK
+    je .click_vid_seek
     jmp .unfocus_all
+
+.click_vid_play:
+    mov edi, r13d
+    xor esi, esi                ; cmd=0 toggle play/pause
+    xor edx, edx
+    call mp4_video_control
+    mov dword [r12 + BS_NEEDS_REPAINT], 1
+    jmp .cont
+
+.click_vid_mute:
+    mov edi, r13d
+    mov esi, 4                  ; cmd=4 toggle mute
+    xor edx, edx
+    call mp4_video_control
+    mov dword [r12 + BS_NEEDS_REPAINT], 1
+    jmp .cont
+
+.click_vid_seek:
+    mov edi, r13d
+    mov esi, 3                  ; cmd=3 seek
+    mov edx, 500
+    call mp4_video_control
+    mov dword [r12 + BS_NEEDS_REPAINT], 1
+    jmp .cont
 
 .wheel_up:
     cmp dword [r12 + BS_DEVTOOLS_OPEN], 0
@@ -3687,7 +3994,21 @@ gui_handle_event:
     je .open_find_bar
     cmp eax, 'F'
     je .open_find_bar
+    ; Ctrl+Shift+C: Chrome Box-Model DOM Picker toggle!
+    test ecx, MOD_SHIFT
+    jz .chk_alt_nav
+    cmp eax, 'c'
+    je .toggle_picker
+    cmp eax, 'C'
+    je .toggle_picker
     jmp .chk_alt_nav
+
+.toggle_picker:
+    xor dword [r12 + BS_PICKER_ACTIVE], 1
+    mov dword [r12 + BS_DEVTOOLS_OPEN], 1
+    mov dword [r12 + BS_DEVTOOLS_TAB], DTAB_ELEMENTS
+    mov dword [r12 + BS_NEEDS_REPAINT], 1
+    jmp .cont
 
 .open_find_bar:
     mov dword [r12 + BS_FIND_OPEN], 1
@@ -3721,6 +4042,22 @@ gui_handle_event:
     je .click_fwd
 
 .chk_dt_keys:
+    ; Forward page/zoom keys to Native PDF Viewer when active (unless URL bar / DevTools focused)
+    cmp dword [r12 + BS_PDF_MODE], 0
+    je .chk_find_keys
+    cmp dword [r12 + BS_URL_FOCUSED], 0
+    jne .chk_find_keys
+    cmp dword [r12 + BS_CONSOLE_FOCUSED], 0
+    jne .chk_find_keys
+    cmp dword [r12 + BS_STYLE_EDIT_FOCUSED], 0
+    jne .chk_find_keys
+    mov edi, eax
+    call pdf_view_handle_key
+    test eax, eax
+    jz .chk_find_keys
+    mov dword [r12 + BS_NEEDS_REPAINT], 1
+    jmp .cont
+.chk_find_keys:
     ; Handle Ctrl+F Find Bar typing when open
     cmp dword [r12 + BS_FIND_OPEN], 0
     je .chk_dt_keys_real

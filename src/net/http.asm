@@ -15,6 +15,7 @@ extern dns_resolve
 extern inflate_gzip, inflate_zlib, inflate_raw
 extern brotli_decompress
 extern storage_cache_lookup, storage_cache_store, storage_cache_revalidate
+extern ext_check_request, ext_get_loaded_count
 extern tls_connect, tls_write, tls_read, tls_close
 extern h2_init_conn, h2_close_conn, h2_fetch_multi
 extern h3_fetch, g_tls_insecure
@@ -909,6 +910,55 @@ http_fetch:
     mov dword [rbp - H_USED_TLS], 0
     mov qword [rbp - H_BUF_PTR], 0
     mov qword [rbp - H_BUF_CAP], 0
+
+    ; Chrome Manifest V3 declarativeNetRequest filter (< 1 us, BEFORE any DNS/TCP/UDP socket!)
+    call ext_get_loaded_count
+    test eax, eax
+    jz .mv3_allow
+    sub rsp, URL_MAX_LEN
+    lea rdi, [rbp - H_CUR_URL]
+    mov rsi, [rbp - H_CUR_URL_LEN]
+    mov edx, 5                  ; resourceType = other/any
+    mov rcx, rsp                ; redirect_out_buf
+    mov r8d, URL_MAX_LEN
+    call ext_check_request
+    cmp eax, 1
+    je .mv3_blocked
+    cmp eax, 2
+    jne .mv3_allow_pop
+    ; MV3 DNR Redirect: replace H_CUR_URL with redirected URL!
+    mov rdi, rsp
+    call str_len
+    cmp rax, URL_MAX_LEN - 1
+    jb .mv3_rlen_ok
+    mov rax, URL_MAX_LEN - 1
+.mv3_rlen_ok:
+    mov [rbp - H_CUR_URL_LEN], rax
+    lea rdi, [rbp - H_CUR_URL]
+    mov rsi, rsp
+    mov rdx, rax
+    push rax
+    call mem_copy
+    pop rax
+    lea rdi, [rbp - H_CUR_URL]
+    mov byte [rdi + rax], 0
+.mv3_allow_pop:
+    add rsp, URL_MAX_LEN
+    jmp .mv3_allow
+.mv3_blocked:
+    add rsp, URL_MAX_LEN
+    mov r9, [rbp - H_RESP]
+    mov dword [r9 + RESP_STATUS], 0
+    mov dword [r9 + RESP_CERT_VERIFIED], 4  ; bit2 = BLOCKED (MV3)
+    mov rax, [rbp - H_CUR_URL_LEN]
+    mov [r9 + RESP_FINAL_URL_LEN], eax
+    lea rdi, [r9 + RESP_FINAL_URL]
+    lea rsi, [rbp - H_CUR_URL]
+    mov rdx, rax
+    call mem_copy
+    mov rax, -2                 ; -2 = blocked by MV3 DNR (zero packets sent!)
+    jmp .ret
+.mv3_allow:
 
     ; Parse current URL
     lea rdi, [rbp - H_CUR_URL]

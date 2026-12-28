@@ -7494,8 +7494,15 @@ css_parse_inline_prop:
     pop r8
     test edx, edx
     jz .done
-    cmp eax, 1
-    jl .done
+    test eax, eax
+    js .done
+    jnz .dfs_pos
+    ; Explicit font-size: 0 -> store sentinel -1 (renders 0px text!)
+    mov dword [r8 + CE_FONT_SIZE], -1
+    or dword [r8 + CE_POS_MASK], CEPM_FS_SET
+    mov byte [rbx + NODE_STYLE_SCALE], 1
+    jmp .done
+.dfs_pos:
     cmp eax, 512
     jle .dfs_ok
     mov eax, 512
@@ -7704,7 +7711,35 @@ css_parse_inline_prop:
     call str_eq_ci
     pop r8
     test eax, eax
+    jnz .td_set_none
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_inherit]
+    mov ecx, 7
+    push r8
+    call str_eq_ci
+    pop r8
+    test eax, eax
     jz .td_scan
+    ; text-decoration: inherit -> copy parent's underline state (clears UA <a> underline!)
+    mov rax, [rel g_css_cur_parent]
+    test rax, rax
+    jz .td_set_none
+    test byte [rax + NODE_STYLE_FLAGS], SFLAG_UNDERLINE
+    jnz .td_inh_ul
+    mov rcx, [rel g_css_cur_pext]
+    test rcx, rcx
+    jz .td_set_none
+    test dword [rcx + CE_TEXT_DEC], 2
+    jz .td_set_none
+.td_inh_ul:
+    or byte [rbx + NODE_STYLE_FLAGS], SFLAG_UNDERLINE
+    test r8, r8
+    jz .done
+    and dword [r8 + CE_TEXT_DEC], ~1
+    or dword [r8 + CE_TEXT_DEC], 2
+    jmp .done
+.td_set_none:
     and byte [rbx + NODE_STYLE_FLAGS], ~(SFLAG_UNDERLINE | SFLAG_STRIKE)
     test r8, r8
     jz .done
@@ -8753,6 +8788,8 @@ css_parse_inline_prop:
     mov dl, al                  ; quote char
     inc rcx
     xor r11d, r11d              ; matches in this row = 0
+    xor edi, edi                ; cur_col_idx in this row = 0
+    mov dword [rsp + 48], -1    ; first_col = -1
 .ga_tok_ws:
     cmp rcx, r10
     jae .ga_row_end
@@ -8779,9 +8816,10 @@ css_parse_inline_prop:
     mov rax, rcx
     sub rax, rsi                ; tok_len
     cmp rax, r15
-    jne .ga_tok_ws
+    jne .ga_tok_next_col
     push rcx
     push rdx
+    push rdi
     push r8
     push r9
     push r10
@@ -8794,20 +8832,30 @@ css_parse_inline_prop:
     pop r10
     pop r9
     pop r8
+    pop rdi
     pop rdx
     pop rcx
     test rax, rax
-    jnz .ga_tok_ws
+    jnz .ga_tok_next_col
+    cmp dword [rsp + 48], 0
+    jge .ga_inc_m
+    mov [rsp + 48], edi         ; record 0-based first_col!
+.ga_inc_m:
     inc r11d
+.ga_tok_next_col:
+    inc edi
     jmp .ga_tok_ws
 .ga_row_close:
     inc rcx
 .ga_row_end:
     test r11d, r11d
     jz .ga_row_scan
-    cmp r11d, 2
-    jb .done
-    mov [r8 + CE_GRID_COL_SPAN], r11d
+    ; Pack ((first_col + 1) << 16) | span into CE_GRID_COL_SPAN!
+    mov eax, [rsp + 48]
+    inc eax
+    shl eax, 16
+    or eax, r11d
+    mov [r8 + CE_GRID_COL_SPAN], eax
     jmp .done
 
 .do_grid_cols:
@@ -8992,7 +9040,69 @@ css_parse_inline_prop:
 .gc_c0_parse:
     sub rdi, rsi                ; tok0_len
     jle .gc_store
-    ; Only parse fixed length for col0 if it starts with a digit (skips minmax/auto/min-content)
+    ; Check minmax(min, max) as first track (e.g. minmax(0, 59.25rem) min-content)
+    cmp rdi, 10
+    jb .gc_c0_num
+    push rax
+    push rsi
+    push rdi
+    lea rdi, [r14 + rsi]
+    lea rsi, [rel cv_minmax_lp]
+    mov edx, 7
+    call str_casecmp
+    pop rdi
+    pop rsi
+    pop rcx                     ; track count in rcx
+    test rax, rax
+    mov rax, rcx
+    jnz .gc_c0_num
+    ; Find ',' inside minmax(a, b) and parse b as col0 max track width!
+    lea r8, [r14 + rsi + 7]
+    lea r9, [rdi - 7]
+    xor r10, r10
+.gc_mm_cm:
+    cmp r10, r9
+    jae .gc_store
+    cmp byte [r8 + r10], ','
+    je .gc_mm_arg2
+    inc r10
+    jmp .gc_mm_cm
+.gc_mm_arg2:
+    inc r10
+    lea r8, [r8 + r10]
+    sub r9, r10
+    ; Trim trailing ')' and whitespace
+    xor r10, r10
+.gc_mm_rp:
+    cmp r10, r9
+    jae .gc_mm_parse
+    cmp byte [r8 + r10], ')'
+    je .gc_mm_parse
+    inc r10
+    jmp .gc_mm_rp
+.gc_mm_parse:
+    push rax
+    mov rdi, r8
+    mov rsi, r10
+    call trim_ws
+    mov rdi, rax
+    mov rsi, rdx
+    call css_parse_dim_px
+    mov edx, eax
+    pop rax
+    cmp edx, 40
+    jl .gc_store
+    cmp edx, 1024
+    jle .gc_mm_st
+    mov edx, 1024
+.gc_mm_st:
+    mov r8, [rel g_css_cur_ext]
+    test r8, r8
+    jz .gc_store
+    mov [r8 + CE_GRID_COL0_PX], edx
+    jmp .gc_store
+.gc_c0_num:
+    ; Only parse fixed length for col0 if it starts with a digit (skips auto/min-content)
     movzx edx, byte [r14 + rsi]
     sub edx, '0'
     cmp edx, 9
@@ -9708,7 +9818,16 @@ css_parse_inline_prop:
     call css_parse_atom_len_ex
     pop r8
     cmp edx, 1
-    jne .done                   ; CSS2.1 10.5 (Acid2): % height on auto parent computes to auto!
+    je .dh_px
+    cmp edx, 2
+    jne .done
+    ; Percentage height -> negative -(pct*100); layout.asm resolves against definite CB_H or defers LFLAG_ABS_H100!
+    test eax, eax
+    jle .done
+    neg eax
+    mov [r8 + CE_HEIGHT], eax
+    and dword [r8 + CE_POS_MASK], ~CEPM_HEIGHT_ZERO
+    jmp .done
 .dh_px:
     test eax, eax
     js .done
@@ -16872,6 +16991,8 @@ css_apply_ua_defaults:
     je .ua_th
     cmp eax, TAG_TD
     je .ua_inline
+    cmp eax, TAG_UNKNOWN
+    je .ua_unknown_tag
 
     ; Block elements default
     mov byte [r13 + NODE_STYLE_DISPLAY], DISPLAY_BLOCK
@@ -16934,6 +17055,98 @@ css_apply_ua_defaults:
 
 .ua_inline:
     mov byte [r13 + NODE_STYLE_DISPLAY], DISPLAY_INLINE
+    jmp .chk_hidden_attr
+
+.ua_unknown_tag:
+    ; HTML5 spec: unknown/phrasing elements (<time>, <abbr>, <small>, <mark>, etc.) default to DISPLAY_INLINE,
+    ; while standard HTML5 block/table-group tags (aside, figure, figcaption, dl, dt, dd, fieldset, address,
+    ; hgroup, search, thead, tbody, tfoot, caption) default to DISPLAY_BLOCK!
+    mov rdi, [r13 + NODE_TEXT_PTR]
+    mov rsi, [r13 + NODE_TEXT_LEN]
+    test rdi, rdi
+    jz .ua_inline
+    test rsi, rsi
+    jle .ua_inline
+    cmp rsi, 2
+    jne .uau_3
+    mov ax, [rdi]
+    or ax, 0x2020
+    cmp ax, 0x6C64              ; "dl"
+    je .uau_blk
+    cmp ax, 0x7464              ; "dt"
+    je .uau_blk
+    cmp ax, 0x6464              ; "dd"
+    je .uau_blk
+    jmp .ua_inline
+.uau_3:
+    cmp rsi, 5
+    jne .uau_6
+    mov eax, [rdi]
+    or eax, 0x20202020
+    mov cl, [rdi + 4]
+    or cl, 0x20
+    cmp eax, 0x64697361         ; "asid" + 'e'
+    jne .uau_th
+    cmp cl, 'e'
+    je .uau_blk
+.uau_th:
+    cmp eax, 0x61656874         ; "thea" + 'd'
+    jne .uau_tb
+    cmp cl, 'd'
+    je .uau_blk
+.uau_tb:
+    cmp eax, 0x646F6274         ; "tbod" + 'y'
+    jne .uau_tf
+    cmp cl, 'y'
+    je .uau_blk
+.uau_tf:
+    cmp eax, 0x6F6F6674         ; "tfoo" + 't'
+    jne .ua_inline
+    cmp cl, 't'
+    je .uau_blk
+    jmp .ua_inline
+.uau_6:
+    cmp rsi, 6
+    jne .uau_7
+    mov eax, [rdi]
+    or eax, 0x20202020
+    cmp eax, 0x75676966         ; "figu" (figure)
+    je .uau_blk
+    cmp eax, 0x72616573         ; "sear" (search)
+    je .uau_blk
+    cmp eax, 0x6F726768         ; "hgro" (hgroup)
+    je .uau_blk
+    jmp .ua_inline
+.uau_7:
+    cmp rsi, 7
+    jne .uau_8
+    mov eax, [rdi]
+    or eax, 0x20202020
+    cmp eax, 0x72646461         ; "addr" (address)
+    je .uau_blk
+    cmp eax, 0x74706163         ; "capt" (caption)
+    je .uau_blk
+    jmp .ua_inline
+.uau_8:
+    cmp rsi, 8
+    jne .uau_10
+    mov eax, [rdi]
+    or eax, 0x20202020
+    cmp eax, 0x6C656966         ; "fiel" (fieldset)
+    je .uau_blk
+    jmp .ua_inline
+.uau_10:
+    cmp rsi, 10
+    jne .ua_inline
+    mov eax, [rdi]
+    or eax, 0x20202020
+    cmp eax, 0x61636769         ; nope: "figc" = 0x63676966
+    je .uau_blk
+    cmp eax, 0x63676966         ; "figc" (figcaption)
+    je .uau_blk
+    jmp .ua_inline
+.uau_blk:
+    mov byte [r13 + NODE_STYLE_DISPLAY], DISPLAY_BLOCK
     jmp .chk_hidden_attr
 
 .ua_video:
@@ -17324,7 +17537,7 @@ css_style_subtree:
     jz .inh_disp
     mov ecx, [rax + CE_FONT_SIZE]
     test ecx, ecx
-    jle .inh_lh
+    jz .inh_lh
     mov [r8 + CE_FONT_SIZE], ecx
 .inh_lh:
     mov ecx, [rax + CE_LINE_HEIGHT]

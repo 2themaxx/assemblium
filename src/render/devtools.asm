@@ -5,10 +5,11 @@
 %include "abi.inc"
 
 extern fb_fill_rect, fb_fill_rounded_rect_r, fb_draw_hline, fb_draw_text
+extern fb_draw_rect_outline, fb_set_clip, fb_clear_clip
 extern font_measure_text
 extern mem_copy, mem_zero, str_len, u64_to_dec, u64_to_hex
-extern dom_tag_name, dom_get_attr
-extern css_apply_document
+extern dom_tag_name, dom_get_attr, dom_set_attr
+extern css_apply_document, css_parse_inline_prop, css_get_ext
 extern js_eval
 extern js_jit_get_count, js_jit_get_entry, js_jit_get_page_stats
 extern g_sys_syscall_count, g_sys_sandbox_active
@@ -16,7 +17,7 @@ extern g_mem_mmap_count, g_mem_mmap_bytes
 extern threads_get_count
 extern ttf_is_active, ttf_get_cache_stats
 extern layout_build
-extern iso_get_info, sys_getpid
+extern iso_get_info, sys_getpid, sys_get_rss_kb
 
 ; ============================================================================
 ; Dark DevTools Color Palette (0xAARRGGBB)
@@ -46,30 +47,77 @@ extern iso_get_info, sys_getpid
 %define DT_MAGENTA_BG       0xFF2B1626
 %define DT_WARN_BG          0xFF2E2210
 %define DT_PURPLE_BG        0xFF24173B
+%define DT_ERR_BG           0xFF3A1216
+%define DT_TIP_BG           0xF2161B22
+
+; Chrome 4-layer Box-Model Overlay colors (alpha=0x70 translucent ARGB)
+%define DT_BM_MARGIN        0x70E67E22
+%define DT_BM_BORDER        0x70F1C40F
+%define DT_BM_PAD           0x702ECC71
+%define DT_BM_CONTENT       0x703498DB
 
 %define DT_HDR_H            30
 %define DT_CONSOLE_CAP      16384
 %define DT_JIT_SPLIT_X      468
 
 section .bss
+align 8
+g_wgsl_count_fn:    resq 1
+g_wgsl_entry_fn:    resq 1
 align 4
 g_jit_sel_idx:      resd 1
+g_elem_row_count:   resd 1
+g_elem_row_nodes:   resd 16
 
 section .rodata
+s_picker_btn:       db "[+]"
 s_tab_elements:     db "Elements"
 s_tab_network:      db "Network"
 s_tab_console:      db "Console"
 s_tab_jit:          db "JIT"
 s_tab_sys:          db "Sys"
+s_tab_perf:         db "Perf"
 s_dom_pre:          db "DOM: "
-s_nodes_mid:        db " nodes | Reqs: "
+s_nodes_mid:        db " | Reqs: "
 s_attr_id:          db "id"
 s_attr_class:       db "class"
+s_attr_style:       db "style"
 s_lt:               db "<"
 s_gt:               db ">"
 s_id_eq:            db ' id="'
 s_cls_eq:           db ' class="'
 s_quote:            db '"'
+
+; Elements/Styles split pane strings
+s_sty_hdr:          db "Styles"
+s_sty_hint:         db "Click a DOM node to inspect & edit CSS"
+s_sty_disp:         db "display: "
+s_sty_col:          db "color: #"
+s_sty_bg:           db "background: #"
+s_sty_bg_tr:        db "background: transparent"
+s_sty_mar:          db "margin: "
+s_sty_pad:          db "padding: "
+s_sty_fs:           db "font-size: "
+s_sty_px:           db "px"
+s_sty_edit_lbl:     db "Live CSS (Enter to apply):"
+s_sty_edit_ph:      db "color: #ff6b6b; background: #1f2937"
+s_bm_margin:        db "margin"
+s_bm_pad:           db "pad"
+s_bm_content:       db "content"
+; Display enum names (fixed 12-byte slots for 0..10)
+s_disp_tab:
+    db "none        "
+    db "block       "
+    db "inline      "
+    db "inline-block"
+    db "flex        "
+    db "grid        "
+    db "table       "
+    db "table-row   "
+    db "table-cell  "
+    db "inline-flex "
+    db "contents    "
+s_disp_len:         db 4, 5, 6, 12, 4, 4, 5, 9, 10, 11, 8
 
 s_col_status:       db "Status"
 s_col_proto:        db "Proto"
@@ -88,6 +136,8 @@ s_sec_ok:           db "X.509 OK"
 s_sec_pq:           db "PQ+X.509"
 s_sec_local:        db "Local"
 s_sec_insec:        db "Insecure"
+s_sec_blocked:      db "BLOCKED (MV3)"
+s_st_blk:           db "BLK"
 s_arrow:            db "->"
 s_ms_suf:           db " ms"
 s_lt1_ms:           db "<1 ms"
@@ -105,6 +155,48 @@ s_jit_hdr_l:        db "Compiled W^X Functions"
 s_jit_badge:        db "PROT_READ | PROT_EXEC (W^X)"
 s_jit_kind_js:      db "[JS JIT]"
 s_jit_kind_wasm:    db "[WASM JIT]"
+s_jit_kind_wgsl:    db "[WGSL AVX2 JIT]"
+s_dbg_bp:           db "[Breakpoint]"
+s_dbg_pause:        db "[Pause]"
+s_dbg_resume:       db "[Resume]"
+s_dbg_step:         db "[Step Over]"
+s_dbg_state:        db "| State: "
+s_dbg_running:      db "RUNNING"
+s_dbg_paused:       db "PAUSED"
+s_dbg_line:         db " | Line: "
+s_dbg_bpl:          db " | BP: "
+
+; Perf Flamegraph tab strings & 10-stage tables
+s_perf_hdr:         db "Pipeline Perf Flamegraph"
+s_perf_tot:         db "Total: "
+s_perf_sys:         db " | Syscalls: "
+s_perf_rss:         db " | VmRSS: "
+s_perf_us:          db " us"
+; 10 stage names (fixed 12-byte slots)
+s_perf_names:
+    db "DNS         "
+    db "PQ/TLS      "
+    db "HTTP/2-3    "
+    db "Brotli/Gzip "
+    db "HTML Parse  "
+    db "CSS4 Cascade"
+    db "Layout      "
+    db "JS Exec     "
+    db "W^X JIT     "
+    db "Paint       "
+s_perf_name_len:    db 3, 6, 8, 11, 10, 12, 6, 7, 7, 5
+align 4
+s_perf_colors:
+    dd 0xFF39D353   ; DNS (emerald)
+    dd 0xFFA371F7   ; PQ/TLS (violet)
+    dd 0xFF58A6FF   ; HTTP/2-3 (sky blue)
+    dd 0xFF39C5CF   ; Brotli/Gzip (cyan)
+    dd 0xFFFFA657   ; HTML Parse (orange)
+    dd 0xFFF778BA   ; CSS4 Cascade (magenta)
+    dd 0xFFD29922   ; Layout (amber)
+    dd 0xFF79C0FF   ; JS Exec (light blue)
+    dd 0xFF7EE787   ; W^X JIT (lime)
+    dd 0xFFFF7B72   ; Paint (coral red)
 s_jit_empty1:       db "No JIT functions compiled yet."
 s_jit_empty2:       db "Run a numeric JS/WASM function or click JIT Benchmark."
 s_jit_dis_pre:      db "Disassembly @ 0x"
@@ -251,10 +343,34 @@ da_s_movaps:        db "movaps "
 da_s_movdqa:        db "movdqa "
 da_s_movd:          db "movd "
 da_s_movq:          db "movq "
+; AVX2 / FMA VEX mnemonics
+da_s_vmovups:       db "vmovups "
+da_s_vmovaps:       db "vmovaps "
+da_s_vaddps:        db "vaddps "
+da_s_vsubps:        db "vsubps "
+da_s_vmulps:        db "vmulps "
+da_s_vdivps:        db "vdivps "
+da_s_vsqrtps:       db "vsqrtps "
+da_s_vmaxps:        db "vmaxps "
+da_s_vminps:        db "vminps "
+da_s_vcmpps:        db "vcmpps "
+da_s_vxorps:        db "vxorps "
+da_s_vandps:        db "vandps "
+da_s_vorps:         db "vorps "
+da_s_vfmadd231ps:   db "vfmadd231ps "
+da_s_vfmadd132ps:   db "vfmadd132ps "
+da_s_vfmadd213ps:   db "vfmadd213ps "
+da_s_vfmsub231ps:   db "vfmsub231ps "
+da_s_vbroadcastss:  db "vbroadcastss "
+da_s_vblendvps:     db "vblendvps "
+da_s_vzeroupper:    db "vzeroupper"
+da_s_vzeroall:      db "vzeroall"
 
 section .text
 
 global devtools_paint, devtools_handle_click, devtools_handle_key, disasm_x64_one
+global devtools_paint_picker_overlay, devtools_pick_node_at
+global devtools_apply_style_edit, devtools_set_wgsl_jit_cb
 
 ; ============================================================================
 ; Internal helper: dt_append_log(rdi=state_ptr, rsi=src, edx=len)
@@ -441,9 +557,9 @@ dt_paint_elements:
     push r13
     push r14
     push r15
-    ; Frame: 2048B DFS stack (256 entries * 8B: [node_idx:4, depth:4]) + 248B locals/scratch
-    ; Total = 2296 bytes (2296 % 16 == 8 -> 16-byte aligned after 6 pushes!)
-    sub rsp, 2296
+    ; Frame: 2048B DFS stack (256 entries * 8B: [node_idx:4, depth:4]) + 296B locals/scratch
+    ; Total = 2344 bytes (2344 % 16 == 8 -> 16-byte aligned after 6 pushes!)
+    sub rsp, 2344
 
     ; Stack layout:
     ; [rbp - 48]        = state_ptr (qword)
@@ -466,12 +582,38 @@ dt_paint_elements:
     ; [rbp - 140]       = inline_txt_len (dword)
     ; [rbp - 144]       = has_elem_child (dword)
     ; [rbp - 272]       = scratch_buf[128]
-    ; [rbp - 2320]      = dfs_stack[256 * 8]  (rsp + 16 .. rsp + 2063)
+    ; [rbp - 280]       = split_x (dword)
+    ; [rsp + 16 .. +2063] = dfs_stack[256 * 8]
     mov [rbp - 48], rdi
     mov [rbp - 76], esi
     mov rbx, rdi
     lea rax, [rbx + BS_FB]
     mov [rbp - 56], rax
+    ; Compute 60% horizontal split_x = (FB_WIDTH * 3) / 5
+    mov ecx, [rax + FB_WIDTH]
+    imul ecx, 3
+    mov eax, ecx
+    xor edx, edx
+    mov ecx, 5
+    div ecx
+    cmp eax, 260
+    jge .sx_ok
+    mov eax, 260
+.sx_ok:
+    mov [rbp - 280], eax
+
+    mov dword [rel g_elem_row_count], 0
+
+    ; Clip left DOM tree cleanly to [0 .. split_x - 2)
+    mov rdi, [rbp - 56]
+    xor esi, esi
+    mov edx, [rbp - 76]
+    add edx, DT_HDR_H
+    mov ecx, [rbp - 280]
+    sub ecx, 2
+    mov r8d, DEVTOOLS_H - DT_HDR_H
+    call fb_set_clip
+
     lea rcx, [rbx + BS_DOC]
     mov [rbp - 64], rcx
     mov rax, [rcx + DOC_NODES_PTR]
@@ -578,12 +720,48 @@ dt_paint_elements:
 
 .nt_draw:
     mov r8d, eax                ; preview len
+    ; Record row -> node_idx mapping
+    mov ecx, [rbp - 84]
+    cmp ecx, 16
+    jge .nt_norec
+    lea rax, [rel g_elem_row_nodes]
+    mov [rax + rcx * 4], r13d
+    lea eax, [ecx + 1]
+    mov [rel g_elem_row_count], eax
+.nt_norec:
     ; row_y = y0 + 34 + cur_row * 18
     mov eax, [rbp - 84]
     imul eax, 18
     add eax, [rbp - 76]
     add eax, 34
-    mov edx, eax
+    mov [rbp - 120], eax
+
+    ; Selection highlight if r13d == BS_SELECTED_NODE
+    cmp r13d, [rbx + BS_SELECTED_NODE]
+    jne .nt_nosel
+    push r8
+    sub rsp, 8
+    mov rdi, [rbp - 56]
+    mov esi, 2
+    mov edx, [rbp - 120]
+    sub edx, 1
+    mov ecx, [rbp - 280]
+    sub ecx, 6
+    mov r8d, 18
+    mov r9d, DT_SEL_BG
+    call fb_fill_rect
+    mov rdi, [rbp - 56]
+    mov esi, 2
+    mov edx, [rbp - 120]
+    sub edx, 1
+    mov ecx, 3
+    mov r8d, 18
+    mov r9d, DT_ACCENT
+    call fb_fill_rect
+    add rsp, 8
+    pop r8
+.nt_nosel:
+    mov edx, [rbp - 120]
 
     ; x = 12 + min(depth, 14) * 14
     mov esi, r14d
@@ -677,12 +855,43 @@ dt_paint_elements:
     jmp .dfs_loop
 
 .elem_draw:
+    ; Record row -> node_idx mapping
+    mov ecx, [rbp - 84]
+    cmp ecx, 16
+    jge .el_norec
+    lea rax, [rel g_elem_row_nodes]
+    mov [rax + rcx * 4], r13d
+    lea eax, [ecx + 1]
+    mov [rel g_elem_row_count], eax
+.el_norec:
     ; Compute row_y and cur_x
     mov eax, [rbp - 84]
     imul eax, 18
     add eax, [rbp - 76]
     add eax, 34
     mov [rbp - 120], eax
+
+    ; Highlight bar if r13d == BS_SELECTED_NODE
+    cmp r13d, [rbx + BS_SELECTED_NODE]
+    jne .el_nosel
+    mov rdi, [rbp - 56]
+    mov esi, 2
+    mov edx, [rbp - 120]
+    sub edx, 1
+    mov ecx, [rbp - 280]
+    sub ecx, 6
+    mov r8d, 18
+    mov r9d, DT_SEL_BG
+    call fb_fill_rect
+    mov rdi, [rbp - 56]
+    mov esi, 2
+    mov edx, [rbp - 120]
+    sub edx, 1
+    mov ecx, 3
+    mov r8d, 18
+    mov r9d, DT_ACCENT
+    call fb_fill_rect
+.el_nosel:
 
     mov eax, r14d
     cmp eax, 14
@@ -877,11 +1086,10 @@ dt_paint_elements:
     test eax, eax
     jle .elem_next_row
 
-    ; Clamp to available viewport width
-    mov rcx, [rbp - 56]
-    mov edx, [rcx + FB_WIDTH]
+    ; Clamp to left split_x width
+    mov edx, [rbp - 280]
     sub edx, [rbp - 116]
-    sub edx, 12
+    sub edx, 10
     sar edx, 3
     cmp edx, 1
     jl .elem_next_row
@@ -905,13 +1113,895 @@ dt_paint_elements:
     jmp .dfs_loop
 
 .done:
-    add rsp, 2296
+    mov rdi, [rbp - 56]
+    call fb_clear_clip
+
+    ; Vertical divider at split_x
+    mov rdi, [rbp - 56]
+    mov esi, [rbp - 280]
+    mov edx, [rbp - 76]
+    add edx, DT_HDR_H
+    mov ecx, 1
+    mov r8d, DEVTOOLS_H - DT_HDR_H
+    mov r9d, DT_BORDER
+    call fb_fill_rect
+
+    ; Paint Right 40% Styles & Live CSS Editor pane
+    mov rdi, [rbp - 48]
+    mov esi, [rbp - 76]
+    mov edx, [rbp - 280]
+    call dt_paint_styles_pane
+
+    add rsp, 2344
     pop r15
     pop r14
     pop r13
     pop r12
     pop rbx
     pop rbp
+    ret
+
+; ============================================================================
+; Internal: dt_paint_styles_pane(rdi=state_ptr, esi=y0, edx=split_x)
+; Right 40% pane in Elements tab: computed metrics, mini box-model & live CSS editor.
+; ============================================================================
+dt_paint_styles_pane:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 216                ; 6 pushes + 216 + ret = 272 (16B aligned)
+
+    ; Locals:
+    ; [rbp - 48]  = state_ptr
+    ; [rbp - 56]  = fb_ptr
+    ; [rbp - 60]  = y0
+    ; [rbp - 64]  = split_x
+    ; [rbp - 68]  = right_w
+    ; [rbp - 72]  = sel_idx
+    ; [rbp - 80]  = node_ptr
+    ; [rbp - 88]  = ext_ptr
+    ; [rbp - 92]  = row_y
+    ; [rbp - 224] = fmt_buf[128]
+    mov [rbp - 48], rdi
+    mov [rbp - 60], esi
+    mov [rbp - 64], edx
+    mov rbx, rdi
+    lea r12, [rbx + BS_FB]
+    mov [rbp - 56], r12
+
+    mov eax, [r12 + FB_WIDTH]
+    sub eax, edx
+    mov [rbp - 68], eax         ; right_w
+    cmp eax, 80
+    jl .sp_done
+
+    ; Sub-header: "Styles" at (split_x + 10, y0 + 34)
+    mov rdi, r12
+    mov esi, [rbp - 64]
+    add esi, 10
+    mov edx, [rbp - 60]
+    add edx, 34
+    lea rcx, [rel s_sty_hdr]
+    mov r8d, 6
+    mov r9d, DT_TEXT
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+    ; Sub-header divider at y0 + 52
+    mov rdi, r12
+    mov esi, [rbp - 64]
+    add esi, 1
+    mov edx, [rbp - 60]
+    add edx, 52
+    mov ecx, [rbp - 68]
+    dec ecx
+    mov r8d, DT_BORDER
+    call fb_draw_hline
+
+    ; Validate BS_SELECTED_NODE
+    mov r13d, [rbx + BS_SELECTED_NODE]
+    mov [rbp - 72], r13d
+    test r13d, r13d
+    js .sp_no_node
+    cmp r13d, [rbx + BS_DOC + DOC_NODE_COUNT]
+    jge .sp_no_node
+    mov rax, [rbx + BS_DOC + DOC_NODES_PTR]
+    test rax, rax
+    jz .sp_no_node
+    movsxd r14, r13d
+    shl r14, 7
+    add r14, rax                ; r14 = DomNode*
+    mov [rbp - 80], r14
+
+    mov edi, r13d
+    call css_get_ext
+    mov [rbp - 88], rax
+
+    ; Show selected tag next to "Styles" at split_x + 68
+    mov byte [rbp - 224], '<'
+    mov edi, [r14 + NODE_TAG_ID]
+    call dom_tag_name
+    mov r15, rax
+    mov rdi, rax
+    call str_len
+    cmp eax, 20
+    jle .st_tl_ok
+    mov eax, 20
+.st_tl_ok:
+    push rax
+    sub rsp, 8
+    lea rdi, [rbp - 223]
+    mov rsi, r15
+    mov edx, eax
+    call mem_copy
+    add rsp, 8
+    pop rax
+    mov byte [rbp - 223 + rax], '>'
+    add eax, 2
+    mov rdi, r12
+    mov esi, [rbp - 64]
+    add esi, 68
+    mov edx, [rbp - 60]
+    add edx, 34
+    lea rcx, [rbp - 224]
+    mov r8d, eax
+    mov r9d, DT_TAG_BLUE
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO
+    call fb_draw_text
+    add rsp, 16
+
+    ; Row 0 (y0 + 58): display: <name>
+    mov eax, [rbp - 60]
+    add eax, 58
+    mov [rbp - 92], eax
+    lea r15, [rbp - 224]
+    mov rdi, r15
+    lea rsi, [rel s_sty_disp]
+    mov edx, 9
+    call mem_copy
+    add r15, 9
+    movzx eax, byte [r14 + NODE_STYLE_DISPLAY]
+    cmp eax, 10
+    jbe .dp_ok
+    mov eax, 1
+.dp_ok:
+    lea rcx, [rel s_disp_len]
+    movzx edx, byte [rcx + rax]
+    imul eax, 12
+    lea rsi, [rel s_disp_tab]
+    add rsi, rax
+    push rdx
+    sub rsp, 8
+    mov rdi, r15
+    call mem_copy
+    add rsp, 8
+    pop rdx
+    add r15, rdx
+    lea rcx, [rbp - 224]
+    sub r15, rcx
+    mov rdi, r12
+    mov esi, [rbp - 64]
+    add esi, 10
+    mov edx, [rbp - 92]
+    mov r8d, r15d
+    mov r9d, DT_TEXT
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO
+    call fb_draw_text
+    add rsp, 16
+
+    ; Row 1 (+18): color: #RRGGBB + swatch
+    add dword [rbp - 92], 18
+    mov rdi, r12
+    mov esi, [rbp - 64]
+    add esi, 10
+    mov edx, [rbp - 92]
+    add edx, 2
+    mov ecx, 10
+    mov r8d, 10
+    mov r9d, [r14 + NODE_STYLE_FG]
+    or r9d, 0xFF000000
+    call fb_fill_rect
+    mov rdi, r12
+    mov esi, [rbp - 64]
+    add esi, 10
+    mov edx, [rbp - 92]
+    add edx, 2
+    mov ecx, 10
+    mov r8d, 10
+    mov r9d, DT_BORDER
+    call fb_draw_rect_outline
+
+    lea r15, [rbp - 224]
+    mov rdi, r15
+    lea rsi, [rel s_sty_col]
+    mov edx, 8
+    call mem_copy
+    mov edi, [r14 + NODE_STYLE_FG]
+    and edi, 0x00FFFFFF
+    lea rsi, [rbp - 224 + 8]
+    mov edx, 6
+    call u64_to_hex
+    mov rdi, r12
+    mov esi, [rbp - 64]
+    add esi, 26
+    mov edx, [rbp - 92]
+    lea rcx, [rbp - 224]
+    mov r8d, 14
+    mov r9d, DT_ATTR_GREEN
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO
+    call fb_draw_text
+    add rsp, 16
+
+    ; Row 2 (+18): background: #RRGGBB or transparent
+    add dword [rbp - 92], 18
+    test byte [r14 + NODE_STYLE_FLAGS], SFLAG_HAS_BG
+    jz .bg_trans
+    mov rdi, r12
+    mov esi, [rbp - 64]
+    add esi, 10
+    mov edx, [rbp - 92]
+    add edx, 2
+    mov ecx, 10
+    mov r8d, 10
+    mov r9d, [r14 + NODE_STYLE_BG]
+    or r9d, 0xFF000000
+    call fb_fill_rect
+    mov rdi, r12
+    mov esi, [rbp - 64]
+    add esi, 10
+    mov edx, [rbp - 92]
+    add edx, 2
+    mov ecx, 10
+    mov r8d, 10
+    mov r9d, DT_BORDER
+    call fb_draw_rect_outline
+
+    lea rdi, [rbp - 224]
+    lea rsi, [rel s_sty_bg]
+    mov edx, 13
+    call mem_copy
+    mov edi, [r14 + NODE_STYLE_BG]
+    and edi, 0x00FFFFFF
+    lea rsi, [rbp - 224 + 13]
+    mov edx, 6
+    call u64_to_hex
+    lea rcx, [rbp - 224]
+    mov r8d, 19
+    mov esi, [rbp - 64]
+    add esi, 26
+    jmp .bg_draw
+.bg_trans:
+    lea rcx, [rel s_sty_bg_tr]
+    mov r8d, 23
+    mov esi, [rbp - 64]
+    add esi, 10
+.bg_draw:
+    mov rdi, r12
+    mov edx, [rbp - 92]
+    mov r9d, DT_ATTR_ORANGE
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO
+    call fb_draw_text
+    add rsp, 16
+
+    ; Row 3 (+18): margin: T R B L
+    add dword [rbp - 92], 18
+    lea r15, [rbp - 224]
+    mov rdi, r15
+    lea rsi, [rel s_sty_mar]
+    mov edx, 8
+    call mem_copy
+    add r15, 8
+    mov edi, [r14 + NODE_STYLE_M_TOP]
+    mov rsi, r15
+    call u64_to_dec
+    add r15, rax
+    mov byte [r15], ' '
+    inc r15
+    mov edi, [r14 + NODE_STYLE_M_RIGHT]
+    mov rsi, r15
+    call u64_to_dec
+    add r15, rax
+    mov byte [r15], ' '
+    inc r15
+    mov edi, [r14 + NODE_STYLE_M_BOT]
+    mov rsi, r15
+    call u64_to_dec
+    add r15, rax
+    mov byte [r15], ' '
+    inc r15
+    mov edi, [r14 + NODE_STYLE_M_LEFT]
+    mov rsi, r15
+    call u64_to_dec
+    add r15, rax
+    lea rcx, [rbp - 224]
+    sub r15, rcx
+    mov rdi, r12
+    mov esi, [rbp - 64]
+    add esi, 10
+    mov edx, [rbp - 92]
+    mov r8d, r15d
+    mov r9d, DT_TEXT
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO
+    call fb_draw_text
+    add rsp, 16
+
+    ; Row 4 (+18): padding: T R B L
+    add dword [rbp - 92], 18
+    lea r15, [rbp - 224]
+    mov rdi, r15
+    lea rsi, [rel s_sty_pad]
+    mov edx, 9
+    call mem_copy
+    add r15, 9
+    mov edi, [r14 + NODE_STYLE_P_TOP]
+    mov rsi, r15
+    call u64_to_dec
+    add r15, rax
+    mov byte [r15], ' '
+    inc r15
+    mov edi, [r14 + NODE_STYLE_P_RIGHT]
+    mov rsi, r15
+    call u64_to_dec
+    add r15, rax
+    mov byte [r15], ' '
+    inc r15
+    mov edi, [r14 + NODE_STYLE_P_BOT]
+    mov rsi, r15
+    call u64_to_dec
+    add r15, rax
+    mov byte [r15], ' '
+    inc r15
+    mov edi, [r14 + NODE_STYLE_P_LEFT]
+    mov rsi, r15
+    call u64_to_dec
+    add r15, rax
+    lea rcx, [rbp - 224]
+    sub r15, rcx
+    mov rdi, r12
+    mov esi, [rbp - 64]
+    add esi, 10
+    mov edx, [rbp - 92]
+    mov r8d, r15d
+    mov r9d, DT_TEXT
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO
+    call fb_draw_text
+    add rsp, 16
+
+    ; Row 5 (+18): font-size: <N>px
+    add dword [rbp - 92], 18
+    lea r15, [rbp - 224]
+    mov rdi, r15
+    lea rsi, [rel s_sty_fs]
+    mov edx, 11
+    call mem_copy
+    add r15, 11
+    mov edi, 16
+    mov rax, [rbp - 88]
+    test rax, rax
+    jz .fs_fmt
+    mov ecx, [rax + CE_FONT_SIZE]
+    test ecx, ecx
+    jle .fs_fmt
+    mov edi, ecx
+.fs_fmt:
+    mov rsi, r15
+    call u64_to_dec
+    add r15, rax
+    mov byte [r15], 'p'
+    mov byte [r15 + 1], 'x'
+    add r15, 2
+    lea rcx, [rbp - 224]
+    sub r15, rcx
+    mov rdi, r12
+    mov esi, [rbp - 64]
+    add esi, 10
+    mov edx, [rbp - 92]
+    mov r8d, r15d
+    mov r9d, DT_CYAN
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO
+    call fb_draw_text
+    add rsp, 16
+
+    ; Mini Chrome Box-Model Diagram on right side if right_w >= 400
+    cmp dword [rbp - 68], 400
+    jl .sp_editor
+    mov r13d, [r12 + FB_WIDTH]
+    sub r13d, 184               ; bx = FB_WIDTH - 184
+    mov r15d, [rbp - 60]
+    add r15d, 58                ; by = y0 + 58
+
+    ; Outer orange margin rect (172 x 108)
+    mov rdi, r12
+    mov esi, r13d
+    mov edx, r15d
+    mov ecx, 172
+    mov r8d, 108
+    mov r9d, 0xFF4A2B12
+    call fb_fill_rect
+    mov rdi, r12
+    mov esi, r13d
+    mov edx, r15d
+    mov ecx, 172
+    mov r8d, 108
+    mov r9d, 0xFFE67E22
+    call fb_draw_rect_outline
+    mov rdi, r12
+    lea esi, [r13d + 4]
+    lea edx, [r15d + 1]
+    lea rcx, [rel s_bm_margin]
+    mov r8d, 6
+    mov r9d, 0xFFE67E22
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO
+    call fb_draw_text
+    add rsp, 16
+
+    ; Yellow border rect (+14, +16, 144 x 76)
+    mov rdi, r12
+    lea esi, [r13d + 14]
+    lea edx, [r15d + 16]
+    mov ecx, 144
+    mov r8d, 76
+    mov r9d, 0xFF4D3F0A
+    call fb_fill_rect
+    mov rdi, r12
+    lea esi, [r13d + 14]
+    lea edx, [r15d + 16]
+    mov ecx, 144
+    mov r8d, 76
+    mov r9d, 0xFFF1C40F
+    call fb_draw_rect_outline
+
+    ; Green padding rect (+24, +24, 124 x 60)
+    mov rdi, r12
+    lea esi, [r13d + 24]
+    lea edx, [r15d + 24]
+    mov ecx, 124
+    mov r8d, 60
+    mov r9d, 0xFF144227
+    call fb_fill_rect
+    mov rdi, r12
+    lea esi, [r13d + 24]
+    lea edx, [r15d + 24]
+    mov ecx, 124
+    mov r8d, 60
+    mov r9d, 0xFF2ECC71
+    call fb_draw_rect_outline
+    mov rdi, r12
+    lea esi, [r13d + 28]
+    lea edx, [r15d + 25]
+    lea rcx, [rel s_bm_pad]
+    mov r8d, 3
+    mov r9d, 0xFF2ECC71
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO
+    call fb_draw_text
+    add rsp, 16
+
+    ; Inner blue content rect (+38, +40, 96 x 28)
+    mov rdi, r12
+    lea esi, [r13d + 38]
+    lea edx, [r15d + 40]
+    mov ecx, 96
+    mov r8d, 28
+    mov r9d, 0xFF153B59
+    call fb_fill_rect
+    mov rdi, r12
+    lea esi, [r13d + 38]
+    lea edx, [r15d + 40]
+    mov ecx, 96
+    mov r8d, 28
+    mov r9d, 0xFF3498DB
+    call fb_draw_rect_outline
+    mov rdi, r12
+    lea esi, [r13d + 58]
+    lea edx, [r15d + 47]
+    lea rcx, [rel s_bm_content]
+    mov r8d, 7
+    mov r9d, DT_TEXT
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO
+    call fb_draw_text
+    add rsp, 16
+    jmp .sp_editor
+
+.sp_no_node:
+    mov r8d, 38
+    mov eax, [rbp - 68]
+    sub eax, 20
+    sar eax, 3
+    cmp r8d, eax
+    jle .nh_ok
+    mov r8d, eax
+.nh_ok:
+    test r8d, r8d
+    jle .sp_editor
+    mov rdi, r12
+    mov esi, [rbp - 64]
+    add esi, 10
+    mov edx, [rbp - 60]
+    add edx, 64
+    lea rcx, [rel s_sty_hint]
+    mov r9d, DT_DIM
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO
+    call fb_draw_text
+    add rsp, 16
+
+    ; --- Live Inline CSS Editor Box at bottom of Styles pane ---
+.sp_editor:
+    mov r13d, [rbp - 60]
+    add r13d, DEVTOOLS_H - 38   ; box_y
+
+    ; Label above box
+    mov rdi, r12
+    mov esi, [rbp - 64]
+    add esi, 10
+    lea edx, [r13d - 18]
+    lea rcx, [rel s_sty_edit_lbl]
+    mov r8d, 26
+    mov r9d, DT_MUTED
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO
+    call fb_draw_text
+    add rsp, 16
+
+    ; Input box fill
+    mov r14d, [rbp - 68]
+    sub r14d, 20                ; box_w
+    cmp r14d, 40
+    jl .sp_done
+    mov rdi, r12
+    mov esi, [rbp - 64]
+    add esi, 10
+    mov edx, r13d
+    mov ecx, r14d
+    mov r8d, 28
+    mov r9d, DT_HDR_BG
+    call fb_fill_rect
+
+    ; Border (blue if focused)
+    mov r9d, DT_BORDER
+    cmp dword [rbx + BS_STYLE_EDIT_FOCUSED], 0
+    je .eb_ok
+    mov r9d, DT_ACCENT
+.eb_ok:
+    mov rdi, r12
+    mov esi, [rbp - 64]
+    add esi, 10
+    mov edx, r13d
+    mov ecx, r14d
+    mov r8d, 28
+    call fb_draw_rect_outline
+
+    ; Max visible chars in editor box
+    mov eax, r14d
+    sub eax, 16
+    sar eax, 3
+    cmp eax, 4
+    jl .sp_done
+    mov r15d, eax               ; max_chars
+
+    mov r8d, [rbx + BS_STYLE_EDIT_LEN]
+    test r8d, r8d
+    jg .ed_has_txt
+    cmp dword [rbx + BS_STYLE_EDIT_FOCUSED], 0
+    jne .ed_caret_zero
+    ; Placeholder
+    mov r8d, 35
+    cmp r8d, r15d
+    jle .ph_ok
+    mov r8d, r15d
+.ph_ok:
+    mov rdi, r12
+    mov esi, [rbp - 64]
+    add esi, 16
+    lea edx, [r13d + 6]
+    lea rcx, [rel s_sty_edit_ph]
+    mov r9d, DT_DIM
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO
+    call fb_draw_text
+    add rsp, 16
+    jmp .sp_done
+
+.ed_has_txt:
+    lea rcx, [rbx + BS_STYLE_EDIT_BUF]
+    cmp r8d, r15d
+    jle .el_ok
+    mov eax, r8d
+    sub eax, r15d
+    add rcx, rax
+    mov r8d, r15d
+.el_ok:
+    push r8
+    sub rsp, 8
+    mov rdi, r12
+    mov esi, [rbp - 64]
+    add esi, 16
+    lea edx, [r13d + 6]
+    mov r9d, DT_TEXT
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO
+    call fb_draw_text
+    add rsp, 16
+    add rsp, 8
+    pop r8
+    jmp .ed_caret
+
+.ed_caret_zero:
+    xor r8d, r8d
+.ed_caret:
+    cmp dword [rbx + BS_STYLE_EDIT_FOCUSED], 0
+    je .sp_done
+    mov rdi, r12
+    mov esi, r8d
+    shl esi, 3
+    add esi, [rbp - 64]
+    add esi, 16
+    lea edx, [r13d + 5]
+    mov ecx, 2
+    mov r8d, 18
+    mov r9d, DT_ACCENT
+    call fb_fill_rect
+
+.sp_done:
+    add rsp, 216
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; ============================================================================
+; devtools_apply_style_edit(rdi=state_ptr, rsi=css_decl_ptr, edx=css_decl_len) -> eax
+; Parses "prop: val; ..." declarations, applies via css_parse_inline_prop to
+; BS_SELECTED_NODE, updates inline style attribute, sets DOC_DIRTY=1 & BS_NEEDS_REPAINT=1.
+; Returns 1 if at least one declaration applied, 0 otherwise.
+; ============================================================================
+devtools_apply_style_edit:
+    test rdi, rdi
+    jz .ret0
+    test rsi, rsi
+    jz .ret0
+    test edx, edx
+    jle .ret0
+
+    mov eax, [rdi + BS_SELECTED_NODE]
+    test eax, eax
+    js .ret0
+    cmp eax, [rdi + BS_DOC + DOC_NODE_COUNT]
+    jge .ret0
+    mov rcx, [rdi + BS_DOC + DOC_NODES_PTR]
+    test rcx, rcx
+    jz .ret0
+
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    ; Stack: 1024B merged style buf + 72B locals = 1096B (1096 % 16 == 8 -> aligned!)
+    sub rsp, 1096
+
+    ; [rbp - 48] = state_ptr
+    ; [rbp - 56] = decl_ptr
+    ; [rbp - 60] = decl_len
+    ; [rbp - 64] = node_idx
+    ; [rbp - 72] = node_ptr
+    ; [rbp - 76] = applied_cnt
+    ; [rbp - 84] = attr_vp (qword at -88)
+    ; [rbp - 96] = attr_vl (qword)
+    ; [rsp .. rsp+1023] = style_merge_buf[1024]
+    mov [rbp - 48], rdi
+    mov [rbp - 56], rsi
+    mov [rbp - 60], edx
+    mov [rbp - 64], eax
+    movsxd r14, eax
+    shl r14, 7
+    add r14, rcx
+    mov [rbp - 72], r14         ; node_ptr
+    mov dword [rbp - 76], 0     ; applied_cnt = 0
+
+    mov rbx, rsi                ; cur_ptr
+    lea r12, [rsi + rdx]        ; end_ptr
+
+.decl_loop:
+    cmp rbx, r12
+    jae .decl_done
+
+    ; Skip leading whitespace and ';'
+.skip_lead:
+    cmp rbx, r12
+    jae .decl_done
+    movzx eax, byte [rbx]
+    cmp al, ' '
+    jbe .sl_inc
+    cmp al, ';'
+    je .sl_inc
+    jmp .find_semi
+.sl_inc:
+    inc rbx
+    jmp .skip_lead
+
+.find_semi:
+    mov r13, rbx                ; seg_start
+    xor r15, r15                ; colon_ptr = 0
+.scan_seg:
+    cmp rbx, r12
+    jae .got_seg
+    movzx eax, byte [rbx]
+    cmp al, ';'
+    je .got_seg
+    cmp al, ':'
+    jne .ss_inc
+    test r15, r15
+    jnz .ss_inc
+    mov r15, rbx
+.ss_inc:
+    inc rbx
+    jmp .scan_seg
+
+.got_seg:
+    ; r13 = seg_start, rbx = seg_end, r15 = colon_ptr
+    mov r8, rbx                 ; seg_end
+    cmp rbx, r12
+    jae .chk_colon
+    inc rbx                     ; skip ';' for next iter
+.chk_colon:
+    test r15, r15
+    jz .decl_loop
+
+    ; prop = [r13 .. r15), trim trailing spaces
+    mov rsi, r13
+    mov rdx, r15
+    sub rdx, r13
+.trim_p:
+    test rdx, rdx
+    jle .decl_loop
+    cmp byte [rsi + rdx - 1], ' '
+    ja .p_ok
+    dec rdx
+    jmp .trim_p
+.p_ok:
+
+    ; val = [r15+1 .. r8), trim leading & trailing spaces
+    lea rcx, [r15 + 1]
+    mov r9, r8
+    sub r9, rcx
+.trim_vl:
+    test r9, r9
+    jle .decl_loop
+    cmp byte [rcx], ' '
+    ja .trim_vr
+    inc rcx
+    dec r9
+    jmp .trim_vl
+.trim_vr:
+    test r9, r9
+    jle .decl_loop
+    cmp byte [rcx + r9 - 1], ' '
+    ja .v_ok
+    dec r9
+    jmp .trim_vr
+.v_ok:
+    ; Call css_parse_inline_prop(node_ptr, prop_ptr, prop_len, val_ptr, val_len)
+    mov rdi, [rbp - 72]
+    mov r8, r9
+    call css_parse_inline_prop
+    inc dword [rbp - 76]
+    jmp .decl_loop
+
+.decl_done:
+    cmp dword [rbp - 76], 0
+    je .fail_pop
+
+    ; Update inline "style" attribute if doc arena & attr table exist
+    mov rbx, [rbp - 48]
+    cmp qword [rbx + BS_DOC + DOC_ATTRS_PTR], 0
+    je .mark_dirty
+    cmp qword [rbx + BS_DOC + DOC_ARENA + ARENA_BASE], 0
+    je .mark_dirty
+
+    mov qword [rbp - 88], 0
+    mov qword [rbp - 96], 0
+    lea rdi, [rbx + BS_DOC]
+    mov esi, [rbp - 64]
+    lea rdx, [rel s_attr_style]
+    mov ecx, 5
+    lea r8, [rbp - 88]
+    lea r9, [rbp - 96]
+    call dom_get_attr
+
+    xor r13d, r13d              ; out_len = 0
+    test eax, eax
+    jz .append_new
+    mov r14, [rbp - 96]
+    test r14, r14
+    jle .append_new
+    cmp r14, 700
+    jle .ex_ok
+    mov r14, 700
+.ex_ok:
+    mov rdi, rsp
+    mov rsi, [rbp - 88]
+    mov edx, r14d
+    call mem_copy
+    mov r13d, r14d
+    mov byte [rsp + r13], ';'
+    inc r13d
+
+.append_new:
+    mov edx, [rbp - 60]
+    lea eax, [r13d + edx]
+    cmp eax, 1020
+    jle .an_ok
+    mov edx, 1020
+    sub edx, r13d
+.an_ok:
+    test edx, edx
+    jle .set_attr_now
+    lea rdi, [rsp + r13]
+    mov rsi, [rbp - 56]
+    push rdx
+    sub rsp, 8
+    call mem_copy
+    add rsp, 8
+    pop rdx
+    add r13d, edx
+
+.set_attr_now:
+    lea rdi, [rbx + BS_DOC]
+    mov esi, [rbp - 64]
+    lea rdx, [rel s_attr_style]
+    mov ecx, 5
+    mov r8, rsp
+    mov r9d, r13d
+    call dom_set_attr
+
+.mark_dirty:
+    mov rbx, [rbp - 48]
+    mov dword [rbx + BS_DOC + DOC_DIRTY], 1
+    mov dword [rbx + BS_NEEDS_REPAINT], 1
+    mov eax, 1
+    add rsp, 1096
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+.fail_pop:
+    xor eax, eax
+    add rsp, 1096
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+.ret0:
+    xor eax, eax
     ret
 
 ; ============================================================================
@@ -994,7 +2084,7 @@ dt_paint_network:
     add rsp, 16
 
     mov rdi, r12
-    mov esi, 216
+    mov esi, 236
     mov edx, r13d
     lea rcx, [rel s_col_size]
     mov r8d, 4
@@ -1005,7 +2095,7 @@ dt_paint_network:
     add rsp, 16
 
     mov rdi, r12
-    mov esi, 332
+    mov esi, 344
     mov edx, r13d
     lea rcx, [rel s_col_time]
     mov r8d, 4
@@ -1016,7 +2106,7 @@ dt_paint_network:
     add rsp, 16
 
     mov rdi, r12
-    mov esi, 412
+    mov esi, 418
     mov edx, r13d
     lea rcx, [rel s_col_url]
     mov r8d, 3
@@ -1134,13 +2224,16 @@ dt_paint_network:
     shl r15, 7
     add r15, [rbp - 96]
 
-    ; 1. Status (x = 12)
+    ; 1. Status (x = 12): red BLK if MV3 blocked (NLOG_CERT_OK & 4 or status == 0)
     mov eax, [r15 + NLOG_STATUS]
+    test dword [r15 + NLOG_CERT_OK], 4
+    jnz .st_blk
     test eax, eax
     jnz .st_num
-    lea rcx, [rel s_dash3]
+.st_blk:
+    lea rcx, [rel s_st_blk]
     mov r8d, 3
-    mov r9d, DT_MUTED
+    mov r9d, DT_ERR_RED
     jmp .draw_status
 .st_num:
     mov r9d, DT_ATTR_GREEN
@@ -1217,10 +2310,14 @@ dt_paint_network:
     call fb_draw_text
     add rsp, 16
 
-    ; 3. Security (x = 128): PQ+X.509 violet/cyan badge (bit1), X.509 OK green (bit0), Local, Insecure
+    ; 3. Security (x = 122): BLOCKED (MV3) red badge if (NLOG_CERT_OK & 4) or status == 0
+    mov eax, [r15 + NLOG_CERT_OK]
+    test eax, 4
+    jnz .sec_blocked
+    cmp dword [r15 + NLOG_STATUS], 0
+    je .sec_blocked
     cmp dword [r15 + NLOG_USED_H2], 2
     je .sec_loc
-    mov eax, [r15 + NLOG_CERT_OK]
     test eax, 2
     jnz .sec_pq
     test eax, 1
@@ -1229,6 +2326,21 @@ dt_paint_network:
     mov r8d, 8
     mov r9d, DT_WARN_YELLOW
     mov r10d, LFLAG_MONO
+    jmp .draw_sec
+.sec_blocked:
+    ; Crisp red BLOCKED (MV3) pill badge
+    mov rdi, r12
+    mov esi, 118
+    mov edx, [rbp - 88]
+    sub edx, 1
+    mov ecx, 112
+    mov r8d, 17
+    mov r9d, DT_ERR_BG
+    call fb_fill_rect
+    lea rcx, [rel s_sec_blocked]
+    mov r8d, 13
+    mov r9d, DT_ERR_RED
+    mov r10d, LFLAG_MONO | LFLAG_BOLD
     jmp .draw_sec
 .sec_loc:
     lea rcx, [rel s_sec_local]
@@ -1239,7 +2351,7 @@ dt_paint_network:
 .sec_pq:
     ; Bright violet/cyan pill badge for Post-Quantum X25519MLKEM768 + X.509
     mov rdi, r12
-    mov esi, 124
+    mov esi, 118
     mov edx, [rbp - 88]
     sub edx, 1
     mov ecx, 72
@@ -1258,14 +2370,14 @@ dt_paint_network:
     mov r10d, LFLAG_MONO
 .draw_sec:
     mov rdi, r12
-    mov esi, 128
+    mov esi, 122
     mov edx, [rbp - 88]
     sub rsp, 16
     mov [rsp], r10
     call fb_draw_text
     add rsp, 16
 
-    ; 4. Size: "<wire>-><raw>" (x = 216)
+    ; 4. Size: "<wire>-><raw>" (x = 236)
     mov edi, [r15 + NLOG_WIRE_BYTES]
     lea rsi, [rbp - 224]
     call dt_fmt_bytes
@@ -1279,7 +2391,7 @@ dt_paint_network:
     add r13d, eax
 
     mov rdi, r12
-    mov esi, 216
+    mov esi, 236
     mov edx, [rbp - 88]
     lea rcx, [rbp - 224]
     mov r8d, r13d
@@ -1289,7 +2401,7 @@ dt_paint_network:
     call fb_draw_text
     add rsp, 16
 
-    ; 5. Time (x = 332)
+    ; 5. Time (x = 344)
     mov eax, [r15 + NLOG_TOTAL_US]
     test eax, eax
     jz .t_zero
@@ -1314,7 +2426,7 @@ dt_paint_network:
     lea rcx, [rbp - 224]
 .draw_time:
     mov rdi, r12
-    mov esi, 332
+    mov esi, 344
     mov edx, [rbp - 88]
     mov r9d, DT_TEXT
     sub rsp, 16
@@ -1322,9 +2434,9 @@ dt_paint_network:
     call fb_draw_text
     add rsp, 16
 
-    ; 6. Truncated URL (x = 412 .. track_x - 12)
+    ; 6. Truncated URL (x = 418 .. track_x - 12)
     mov eax, [rbp - 64]
-    sub eax, 424
+    sub eax, 430
     sar eax, 3
     cmp eax, 1
     jl .draw_wf
@@ -1340,7 +2452,7 @@ dt_paint_network:
     test r8d, r8d
     jle .draw_wf
     mov rdi, r12
-    mov esi, 412
+    mov esi, 418
     mov edx, [rbp - 88]
     lea rcx, [r15 + NLOG_URL]
     mov r9d, DT_TEXT
@@ -1869,8 +2981,16 @@ da_put_gpr:
 
 ; da_put_xmm(rdi=out, esi=reg 0..15) -> rax=new_out
 da_put_xmm:
+    xor edx, edx
+; da_put_vec(rdi=out, esi=reg 0..15, edx=is_ymm) -> rax=new_out
+da_put_vec:
     and esi, 15
-    mov byte [rdi], 'x'
+    mov al, 'x'
+    test edx, edx
+    jz .vec_x
+    mov al, 'y'
+.vec_x:
+    mov [rdi], al
     mov byte [rdi + 1], 'm'
     mov byte [rdi + 2], 'm'
     cmp esi, 10
@@ -1928,6 +3048,12 @@ disasm_x64_one:
 
     movzx eax, byte [r12 + rbx]
     inc rbx
+
+    ; --- VEX 2-byte (0xC5) / 3-byte (0xC4) AVX2 / FMA prefix ---
+    cmp al, 0xC5
+    je .vex2
+    cmp al, 0xC4
+    je .vex3
 
     ; --- Optional SSE/operand legacy prefix: 0x66, 0xF2, 0xF3 ---
     cmp al, 0xF2
@@ -3482,6 +4608,9 @@ disasm_x64_one:
     jmp da_put_gpr
 
 .emit_rm_xmm:
+    xor ecx, ecx
+.emit_rm_vec:
+    mov r8d, ecx                ; save is_ymm (0=xmm, 1=ymm)
     mov ecx, esi
     shr ecx, 6
     and ecx, 3
@@ -3492,7 +4621,503 @@ disasm_x64_one:
     and ecx, 1
     shl ecx, 3
     or esi, ecx
-    jmp da_put_xmm
+    mov edx, r8d
+    jmp da_put_vec
+
+    ; ========================================================================
+    ; VEX 2-byte (0xC5) & 3-byte (0xC4) AVX2 / FMA Decoder
+    ; Normalized state:
+    ;   [rsp + 28] = rex (bit3=W, bit2=!R, bit1=!X, bit0=!B)
+    ;   [rsp + 8]  = vex_v (0..15)
+    ;   [rsp + 12] = vex_L (0=xmm, 1=ymm)
+    ;   [rsp + 16] = vex_m (1=0F, 2=0F38, 3=0F3A)
+    ;   [rsp + 20] = vex_pp (0=none, 1=66, 2=F3, 3=F2)
+    ;   [rsp + 32] = vex_op
+    ; ========================================================================
+.vex2:
+    lea rcx, [rbx + 2]
+    cmp rcx, r14
+    ja .unknown
+    movzx eax, byte [r12 + rbx]         ; b1 = R vvvv L pp
+    movzx edx, byte [r12 + rbx + 1]     ; op
+    add rbx, 2
+    mov [rsp + 32], edx
+    mov dword [rsp + 16], 1             ; mmmmm = 1 (0F)
+    ; rex = ((!R) << 2)
+    xor ecx, ecx
+    test eax, 0x80
+    jnz .v2_r_ok
+    or ecx, 4
+.v2_r_ok:
+    mov [rsp + 28], ecx
+    mov ecx, eax
+    shr ecx, 3
+    not ecx
+    and ecx, 15
+    mov [rsp + 8], ecx                  ; vvvv
+    mov ecx, eax
+    shr ecx, 2
+    and ecx, 1
+    mov [rsp + 12], ecx                 ; L
+    and eax, 3
+    mov [rsp + 20], eax                 ; pp
+    jmp .vex_dispatch
+
+.vex3:
+    lea rcx, [rbx + 3]
+    cmp rcx, r14
+    ja .unknown
+    movzx eax, byte [r12 + rbx]         ; b1 = R X B mmmmm
+    movzx edx, byte [r12 + rbx + 1]     ; b2 = W vvvv L pp
+    movzx ecx, byte [r12 + rbx + 2]     ; op
+    add rbx, 3
+    mov [rsp + 32], ecx
+    mov ecx, eax
+    and ecx, 0x1F
+    mov [rsp + 16], ecx                 ; mmmmm
+    ; Build normalized rex: bit3=W, bit2=!R, bit1=!X, bit0=!B
+    xor r8d, r8d
+    test eax, 0x80
+    jnz .v3_r
+    or r8d, 4
+.v3_r:
+    test eax, 0x40
+    jnz .v3_x
+    or r8d, 2
+.v3_x:
+    test eax, 0x20
+    jnz .v3_b
+    or r8d, 1
+.v3_b:
+    test edx, 0x80
+    jz .v3_w
+    or r8d, 8
+.v3_w:
+    mov [rsp + 28], r8d
+    mov ecx, edx
+    shr ecx, 3
+    not ecx
+    and ecx, 15
+    mov [rsp + 8], ecx                  ; vvvv
+    mov ecx, edx
+    shr ecx, 2
+    and ecx, 1
+    mov [rsp + 12], ecx                 ; L
+    and edx, 3
+    mov [rsp + 20], edx                 ; pp
+
+.vex_dispatch:
+    mov eax, [rsp + 32]                 ; op
+    mov ecx, [rsp + 16]                 ; mmmmm
+    mov edx, [rsp + 20]                 ; pp
+
+    cmp ecx, 1
+    je .vex_m1
+    cmp ecx, 2
+    je .vex_m2
+    cmp ecx, 3
+    je .vex_m3
+    jmp .unknown
+
+.vex_m1:
+    ; Map 0F, pp == 0 (packed single-precision AVX + vzeroupper)
+    test edx, edx
+    jnz .unknown
+    cmp al, 0x77
+    jne .vm1_modrm
+    ; vzeroupper (L=0) / vzeroall (L=1) — NO ModRM!
+    lea rsi, [rel da_s_vzeroupper]
+    mov ecx, 10
+    cmp dword [rsp + 12], 0
+    je .vzu_put
+    lea rsi, [rel da_s_vzeroall]
+    mov ecx, 8
+.vzu_put:
+    mov rdi, rbp
+    call da_puts
+    mov rbp, rax
+    jmp .finish
+
+.vm1_modrm:
+    cmp rbx, r14
+    jae .unknown
+    movzx edx, byte [r12 + rbx]
+    inc rbx
+    mov [rsp + 4], edx                  ; modrm
+
+    cmp al, 0x10
+    je .vx_vmovups_ld
+    cmp al, 0x11
+    je .vx_vmovups_st
+    cmp al, 0x28
+    je .vx_vmovaps_ld
+    cmp al, 0x29
+    je .vx_vmovaps_st
+    cmp al, 0x51
+    je .vx_vsqrtps
+    cmp al, 0x54
+    je .vx_vandps
+    cmp al, 0x56
+    je .vx_vorps
+    cmp al, 0x57
+    je .vx_vxorps
+    cmp al, 0x58
+    je .vx_vaddps
+    cmp al, 0x59
+    je .vx_vmulps
+    cmp al, 0x5C
+    je .vx_vsubps
+    cmp al, 0x5D
+    je .vx_vminps
+    cmp al, 0x5E
+    je .vx_vdivps
+    cmp al, 0x5F
+    je .vx_vmaxps
+    cmp al, 0xC2
+    je .vx_vcmpps
+    jmp .unknown
+
+.vx_vmovups_ld:
+    lea rsi, [rel da_s_vmovups]
+    mov ecx, 8
+    jmp .vex_fmt_2op
+.vx_vmovups_st:
+    lea rsi, [rel da_s_vmovups]
+    mov ecx, 8
+    jmp .vex_fmt_2op_st
+.vx_vmovaps_ld:
+    lea rsi, [rel da_s_vmovaps]
+    mov ecx, 8
+    jmp .vex_fmt_2op
+.vx_vmovaps_st:
+    lea rsi, [rel da_s_vmovaps]
+    mov ecx, 8
+    jmp .vex_fmt_2op_st
+.vx_vsqrtps:
+    lea rsi, [rel da_s_vsqrtps]
+    mov ecx, 8
+    jmp .vex_fmt_2op
+.vx_vandps:
+    lea rsi, [rel da_s_vandps]
+    mov ecx, 7
+    jmp .vex_fmt_3op
+.vx_vorps:
+    lea rsi, [rel da_s_vorps]
+    mov ecx, 6
+    jmp .vex_fmt_3op
+.vx_vxorps:
+    lea rsi, [rel da_s_vxorps]
+    mov ecx, 7
+    jmp .vex_fmt_3op
+.vx_vaddps:
+    lea rsi, [rel da_s_vaddps]
+    mov ecx, 7
+    jmp .vex_fmt_3op
+.vx_vmulps:
+    lea rsi, [rel da_s_vmulps]
+    mov ecx, 7
+    jmp .vex_fmt_3op
+.vx_vsubps:
+    lea rsi, [rel da_s_vsubps]
+    mov ecx, 7
+    jmp .vex_fmt_3op
+.vx_vminps:
+    lea rsi, [rel da_s_vminps]
+    mov ecx, 7
+    jmp .vex_fmt_3op
+.vx_vdivps:
+    lea rsi, [rel da_s_vdivps]
+    mov ecx, 7
+    jmp .vex_fmt_3op
+.vx_vmaxps:
+    lea rsi, [rel da_s_vmaxps]
+    mov ecx, 7
+    jmp .vex_fmt_3op
+.vx_vcmpps:
+    lea rsi, [rel da_s_vcmpps]
+    mov ecx, 7
+    jmp .vex_fmt_3op_i8
+
+.vex_m2:
+    ; Map 0F38, pp == 1 (66): FMA3 & vbroadcastss
+    cmp edx, 1
+    jne .unknown
+    cmp rbx, r14
+    jae .unknown
+    movzx edx, byte [r12 + rbx]
+    inc rbx
+    mov [rsp + 4], edx                  ; modrm
+
+    cmp al, 0x18
+    je .vx_vbroadcastss
+    test dword [rsp + 28], 8            ; W=0 for single-precision ps
+    jnz .unknown
+    cmp al, 0xB8
+    je .vx_vfmadd231ps
+    cmp al, 0x98
+    je .vx_vfmadd132ps
+    cmp al, 0xA8
+    je .vx_vfmadd213ps
+    cmp al, 0xBA
+    je .vx_vfmsub231ps
+    jmp .unknown
+
+.vx_vbroadcastss:
+    lea rsi, [rel da_s_vbroadcastss]
+    mov ecx, 13
+    jmp .vex_fmt_bcast
+.vx_vfmadd231ps:
+    lea rsi, [rel da_s_vfmadd231ps]
+    mov ecx, 12
+    jmp .vex_fmt_3op
+.vx_vfmadd132ps:
+    lea rsi, [rel da_s_vfmadd132ps]
+    mov ecx, 12
+    jmp .vex_fmt_3op
+.vx_vfmadd213ps:
+    lea rsi, [rel da_s_vfmadd213ps]
+    mov ecx, 12
+    jmp .vex_fmt_3op
+.vx_vfmsub231ps:
+    lea rsi, [rel da_s_vfmsub231ps]
+    mov ecx, 12
+    jmp .vex_fmt_3op
+
+.vex_m3:
+    ; Map 0F3A, pp == 1 (66): vblendvps
+    cmp edx, 1
+    jne .unknown
+    cmp al, 0x4A
+    jne .unknown
+    cmp rbx, r14
+    jae .unknown
+    movzx edx, byte [r12 + rbx]
+    inc rbx
+    mov [rsp + 4], edx                  ; modrm
+    lea rsi, [rel da_s_vblendvps]
+    mov ecx, 10
+    jmp .vex_fmt_4op_reg
+
+    ; --- Shared VEX operand formatters ---
+    ; 2-op: mnem reg, r/m
+.vex_fmt_2op:
+    mov rdi, rbp
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    shr esi, 3
+    and esi, 7
+    mov edx, [rsp + 28]
+    and edx, 4
+    shl edx, 1
+    or esi, edx
+    mov edx, [rsp + 12]                 ; is_ymm
+    call da_put_vec
+    mov rdi, rax
+    lea rsi, [rel da_s_comma_sp]
+    mov ecx, 2
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    mov edx, [rsp + 28]
+    mov ecx, [rsp + 12]
+    call .emit_rm_vec
+    test rax, rax
+    jz .unknown
+    mov rbp, rax
+    jmp .finish
+
+    ; 2-op store: mnem r/m, reg
+.vex_fmt_2op_st:
+    mov rdi, rbp
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    mov edx, [rsp + 28]
+    mov ecx, [rsp + 12]
+    call .emit_rm_vec
+    test rax, rax
+    jz .unknown
+    mov rdi, rax
+    lea rsi, [rel da_s_comma_sp]
+    mov ecx, 2
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    shr esi, 3
+    and esi, 7
+    mov edx, [rsp + 28]
+    and edx, 4
+    shl edx, 1
+    or esi, edx
+    mov edx, [rsp + 12]
+    call da_put_vec
+    mov rbp, rax
+    jmp .finish
+
+    ; vbroadcastss: mnem ymm/xmm, xmm/m32
+.vex_fmt_bcast:
+    mov rdi, rbp
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    shr esi, 3
+    and esi, 7
+    mov edx, [rsp + 28]
+    and edx, 4
+    shl edx, 1
+    or esi, edx
+    mov edx, [rsp + 12]
+    call da_put_vec
+    mov rdi, rax
+    lea rsi, [rel da_s_comma_sp]
+    mov ecx, 2
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    mov edx, [rsp + 28]
+    xor ecx, ecx                        ; source reg is xmm
+    call .emit_rm_vec
+    test rax, rax
+    jz .unknown
+    mov rbp, rax
+    jmp .finish
+
+    ; 3-op: mnem reg, vvvv, r/m
+.vex_fmt_3op:
+    mov rdi, rbp
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    shr esi, 3
+    and esi, 7
+    mov edx, [rsp + 28]
+    and edx, 4
+    shl edx, 1
+    or esi, edx
+    mov edx, [rsp + 12]
+    call da_put_vec
+    mov rdi, rax
+    lea rsi, [rel da_s_comma_sp]
+    mov ecx, 2
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 8]                  ; vvvv
+    mov edx, [rsp + 12]
+    call da_put_vec
+    mov rdi, rax
+    lea rsi, [rel da_s_comma_sp]
+    mov ecx, 2
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    mov edx, [rsp + 28]
+    mov ecx, [rsp + 12]
+    call .emit_rm_vec
+    test rax, rax
+    jz .unknown
+    mov rbp, rax
+    jmp .finish
+
+    ; 3-op + imm8: mnem reg, vvvv, r/m, imm8 (vcmpps)
+.vex_fmt_3op_i8:
+    mov rdi, rbp
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    shr esi, 3
+    and esi, 7
+    mov edx, [rsp + 28]
+    and edx, 4
+    shl edx, 1
+    or esi, edx
+    mov edx, [rsp + 12]
+    call da_put_vec
+    mov rdi, rax
+    lea rsi, [rel da_s_comma_sp]
+    mov ecx, 2
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 8]
+    mov edx, [rsp + 12]
+    call da_put_vec
+    mov rdi, rax
+    lea rsi, [rel da_s_comma_sp]
+    mov ecx, 2
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    mov edx, [rsp + 28]
+    mov ecx, [rsp + 12]
+    call .emit_rm_vec
+    test rax, rax
+    jz .unknown
+    cmp rbx, r14
+    jae .unknown
+    movzx r8d, byte [r12 + rbx]
+    inc rbx
+    push r8
+    mov rdi, rax
+    lea rsi, [rel da_s_comma_sp]
+    mov ecx, 2
+    call da_puts
+    pop rsi
+    mov rdi, rax
+    mov edx, 1
+    call da_put_hex
+    mov rbp, rax
+    jmp .finish
+
+    ; 4-op reg (vblendvps): mnem reg, vvvv, r/m, imm4_reg
+.vex_fmt_4op_reg:
+    mov rdi, rbp
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    shr esi, 3
+    and esi, 7
+    mov edx, [rsp + 28]
+    and edx, 4
+    shl edx, 1
+    or esi, edx
+    mov edx, [rsp + 12]
+    call da_put_vec
+    mov rdi, rax
+    lea rsi, [rel da_s_comma_sp]
+    mov ecx, 2
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 8]
+    mov edx, [rsp + 12]
+    call da_put_vec
+    mov rdi, rax
+    lea rsi, [rel da_s_comma_sp]
+    mov ecx, 2
+    call da_puts
+    mov rdi, rax
+    mov esi, [rsp + 4]
+    mov edx, [rsp + 28]
+    mov ecx, [rsp + 12]
+    call .emit_rm_vec
+    test rax, rax
+    jz .unknown
+    cmp rbx, r14
+    jae .unknown
+    movzx r8d, byte [r12 + rbx]
+    inc rbx
+    shr r8d, 4
+    and r8d, 15
+    push r8
+    mov rdi, rax
+    lea rsi, [rel da_s_comma_sp]
+    mov ecx, 2
+    call da_puts
+    pop rsi
+    mov rdi, rax
+    mov edx, [rsp + 12]
+    call da_put_vec
+    mov rbp, rax
+    jmp .finish
 
 .emit_rm_mem:
     ; ecx = mod (0..2), esi = modrm, edx = rex
@@ -3692,8 +5317,68 @@ disasm_x64_one:
     ret
 
 ; ============================================================================
+; devtools_set_wgsl_jit_cb(rdi=count_fn, rsi=entry_fn)
+; Registers optional WebGPU WGSL AVX2 JIT inspection callbacks without circular deps.
+; ============================================================================
+devtools_set_wgsl_jit_cb:
+    mov [rel g_wgsl_count_fn], rdi
+    mov [rel g_wgsl_entry_fn], rsi
+    ret
+
+; Internal: dt_jit_total_count() -> eax = js_jit_count + wgsl_jit_count
+dt_jit_total_count:
+    push rbx
+    call js_jit_get_count
+    mov ebx, eax
+    mov rax, [rel g_wgsl_count_fn]
+    test rax, rax
+    jz .done
+    call rax
+    add ebx, eax
+.done:
+    mov eax, ebx
+    pop rbx
+    ret
+
+; Internal: dt_jit_get_entry(edi=idx, rsi=out_jitinfo) -> rax (0 ok, -1 err)
+dt_jit_get_entry:
+    push rbx
+    push r12
+    sub rsp, 8
+    mov ebx, edi
+    mov r12, rsi
+    call js_jit_get_count
+    cmp ebx, eax
+    jl .is_js
+    sub ebx, eax
+    mov rdx, [rel g_wgsl_entry_fn]
+    test rdx, rdx
+    jz .err
+    mov edi, ebx
+    mov rsi, r12
+    call rdx
+    add rsp, 8
+    pop r12
+    pop rbx
+    ret
+.is_js:
+    mov edi, ebx
+    mov rsi, r12
+    call js_jit_get_entry
+    add rsp, 8
+    pop r12
+    pop rbx
+    ret
+.err:
+    mov rax, -1
+    add rsp, 8
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
 ; Internal: dt_paint_jit(rdi=state_ptr, esi=y0)
-; Renders 4th DevTools tab: Compiled W^X Functions list + Live x86-64 Disassembler.
+; Renders 4th DevTools tab: Compiled W^X Functions (JS/WASM/WGSL AVX2) + Disasm + Debugger Bar.
 ; ============================================================================
 dt_paint_jit:
     push rbp
@@ -3728,13 +5413,13 @@ dt_paint_jit:
     lea r12, [rbx + BS_FB]
     mov [rbp - 56], r12
 
-    ; Vertical column divider at x = DT_JIT_SPLIT_X (468)
+    ; Vertical column divider at x = DT_JIT_SPLIT_X (468), stops above 28px Debugger bar
     mov rdi, r12
     mov esi, DT_JIT_SPLIT_X
     mov edx, [rbp - 60]
     add edx, DT_HDR_H
     mov ecx, 1
-    mov r8d, DEVTOOLS_H - DT_HDR_H
+    mov r8d, DEVTOOLS_H - DT_HDR_H - 28
     mov r9d, DT_BORDER
     call fb_fill_rect
 
@@ -3782,8 +5467,8 @@ dt_paint_jit:
     call fb_draw_text
     add rsp, 16
 
-    ; Query live compiled JIT function count
-    call js_jit_get_count
+    ; Query live compiled JIT function count (JS + WASM + WGSL AVX2)
+    call dt_jit_total_count
     mov [rbp - 64], eax
     test eax, eax
     jg .has_fns
@@ -3836,7 +5521,7 @@ dt_paint_jit:
     mov qword [rsp], LFLAG_MONO
     call fb_draw_text
     add rsp, 16
-    jmp .done
+    jmp .paint_dbg_bar
 
 .has_fns:
     ; Clamp selected function index to [0..fn_count-1]
@@ -3852,18 +5537,18 @@ dt_paint_jit:
     mov [rel g_jit_sel_idx], ecx
     mov [rbp - 68], ecx
 
-    ; --- Left Column: List up to 9 compiled functions ---
+    ; --- Left Column: List up to 8 compiled functions ---
     mov dword [rbp - 72], 0
 .fn_loop:
     mov r13d, [rbp - 72]
     cmp r13d, [rbp - 64]
     jge .paint_disasm
-    cmp r13d, 9
+    cmp r13d, 8
     jge .paint_disasm
 
     mov edi, r13d
     lea rsi, [rbp - 160]
-    call js_jit_get_entry
+    call dt_jit_get_entry
     test rax, rax
     js .fn_next
 
@@ -3909,14 +5594,17 @@ dt_paint_jit:
     call fb_fill_rect
 
 .fn_draw_cols:
-    ; 0. Kind badge pill at x = 10: [JS JIT] (cyan) or [WASM JIT] (magenta)
-    cmp dword [rbp - 160 + JITINFO_KIND], JITKIND_WASM
+    ; 0. Kind badge pill at x = 8: [JS JIT], [WASM JIT], or [WGSL AVX2 JIT]
+    mov eax, [rbp - 160 + JITINFO_KIND]
+    cmp eax, JITKIND_WGSL
+    je .fn_kind_wgsl
+    cmp eax, JITKIND_WASM
     je .fn_kind_wasm
     mov rdi, r12
-    mov esi, 10
+    mov esi, 8
     mov edx, [rbp - 76]
     sub edx, 1
-    mov ecx, 84
+    mov ecx, 126
     mov r8d, 17
     mov r9d, DT_CYAN_BG
     call fb_fill_rect
@@ -3933,18 +5621,48 @@ dt_paint_jit:
     add rsp, 16
     jmp .fn_name
 
-.fn_kind_wasm:
+.fn_kind_wgsl:
     mov rdi, r12
-    mov esi, 10
+    mov esi, 8
     mov edx, [rbp - 76]
     sub edx, 1
-    mov ecx, 84
+    mov ecx, 126
+    mov r8d, 17
+    mov r9d, DT_PURPLE_BG
+    call fb_fill_rect
+    mov rdi, r12
+    mov esi, 8
+    mov edx, [rbp - 76]
+    sub edx, 1
+    mov ecx, 126
+    mov r8d, 17
+    mov r9d, DT_MAGENTA
+    call fb_draw_rect_outline
+
+    mov rdi, r12
+    mov esi, 11
+    mov edx, [rbp - 76]
+    lea rcx, [rel s_jit_kind_wgsl]
+    mov r8d, 15
+    mov r9d, DT_CYAN
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+    jmp .fn_name
+
+.fn_kind_wasm:
+    mov rdi, r12
+    mov esi, 8
+    mov edx, [rbp - 76]
+    sub edx, 1
+    mov ecx, 126
     mov r8d, 17
     mov r9d, DT_MAGENTA_BG
     call fb_fill_rect
 
     mov rdi, r12
-    mov esi, 12
+    mov esi, 14
     mov edx, [rbp - 76]
     lea rcx, [rel s_jit_kind_wasm]
     mov r8d, 10
@@ -3954,7 +5672,7 @@ dt_paint_jit:
     call fb_draw_text
     add rsp, 16
 
-    ; 1. Function name at x = 98 (#79C0FF, max 12 chars)
+    ; 1. Function name at x = 140 (#79C0FF, max 10 chars)
 .fn_name:
     mov rcx, [rbp - 160 + JITINFO_NAME_PTR]
     mov r8d, [rbp - 160 + JITINFO_NAME_LEN]
@@ -3962,9 +5680,9 @@ dt_paint_jit:
     jz .fn_addr
     test r8d, r8d
     jle .fn_addr
-    cmp r8d, 12
+    cmp r8d, 10
     jle .fn_nlen_ok
-    mov r8d, 12
+    mov r8d, 10
 .fn_nlen_ok:
     mov eax, LFLAG_MONO
     cmp r13d, [rbp - 68]
@@ -3972,7 +5690,7 @@ dt_paint_jit:
     or eax, LFLAG_BOLD
 .fn_nfl_ok:
     mov rdi, r12
-    mov esi, 98
+    mov esi, 140
     mov edx, [rbp - 76]
     mov r9d, DT_TAG_BLUE
     sub rsp, 16
@@ -3980,7 +5698,7 @@ dt_paint_jit:
     call fb_draw_text
     add rsp, 16
 
-    ; 2. mmap address "0x<12-hex>" at x = 198 (#D2A8FF)
+    ; 2. mmap address "0x<12-hex>" at x = 224 (#D2A8FF)
 .fn_addr:
     mov byte [rbp - 432], '0'
     mov byte [rbp - 432 + 1], 'x'
@@ -3994,7 +5712,7 @@ dt_paint_jit:
     mov r8d, 14
 .fn_alen_ok:
     mov rdi, r12
-    mov esi, 198
+    mov esi, 224
     mov edx, [rbp - 76]
     lea rcx, [rbp - 432]
     mov r9d, DT_FILE_PURPLE
@@ -4003,14 +5721,14 @@ dt_paint_jit:
     call fb_draw_text
     add rsp, 16
 
-    ; 3. Byte size "<N>B" at x = 316 (#FFA657)
+    ; 3. Byte size "<N>B" at x = 340 (#FFA657)
     mov edi, [rbp - 160 + JITINFO_CODE_SIZE]
     lea rsi, [rbp - 432]
     call u64_to_dec
     mov byte [rbp - 432 + rax], 'B'
     lea r8d, [eax + 1]
     mov rdi, r12
-    mov esi, 316
+    mov esi, 340
     mov edx, [rbp - 76]
     lea rcx, [rbp - 432]
     mov r9d, DT_ATTR_ORANGE
@@ -4019,19 +5737,19 @@ dt_paint_jit:
     call fb_draw_text
     add rsp, 16
 
-    ; 4. Call count "c:<N>" at x = 364 (#E6EDF3)
+    ; 4. Call count "c:<N>" at x = 382 (#E6EDF3)
     mov byte [rbp - 432], 'c'
     mov byte [rbp - 432 + 1], ':'
     mov rdi, [rbp - 160 + JITINFO_CALL_COUNT]
     lea rsi, [rbp - 432 + 2]
     call u64_to_dec
     lea r8d, [eax + 2]
-    cmp r8d, 6
+    cmp r8d, 5
     jle .fn_clen_ok
-    mov r8d, 6
+    mov r8d, 5
 .fn_clen_ok:
     mov rdi, r12
-    mov esi, 364
+    mov esi, 382
     mov edx, [rbp - 76]
     lea rcx, [rbp - 432]
     mov r9d, DT_TEXT
@@ -4040,19 +5758,19 @@ dt_paint_jit:
     call fb_draw_text
     add rsp, 16
 
-    ; 5. Timing "<us>us" at x = 416 (#7EE787)
+    ; 5. Timing "<us>us" at x = 424 (#7EE787)
     mov rdi, [rbp - 160 + JITINFO_LAST_US]
     lea rsi, [rbp - 432]
     call u64_to_dec
     mov byte [rbp - 432 + rax], 'u'
     mov byte [rbp - 432 + rax + 1], 's'
     lea r8d, [eax + 2]
-    cmp r8d, 6
+    cmp r8d, 5
     jle .fn_tlen_ok
-    mov r8d, 6
+    mov r8d, 5
 .fn_tlen_ok:
     mov rdi, r12
-    mov esi, 416
+    mov esi, 424
     mov edx, [rbp - 76]
     lea rcx, [rbp - 432]
     mov r9d, DT_ATTR_GREEN
@@ -4066,33 +5784,67 @@ dt_paint_jit:
     jmp .fn_loop
 
     ; ========================================================================
-    ; Right Column: Live x86-64 + SSE2 Machine-Code Disassembler
+    ; Right Column: Live x86-64 + SSE2 + AVX2/FMA Machine-Code Disassembler
     ; ========================================================================
 .paint_disasm:
     mov edi, [rbp - 68]
     lea rsi, [rbp - 224]
-    call js_jit_get_entry
+    call dt_jit_get_entry
     test rax, rax
-    js .done
+    js .paint_dbg_bar
 
     ; Kind badge pill in disassembly header at x = DT_JIT_SPLIT_X + 8
-    cmp dword [rbp - 224 + JITINFO_KIND], JITKIND_WASM
+    mov eax, [rbp - 224 + JITINFO_KIND]
+    cmp eax, JITKIND_WGSL
+    je .dh_wgsl_badge
+    cmp eax, JITKIND_WASM
     je .dh_wasm_badge
     mov rdi, r12
     mov esi, DT_JIT_SPLIT_X + 8
     mov edx, [rbp - 60]
     add edx, 34
-    mov ecx, 84
+    mov ecx, 126
     mov r8d, 18
     mov r9d, DT_CYAN_BG
     call fb_fill_rect
 
     mov rdi, r12
-    mov esi, DT_JIT_SPLIT_X + 12
+    mov esi, DT_JIT_SPLIT_X + 14
     mov edx, [rbp - 60]
     add edx, 35
     lea rcx, [rel s_jit_kind_js]
     mov r8d, 8
+    mov r9d, DT_CYAN
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+    jmp .dh_build_hdr
+
+.dh_wgsl_badge:
+    mov rdi, r12
+    mov esi, DT_JIT_SPLIT_X + 8
+    mov edx, [rbp - 60]
+    add edx, 34
+    mov ecx, 126
+    mov r8d, 18
+    mov r9d, DT_PURPLE_BG
+    call fb_fill_rect
+    mov rdi, r12
+    mov esi, DT_JIT_SPLIT_X + 8
+    mov edx, [rbp - 60]
+    add edx, 34
+    mov ecx, 126
+    mov r8d, 18
+    mov r9d, DT_MAGENTA
+    call fb_draw_rect_outline
+
+    mov rdi, r12
+    mov esi, DT_JIT_SPLIT_X + 11
+    mov edx, [rbp - 60]
+    add edx, 35
+    lea rcx, [rel s_jit_kind_wgsl]
+    mov r8d, 15
     mov r9d, DT_CYAN
     sub rsp, 16
     mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
@@ -4105,13 +5857,13 @@ dt_paint_jit:
     mov esi, DT_JIT_SPLIT_X + 8
     mov edx, [rbp - 60]
     add edx, 34
-    mov ecx, 84
+    mov ecx, 126
     mov r8d, 18
     mov r9d, DT_MAGENTA_BG
     call fb_fill_rect
 
     mov rdi, r12
-    mov esi, DT_JIT_SPLIT_X + 10
+    mov esi, DT_JIT_SPLIT_X + 14
     mov edx, [rbp - 60]
     add edx, 35
     lea rcx, [rel s_jit_kind_wasm]
@@ -4157,18 +5909,18 @@ dt_paint_jit:
     lea rcx, [rbp - 432]
     sub r15, rcx                ; header len
 
-    ; Clamp header to available right-column width (starts at DT_JIT_SPLIT_X + 98)
+    ; Clamp header to available right-column width (starts at DT_JIT_SPLIT_X + 140)
     mov eax, [r12 + FB_WIDTH]
-    sub eax, DT_JIT_SPLIT_X + 108
+    sub eax, DT_JIT_SPLIT_X + 148
     sar eax, 3
     cmp eax, 8
-    jl .done
+    jl .paint_dbg_bar
     cmp r15d, eax
     jle .dh_len_ok
     mov r15d, eax
 .dh_len_ok:
     mov rdi, r12
-    mov esi, DT_JIT_SPLIT_X + 98
+    mov esi, DT_JIT_SPLIT_X + 140
     mov edx, [rbp - 60]
     add edx, 35
     lea rcx, [rbp - 432]
@@ -4183,9 +5935,9 @@ dt_paint_jit:
     mov r13, [rbp - 224 + JITINFO_CODE_PTR]
     mov r14d, [rbp - 224 + JITINFO_CODE_SIZE]
     test r13, r13
-    jz .done
+    jz .paint_dbg_bar
     test r14d, r14d
-    jle .done
+    jle .paint_dbg_bar
     cmp r14d, 4096
     jle .csz_ok
     mov r14d, 4096
@@ -4203,11 +5955,11 @@ dt_paint_jit:
 
 .dis_loop:
     mov eax, [rbp - 88]
-    cmp eax, 12                 ; 12 rows * 18px = 216px (y0+58 .. y0+274)
-    jge .done
+    cmp eax, 10                 ; 10 rows * 18px = 180px (leaves 28px bottom Debugger bar)
+    jge .paint_dbg_bar
     mov esi, [rbp - 80]
     cmp esi, r14d
-    jge .done
+    jge .paint_dbg_bar
 
     ; Decode one instruction straight from live PROT_RX memory!
     mov rdi, r13
@@ -4215,7 +5967,7 @@ dt_paint_jit:
     lea rcx, [rbp - 320]
     call disasm_x64_one
     test eax, eax
-    jle .done
+    jle .paint_dbg_bar
     mov [rbp - 92], eax         ; insn_len
 
     ; Honor vertical scroll offset
@@ -4379,6 +6131,171 @@ dt_paint_jit:
     add [rbp - 80], eax
     inc dword [rbp - 84]
     jmp .dis_loop
+
+    ; ========================================================================
+    ; Compact Interactive Debugger Control Bar (bottom 28px of JIT tab)
+    ; ========================================================================
+.paint_dbg_bar:
+    mov r13d, [rbp - 60]
+    add r13d, DEVTOOLS_H - 28   ; dbg_y
+
+    mov rdi, r12
+    xor esi, esi
+    mov edx, r13d
+    mov ecx, [r12 + FB_WIDTH]
+    mov r8d, 28
+    mov r9d, DT_HDR_BG
+    call fb_fill_rect
+
+    mov rdi, r12
+    xor esi, esi
+    mov edx, r13d
+    mov ecx, [r12 + FB_WIDTH]
+    mov r8d, DT_BORDER
+    call fb_draw_hline
+
+    ; Button 1: [Breakpoint] (x=12..120, y=dbg_y+4, w=108, h=20)
+    mov r9d, DT_BG
+    cmp dword [rbx + BS_DBG_BP_LINE], 0
+    je .bp_bg_ok
+    mov r9d, DT_ERR_BG
+.bp_bg_ok:
+    mov rdi, r12
+    mov esi, 12
+    lea edx, [r13d + 4]
+    mov ecx, 108
+    mov r8d, 20
+    call fb_fill_rect
+    mov r9d, DT_TEXT
+    cmp dword [rbx + BS_DBG_BP_LINE], 0
+    je .bp_tx_ok
+    mov r9d, DT_ERR_RED
+.bp_tx_ok:
+    mov rdi, r12
+    mov esi, 18
+    lea edx, [r13d + 6]
+    lea rcx, [rel s_dbg_bp]
+    mov r8d, 12
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+    ; Button 2: [Pause] / [Resume] (x=128..224, w=96, h=20)
+    cmp dword [rbx + BS_DBG_PAUSED], 0
+    jne .dbg_btn_res
+    mov rdi, r12
+    mov esi, 128
+    lea edx, [r13d + 4]
+    mov ecx, 96
+    mov r8d, 20
+    mov r9d, DT_WARN_BG
+    call fb_fill_rect
+    mov rdi, r12
+    mov esi, 148
+    lea edx, [r13d + 6]
+    lea rcx, [rel s_dbg_pause]
+    mov r8d, 7
+    mov r9d, DT_WARN_YELLOW
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+    jmp .dbg_btn_step
+
+.dbg_btn_res:
+    mov rdi, r12
+    mov esi, 128
+    lea edx, [r13d + 4]
+    mov ecx, 96
+    mov r8d, 20
+    mov r9d, DT_BADGE_BG
+    call fb_fill_rect
+    mov rdi, r12
+    mov esi, 144
+    lea edx, [r13d + 6]
+    lea rcx, [rel s_dbg_resume]
+    mov r8d, 8
+    mov r9d, DT_ATTR_GREEN
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+.dbg_btn_step:
+    ; Button 3: [Step Over] (x=232..336, w=104, h=20)
+    mov rdi, r12
+    mov esi, 232
+    lea edx, [r13d + 4]
+    mov ecx, 104
+    mov r8d, 20
+    mov r9d, DT_CYAN_BG
+    call fb_fill_rect
+    mov rdi, r12
+    mov esi, 240
+    lea edx, [r13d + 6]
+    lea rcx, [rel s_dbg_step]
+    mov r8d, 11
+    mov r9d, DT_CYAN
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+    ; Status readout: "| State: RUNNING/PAUSED | Line: N | BP: M"
+    lea r15, [rbp - 432]
+    mov rdi, r15
+    lea rsi, [rel s_dbg_state]
+    mov edx, 9
+    call mem_copy
+    add r15, 9
+    cmp dword [rbx + BS_DBG_PAUSED], 0
+    jne .st_p
+    mov rdi, r15
+    lea rsi, [rel s_dbg_running]
+    mov edx, 7
+    call mem_copy
+    add r15, 7
+    mov r14d, DT_ATTR_GREEN
+    jmp .st_line
+.st_p:
+    mov rdi, r15
+    lea rsi, [rel s_dbg_paused]
+    mov edx, 6
+    call mem_copy
+    add r15, 6
+    mov r14d, DT_WARN_YELLOW
+.st_line:
+    mov rdi, r15
+    lea rsi, [rel s_dbg_line]
+    mov edx, 9
+    call mem_copy
+    add r15, 9
+    mov edi, [rbx + BS_DBG_LINE]
+    mov rsi, r15
+    call u64_to_dec
+    add r15, rax
+    mov rdi, r15
+    lea rsi, [rel s_dbg_bpl]
+    mov edx, 7
+    call mem_copy
+    add r15, 7
+    mov edi, [rbx + BS_DBG_BP_LINE]
+    mov rsi, r15
+    call u64_to_dec
+    add r15, rax
+
+    lea rcx, [rbp - 432]
+    sub r15, rcx
+    mov rdi, r12
+    mov esi, 348
+    lea edx, [r13d + 6]
+    mov r8d, r15d
+    mov r9d, r14d
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO
+    call fb_draw_text
+    add rsp, 16
 
 .done:
     add rsp, 392
@@ -5528,8 +7445,1023 @@ dt_paint_sys:
     ret
 
 ; ============================================================================
+; Internal: dt_paint_perf(rdi=state_ptr, esi=y0)
+; Renders 6th DevTools sub-tab: Live 10-Stage Chrome-Style Perf Flamegraph,
+; Total Pipeline Time, Live Linux Syscall Count & Live VmRSS.
+; ============================================================================
+dt_paint_perf:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 216                ; 6 pushes + 216 + ret = 272 (16B aligned)
+
+    ; Locals:
+    ; [rbp - 48]  = state_ptr
+    ; [rbp - 56]  = fb_ptr
+    ; [rbp - 60]  = y0
+    ; [rbp - 64]  = track_x (132)
+    ; [rbp - 68]  = track_w
+    ; [rbp - 76]  = total_us (qword)
+    ; [rbp - 84]  = cum_us (qword)
+    ; [rbp - 88]  = stage_idx (0..9)
+    ; [rbp - 92]  = row_y
+    ; [rbp - 224] = fmt_buf[128]
+    mov [rbp - 48], rdi
+    mov [rbp - 60], esi
+    mov rbx, rdi
+    lea r12, [rbx + BS_FB]
+    mov [rbp - 56], r12
+
+    mov dword [rbp - 64], 132
+    mov eax, [r12 + FB_WIDTH]
+    sub eax, 260
+    cmp eax, 120
+    jge .tw_ok
+    mov eax, 120
+.tw_ok:
+    mov [rbp - 68], eax
+
+    ; Sum all 10 stage durations (BS_PERF_DNS_US .. BS_PERF_PAINT_US)
+    xor rax, rax
+    xor ecx, ecx
+.sum_loop:
+    cmp ecx, 10
+    jge .sum_done
+    mov edx, [rbx + BS_PERF_DNS_US + rcx * 4]
+    add rax, rdx
+    inc ecx
+    jmp .sum_loop
+.sum_done:
+    mov [rbp - 76], rax         ; real total_us (may be 0)
+
+    ; Sub-header left: "Pipeline Perf Flamegraph"
+    mov rdi, r12
+    mov esi, 12
+    mov edx, [rbp - 60]
+    add edx, 34
+    lea rcx, [rel s_perf_hdr]
+    mov r8d, 24
+    mov r9d, DT_TEXT
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+    ; Sub-header right summary: "Total: <T> us | Syscalls: <S> | VmRSS: <R> KB"
+    lea r15, [rbp - 224]
+    mov rdi, r15
+    lea rsi, [rel s_perf_tot]
+    mov edx, 7
+    call mem_copy
+    add r15, 7
+
+    mov rdi, [rbp - 76]
+    mov rsi, r15
+    call u64_to_dec
+    add r15, rax
+
+    mov rdi, r15
+    lea rsi, [rel s_perf_us]
+    mov edx, 3
+    call mem_copy
+    add r15, 3
+
+    mov rdi, r15
+    lea rsi, [rel s_perf_sys]
+    mov edx, 13
+    call mem_copy
+    add r15, 13
+
+    mov rdi, [rel g_sys_syscall_count]
+    mov rsi, r15
+    call u64_to_dec
+    add r15, rax
+
+    mov rdi, r15
+    lea rsi, [rel s_perf_rss]
+    mov edx, 10
+    call mem_copy
+    add r15, 10
+
+    mov rdi, [rbx + BS_RSS_KB]
+    test rdi, rdi
+    jnz .rss_ok
+    call sys_get_rss_kb
+    mov rdi, rax
+.rss_ok:
+    mov rsi, r15
+    call u64_to_dec
+    add r15, rax
+
+    mov rdi, r15
+    lea rsi, [rel s_sys_kb_suf]
+    mov edx, 3
+    call mem_copy
+    add r15, 3
+
+    lea rcx, [rbp - 224]
+    sub r15, rcx                ; len
+    mov eax, r15d
+    shl eax, 3
+    mov esi, [r12 + FB_WIDTH]
+    sub esi, eax
+    sub esi, 14
+    cmp esi, 220
+    jge .sum_x_ok
+    mov esi, 220
+.sum_x_ok:
+    mov rdi, r12
+    mov edx, [rbp - 60]
+    add edx, 34
+    lea rcx, [rbp - 224]
+    mov r8d, r15d
+    mov r9d, DT_CYAN
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO
+    call fb_draw_text
+    add rsp, 16
+
+    ; Divider at y0 + 52
+    mov rdi, r12
+    xor esi, esi
+    mov edx, [rbp - 60]
+    add edx, 52
+    mov ecx, [r12 + FB_WIDTH]
+    mov r8d, DT_BORDER
+    call fb_draw_hline
+
+    ; Draw 10 horizontal flamegraph bars (row_y = y0 + 56 + i * 21)
+    mov qword [rbp - 84], 0     ; cum_us = 0
+    mov dword [rbp - 88], 0     ; stage_idx = 0
+
+.stage_loop:
+    mov r13d, [rbp - 88]
+    cmp r13d, 10
+    jge .perf_done
+
+    mov eax, r13d
+    imul eax, 21
+    add eax, [rbp - 60]
+    add eax, 56
+    mov [rbp - 92], eax         ; row_y
+
+    ; Alternating subtle row tint
+    test r13d, 1
+    jz .p_no_alt
+    mov rdi, r12
+    xor esi, esi
+    lea edx, [eax - 2]
+    mov ecx, [r12 + FB_WIDTH]
+    mov r8d, 20
+    mov r9d, DT_ROW_ALT
+    call fb_fill_rect
+.p_no_alt:
+
+    ; Stage label at x = 12
+    lea rcx, [rel s_perf_name_len]
+    movzx r8d, byte [rcx + r13]
+    mov eax, r13d
+    imul eax, 12
+    lea rcx, [rel s_perf_names]
+    add rcx, rax
+    mov rdi, r12
+    mov esi, 12
+    mov edx, [rbp - 92]
+    mov r9d, DT_TEXT
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+
+    ; Background bar track
+    mov rdi, r12
+    mov esi, [rbp - 64]
+    mov edx, [rbp - 92]
+    add edx, 1
+    mov ecx, [rbp - 68]
+    mov r8d, 14
+    mov r9d, DT_HDR_BG
+    call fb_fill_rect
+
+    ; Duration in us for this stage
+    mov r14d, [rbx + BS_PERF_DNS_US + r13 * 4]
+    test r14d, r14d
+    jz .p_fmt_dur
+
+    ; Compute proportional flamegraph bar position & width
+    mov rcx, [rbp - 76]
+    test rcx, rcx
+    jnz .p_tot_nz
+    mov rcx, 1
+.p_tot_nz:
+    movsxd r15, dword [rbp - 68] ; track_w
+
+    ; bar_x_off = (cum_us * track_w) / total_us
+    mov rax, [rbp - 84]
+    imul rax, r15
+    xor edx, edx
+    div rcx
+    mov r8d, eax                ; x_off
+    cmp r8d, r15d
+    jl .px_ok
+    lea r8d, [r15d - 4]
+.px_ok:
+
+    ; bar_w = max(4, (dur_us * track_w) / total_us)
+    mov eax, r14d
+    imul rax, r15
+    xor edx, edx
+    div rcx
+    cmp eax, 4
+    jge .pw_min
+    mov eax, 4
+.pw_min:
+    ; Clamp x_off + bar_w <= track_w
+    mov edx, r15d
+    sub edx, r8d
+    cmp eax, edx
+    jle .pw_ok
+    mov eax, edx
+.pw_ok:
+    test eax, eax
+    jle .p_adv_cum
+
+    ; Draw colored flamegraph bar
+    lea rcx, [rel s_perf_colors]
+    mov r9d, [rcx + r13 * 4]
+    mov rdi, r12
+    mov esi, [rbp - 64]
+    add esi, r8d
+    mov edx, [rbp - 92]
+    add edx, 1
+    mov ecx, eax
+    mov r8d, 14
+    call fb_fill_rect
+
+.p_adv_cum:
+    mov eax, r14d
+    add [rbp - 84], rax
+
+    ; Format exact duration on right: "<N> us" or "<ms>.<d> ms"
+.p_fmt_dur:
+    lea r15, [rbp - 224]
+    cmp r14d, 1000
+    jae .p_dur_ms
+    mov edi, r14d
+    mov rsi, r15
+    call u64_to_dec
+    add r15, rax
+    mov byte [r15], ' '
+    mov byte [r15 + 1], 'u'
+    mov byte [r15 + 2], 's'
+    add r15, 3
+    jmp .p_draw_dur
+.p_dur_ms:
+    mov eax, r14d
+    xor edx, edx
+    mov ecx, 1000
+    div ecx                     ; eax = ms, edx = rem_us (0..999)
+    push rdx
+    sub rsp, 8
+    mov edi, eax
+    mov rsi, r15
+    call u64_to_dec
+    add r15, rax
+    add rsp, 8
+    pop rax                     ; rem_us
+    xor edx, edx
+    mov ecx, 100
+    div ecx                     ; eax = tenths (0..9)
+    mov byte [r15], '.'
+    add al, '0'
+    mov [r15 + 1], al
+    mov byte [r15 + 2], ' '
+    mov byte [r15 + 3], 'm'
+    mov byte [r15 + 4], 's'
+    add r15, 5
+
+.p_draw_dur:
+    lea rcx, [rbp - 224]
+    sub r15, rcx
+    mov rdi, r12
+    mov esi, [rbp - 64]
+    add esi, [rbp - 68]
+    add esi, 10
+    mov edx, [rbp - 92]
+    mov r8d, r15d
+    mov r9d, DT_MUTED
+    test r14d, r14d
+    jz .p_d_col
+    mov r9d, DT_TEXT
+.p_d_col:
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO
+    call fb_draw_text
+    add rsp, 16
+
+    inc dword [rbp - 88]
+    jmp .stage_loop
+
+.perf_done:
+    add rsp, 216
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; ============================================================================
+; devtools_pick_node_at(rdi=state_ptr, esi=win_x, edx=win_y, ecx=vp_y0) -> eax
+; Hit-tests the smallest-area LayoutItem containing (win_x, doc_y) and returns
+; its DOM node_idx (or -1 if none).
+; ============================================================================
+devtools_pick_node_at:
+    test rdi, rdi
+    jz .none
+    cmp edx, ecx
+    jl .none
+
+    mov r8, [rdi + BS_LAYOUT + LAY_ITEMS_PTR]
+    mov r9d, [rdi + BS_LAYOUT + LAY_ITEM_COUNT]
+    test r8, r8
+    jz .none
+    test r9d, r9d
+    jle .none
+
+    push rbx
+    push r12
+    push r13
+
+    ; doc_y = win_y - vp_y0 + BS_SCROLL_Y
+    mov r10d, edx
+    sub r10d, ecx
+    add r10d, [rdi + BS_SCROLL_Y]
+
+    mov r11d, [rdi + BS_DOC + DOC_NODE_COUNT]
+    mov eax, -1                 ; best_node = -1
+    mov rbx, 0x7FFFFFFFFFFFFFFF ; best_area
+    xor r12d, r12d              ; i = 0
+
+.scan:
+    cmp r12d, r9d
+    jge .done
+    movsxd rdx, r12d
+    shl rdx, 6                  ; * LITEM_SIZE (64)
+    lea r13, [r8 + rdx]
+
+    mov ecx, [r13 + LITEM_NODE_IDX]
+    test ecx, ecx
+    js .next
+    cmp ecx, r11d
+    jge .next
+
+    mov edx, [r13 + LITEM_W]
+    test edx, edx
+    jle .next
+    mov ecx, [r13 + LITEM_H]
+    test ecx, ecx
+    jle .next
+
+    ; Check X containment: LITEM_X <= win_x < LITEM_X + LITEM_W
+    cmp esi, [r13 + LITEM_X]
+    jl .next
+    mov edi, [r13 + LITEM_X]
+    add edi, edx
+    cmp esi, edi
+    jge .next
+
+    ; Check Y containment: LITEM_Y <= doc_y < LITEM_Y + LITEM_H
+    cmp r10d, [r13 + LITEM_Y]
+    jl .next
+    mov edi, [r13 + LITEM_Y]
+    add edi, ecx
+    cmp r10d, edi
+    jge .next
+
+    ; area = w * h; prefer smallest area (<= so deeper/later wins ties)
+    movsxd rdx, edx
+    movsxd rcx, ecx
+    imul rdx, rcx
+    cmp rdx, rbx
+    ja .next
+    mov rbx, rdx
+    mov eax, [r13 + LITEM_NODE_IDX]
+
+.next:
+    inc r12d
+    jmp .scan
+
+.done:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.none:
+    mov eax, -1
+    ret
+
+; ============================================================================
+; Internal: dt_fill_band(rdi=fb_ptr, rsi=outer4_ptr, rdx=inner4_ptr, ecx=color)
+; Fills the 4 non-overlapping strips between outer [x,y,w,h] and inner [x,y,w,h]
+; so alpha-blended box-model layers never double-blend over inner layers.
+; ============================================================================
+dt_fill_band:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    push rbp
+    sub rsp, 24                 ; 6 pushes + 24 + ret = 80 (16B aligned)
+
+    mov rbx, rdi                ; fb
+    mov r12, rsi                ; outer ptr
+    mov r13, rdx                ; inner ptr
+    mov r14d, ecx               ; color
+
+    mov eax, [r12 + 8]          ; ow
+    test eax, eax
+    jle .fb_done
+    mov ecx, [r12 + 12]         ; oh
+    test ecx, ecx
+    jle .fb_done
+
+    ; If inner rect is empty (iw<=0 || ih<=0), fill full outer rect
+    cmp dword [r13 + 8], 0
+    jle .fill_full
+    cmp dword [r13 + 12], 0
+    jle .fill_full
+
+    ; Top strip: (ox, oy, ow, iy - oy)
+    mov r8d, [r13 + 4]
+    sub r8d, [r12 + 4]
+    jle .chk_bot
+    mov rdi, rbx
+    mov esi, [r12 + 0]
+    mov edx, [r12 + 4]
+    mov ecx, [r12 + 8]
+    mov r9d, r14d
+    call fb_fill_rect
+
+.chk_bot:
+    ; Bottom strip: (ox, iy + ih, ow, (oy + oh) - (iy + ih))
+    mov edx, [r13 + 4]
+    add edx, [r13 + 12]         ; iy2
+    mov r8d, [r12 + 4]
+    add r8d, [r12 + 12]         ; oy2
+    sub r8d, edx
+    jle .chk_left
+    mov rdi, rbx
+    mov esi, [r12 + 0]
+    mov ecx, [r12 + 8]
+    mov r9d, r14d
+    call fb_fill_rect
+
+.chk_left:
+    ; Left strip: (ox, iy, ix - ox, ih)
+    mov ecx, [r13 + 0]
+    sub ecx, [r12 + 0]
+    jle .chk_right
+    mov rdi, rbx
+    mov esi, [r12 + 0]
+    mov edx, [r13 + 4]
+    mov r8d, [r13 + 12]
+    mov r9d, r14d
+    call fb_fill_rect
+
+.chk_right:
+    ; Right strip: (ix + iw, iy, (ox + ow) - (ix + iw), ih)
+    mov esi, [r13 + 0]
+    add esi, [r13 + 8]          ; ix2
+    mov ecx, [r12 + 0]
+    add ecx, [r12 + 8]          ; ox2
+    sub ecx, esi
+    jle .fb_done
+    mov rdi, rbx
+    mov edx, [r13 + 4]
+    mov r8d, [r13 + 12]
+    mov r9d, r14d
+    call fb_fill_rect
+    jmp .fb_done
+
+.fill_full:
+    mov rdi, rbx
+    mov esi, [r12 + 0]
+    mov edx, [r12 + 4]
+    mov ecx, [r12 + 8]
+    mov r8d, [r12 + 12]
+    mov r9d, r14d
+    call fb_fill_rect
+
+.fb_done:
+    add rsp, 24
+    pop rbp
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; devtools_paint_picker_overlay(rdi=state_ptr, esi=vp_y0, edx=vp_h)
+; Paints Chrome's 4-layer translucent box-model overlay (Orange margin, Yellow
+; border, Green padding, Blue content) + floating dark <tag>#id.class WxH tooltip.
+; ============================================================================
+devtools_paint_picker_overlay:
+    test rdi, rdi
+    jz .po_ret
+    cmp dword [rdi + BS_PICKER_ACTIVE], 0
+    je .po_ret
+    mov eax, [rdi + BS_PICKER_NODE]
+    test eax, eax
+    js .po_ret
+    cmp eax, [rdi + BS_DOC + DOC_NODE_COUNT]
+    jge .po_ret
+    test edx, edx
+    jle .po_ret
+
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 344                ; 6 pushes + 344 + ret = 400 (16B aligned)
+
+    ; Stack layout:
+    ; [rbp - 48]  = state_ptr
+    ; [rbp - 56]  = fb_ptr
+    ; [rbp - 60]  = vp_y0
+    ; [rbp - 64]  = vp_h
+    ; [rbp - 68]  = node_idx
+    ; [rbp - 76]  = node_ptr
+    ; [rbp - 84]  = attr_vp
+    ; [rbp - 92]  = attr_vl
+    ; [rbp - 112] = margin_rect[4 dwords]
+    ; [rbp - 128] = border_rect[4 dwords]
+    ; [rbp - 144] = pad_rect[4 dwords]
+    ; [rbp - 160] = content_rect[4 dwords]
+    ; [rbp - 176] = bt, br, bb, bl (4 dwords)
+    ; [rbp - 320] = tip_buf[144]
+    mov [rbp - 48], rdi
+    mov [rbp - 60], esi
+    mov [rbp - 64], edx
+    mov [rbp - 68], eax
+    mov rbx, rdi
+    lea r12, [rbx + BS_FB]
+    mov [rbp - 56], r12
+
+    mov r8, [rbx + BS_LAYOUT + LAY_ITEMS_PTR]
+    mov r9d, [rbx + BS_LAYOUT + LAY_ITEM_COUNT]
+    test r8, r8
+    jz .po_done
+    test r9d, r9d
+    jle .po_done
+
+    ; Union bounding rect of all LayoutItems belonging to node_idx
+    mov r10d, 0x7FFFFFFF        ; min_x
+    mov r11d, 0x7FFFFFFF        ; min_y
+    mov r13d, 0x80000000        ; max_x
+    mov r14d, 0x80000000        ; max_y
+    xor r15d, r15d              ; found = 0
+    xor ecx, ecx                ; i = 0
+.po_find:
+    cmp ecx, r9d
+    jge .po_find_done
+    movsxd rdx, ecx
+    shl rdx, 6
+    cmp [r8 + rdx + LITEM_NODE_IDX], eax
+    jne .po_f_next
+    cmp dword [r8 + rdx + LITEM_W], 0
+    jle .po_f_next
+    cmp dword [r8 + rdx + LITEM_H], 0
+    jle .po_f_next
+    mov r15d, 1
+    mov edi, [r8 + rdx + LITEM_X]
+    cmp edi, r10d
+    cmovl r10d, edi
+    add edi, [r8 + rdx + LITEM_W]
+    cmp edi, r13d
+    cmovg r13d, edi
+    mov edi, [r8 + rdx + LITEM_Y]
+    cmp edi, r11d
+    cmovl r11d, edi
+    add edi, [r8 + rdx + LITEM_H]
+    cmp edi, r14d
+    cmovg r14d, edi
+.po_f_next:
+    inc ecx
+    jmp .po_find
+
+.po_find_done:
+    test r15d, r15d
+    jz .po_done
+
+    ; Convert doc coords -> screen coords for border_rect
+    sub r11d, [rbx + BS_SCROLL_Y]
+    add r11d, [rbp - 60]        ; sy = min_y - scroll_y + vp_y0
+    sub r13d, r10d              ; bw
+    sub r14d, r11d
+    sub r14d, [rbx + BS_SCROLL_Y]
+    add r14d, [rbp - 60]        ; bh = max_y - min_y (wait: recalc cleanly!)
+    ; Let's recompute bh = (max_y - scroll + vp_y0) - sy = exact!
+    ; Actually compute sy_end = max_y - scroll + vp_y0, then bh = sy_end - sy:
+    ; Restore from original: above did r14d -= r11d; r14d -= scroll; r14d += vp_y0
+    ; Wait: r11d = min_y - scroll + vp_y0, so max_y - (min_y - scroll + vp_y0) - scroll + vp_y0 = max_y - min_y!
+    ; Double check: (max_y - min_y + scroll - vp_y0) - scroll + vp_y0 = max_y - min_y! Exact!
+    test r13d, r13d
+    jle .po_done
+    test r14d, r14d
+    jle .po_done
+
+    mov [rbp - 128 + 0], r10d   ; border.x
+    mov [rbp - 128 + 4], r11d   ; border.y
+    mov [rbp - 128 + 8], r13d   ; border.w
+    mov [rbp - 128 + 12], r14d  ; border.h
+
+    ; Fetch DomNode* & CssExt*
+    mov rax, [rbx + BS_DOC + DOC_NODES_PTR]
+    test rax, rax
+    jz .po_done
+    movsxd r15, dword [rbp - 68]
+    shl r15, 7
+    add r15, rax
+    mov [rbp - 76], r15
+
+    ; Extract border widths (bt, br, bb, bl) from css_get_ext or SFLAG_HAS_BORDER
+    mov edi, [rbp - 68]
+    call css_get_ext
+    xor r8d, r8d                ; bt
+    xor r9d, r9d                ; br
+    xor r10d, r10d              ; bb
+    xor r11d, r11d              ; bl
+    test rax, rax
+    jz .chk_bdr_flag
+    mov r8d, [rax + CE_BT_W]
+    mov r9d, [rax + CE_BR_W]
+    mov r10d, [rax + CE_BB_W]
+    mov r11d, [rax + CE_BL_W]
+    mov ecx, r8d
+    or ecx, r9d
+    or ecx, r10d
+    or ecx, r11d
+    jnz .bdr_ok
+    mov ecx, [rax + CE_BORDER_W]
+    test ecx, ecx
+    jle .chk_bdr_flag
+    mov r8d, ecx
+    mov r9d, ecx
+    mov r10d, ecx
+    mov r11d, ecx
+    jmp .bdr_ok
+.chk_bdr_flag:
+    test byte [r15 + NODE_STYLE_FLAGS], SFLAG_HAS_BORDER
+    jz .bdr_ok
+    mov r8d, 1
+    mov r9d, 1
+    mov r10d, 1
+    mov r11d, 1
+.bdr_ok:
+    mov [rbp - 176 + 0], r8d    ; bt
+    mov [rbp - 176 + 4], r9d    ; br
+    mov [rbp - 176 + 8], r10d   ; bb
+    mov [rbp - 176 + 12], r11d  ; bl
+
+    ; Compute margin_rect from border_rect + clamped margins
+    mov eax, [r15 + NODE_STYLE_M_TOP]
+    test eax, eax
+    jns .mt_ok
+    xor eax, eax
+.mt_ok:
+    mov ecx, [r15 + NODE_STYLE_M_BOT]
+    test ecx, ecx
+    jns .mb_ok
+    xor ecx, ecx
+.mb_ok:
+    mov edx, [r15 + NODE_STYLE_M_LEFT]
+    test edx, edx
+    jns .ml_ok
+    xor edx, edx
+.ml_ok:
+    mov esi, [r15 + NODE_STYLE_M_RIGHT]
+    test esi, esi
+    jns .mr_ok
+    xor esi, esi
+.mr_ok:
+    mov edi, [rbp - 128 + 0]
+    sub edi, edx
+    mov [rbp - 112 + 0], edi    ; margin.x
+    mov edi, [rbp - 128 + 4]
+    sub edi, eax
+    mov [rbp - 112 + 4], edi    ; margin.y
+    mov edi, [rbp - 128 + 8]
+    add edi, edx
+    add edi, esi
+    mov [rbp - 112 + 8], edi    ; margin.w
+    mov edi, [rbp - 128 + 12]
+    add edi, eax
+    add edi, ecx
+    mov [rbp - 112 + 12], edi   ; margin.h
+
+    ; Compute pad_rect = border_rect inset by (bt, br, bb, bl)
+    mov eax, [rbp - 128 + 0]
+    add eax, [rbp - 176 + 12]   ; + bl
+    mov [rbp - 144 + 0], eax
+    mov eax, [rbp - 128 + 4]
+    add eax, [rbp - 176 + 0]    ; + bt
+    mov [rbp - 144 + 4], eax
+    mov eax, [rbp - 128 + 8]
+    sub eax, [rbp - 176 + 12]
+    sub eax, [rbp - 176 + 4]
+    jns .pw_ok
+    xor eax, eax
+.pw_ok:
+    mov [rbp - 144 + 8], eax
+    mov eax, [rbp - 128 + 12]
+    sub eax, [rbp - 176 + 0]
+    sub eax, [rbp - 176 + 8]
+    jns .ph_ok
+    xor eax, eax
+.ph_ok:
+    mov [rbp - 144 + 12], eax
+
+    ; Compute content_rect = pad_rect inset by (pt, pr, pb, pl)
+    mov eax, [r15 + NODE_STYLE_P_TOP]
+    test eax, eax
+    jns .pt_ok
+    xor eax, eax
+.pt_ok:
+    mov ecx, [r15 + NODE_STYLE_P_BOT]
+    test ecx, ecx
+    jns .pb_ok
+    xor ecx, ecx
+.pb_ok:
+    mov edx, [r15 + NODE_STYLE_P_LEFT]
+    test edx, edx
+    jns .pl_ok
+    xor edx, edx
+.pl_ok:
+    mov esi, [r15 + NODE_STYLE_P_RIGHT]
+    test esi, esi
+    jns .pr_ok
+    xor esi, esi
+.pr_ok:
+    mov edi, [rbp - 144 + 0]
+    add edi, edx
+    mov [rbp - 160 + 0], edi
+    mov edi, [rbp - 144 + 4]
+    add edi, eax
+    mov [rbp - 160 + 4], edi
+    mov edi, [rbp - 144 + 8]
+    sub edi, edx
+    sub edi, esi
+    jns .cw_ok
+    xor edi, edi
+.cw_ok:
+    mov [rbp - 160 + 8], edi
+    mov edi, [rbp - 144 + 12]
+    sub edi, eax
+    sub edi, ecx
+    jns .ch_ok
+    xor edi, edi
+.ch_ok:
+    mov [rbp - 160 + 12], edi
+
+    ; Clip strictly to viewport [0..FB_WIDTH, vp_y0..vp_y0+vp_h]
+    mov rdi, r12
+    xor esi, esi
+    mov edx, [rbp - 60]
+    mov ecx, [r12 + FB_WIDTH]
+    mov r8d, [rbp - 64]
+    call fb_set_clip
+
+    ; Layer 1: Orange margin band
+    mov rdi, r12
+    lea rsi, [rbp - 112]
+    lea rdx, [rbp - 128]
+    mov ecx, DT_BM_MARGIN
+    call dt_fill_band
+
+    ; Layer 2: Yellow border band
+    mov rdi, r12
+    lea rsi, [rbp - 128]
+    lea rdx, [rbp - 144]
+    mov ecx, DT_BM_BORDER
+    call dt_fill_band
+
+    ; Layer 3: Green padding band
+    mov rdi, r12
+    lea rsi, [rbp - 144]
+    lea rdx, [rbp - 160]
+    mov ecx, DT_BM_PAD
+    call dt_fill_band
+
+    ; Layer 4: Blue inner content box
+    mov rdi, r12
+    mov esi, [rbp - 160 + 0]
+    mov edx, [rbp - 160 + 4]
+    mov ecx, [rbp - 160 + 8]
+    mov r8d, [rbp - 160 + 12]
+    mov r9d, DT_BM_CONTENT
+    call fb_fill_rect
+
+    ; --- Build floating tooltip string: "<tag>#id.class  WxH" ---
+    lea r14, [rbp - 320]        ; write cursor
+    mov r15, [rbp - 76]
+    mov edi, [r15 + NODE_TAG_ID]
+    call dom_tag_name
+    mov r13, rax
+    mov rdi, rax
+    call str_len
+    cmp eax, 20
+    jle .tt_tl_ok
+    mov eax, 20
+.tt_tl_ok:
+    push rax
+    sub rsp, 8
+    mov rdi, r14
+    mov rsi, r13
+    mov edx, eax
+    call mem_copy
+    add rsp, 8
+    pop rax
+    add r14, rax
+
+    ; Optional #id
+    mov qword [rbp - 84], 0
+    mov qword [rbp - 92], 0
+    lea rdi, [rbx + BS_DOC]
+    mov esi, [rbp - 68]
+    lea rdx, [rel s_attr_id]
+    mov ecx, 2
+    lea r8, [rbp - 84]
+    lea r9, [rbp - 92]
+    call dom_get_attr
+    test eax, eax
+    jz .tt_cls
+    mov rax, [rbp - 92]
+    test rax, rax
+    jle .tt_cls
+    cmp rax, 24
+    jle .tt_idl_ok
+    mov rax, 24
+.tt_idl_ok:
+    mov byte [r14], '#'
+    inc r14
+    push rax
+    sub rsp, 8
+    mov rdi, r14
+    mov rsi, [rbp - 84]
+    mov edx, eax
+    call mem_copy
+    add rsp, 8
+    pop rax
+    add r14, rax
+
+    ; Optional .class
+.tt_cls:
+    mov qword [rbp - 84], 0
+    mov qword [rbp - 92], 0
+    lea rdi, [rbx + BS_DOC]
+    mov esi, [rbp - 68]
+    lea rdx, [rel s_attr_class]
+    mov ecx, 5
+    lea r8, [rbp - 84]
+    lea r9, [rbp - 92]
+    call dom_get_attr
+    test eax, eax
+    jz .tt_dim
+    mov rax, [rbp - 92]
+    test rax, rax
+    jle .tt_dim
+    cmp rax, 24
+    jle .tt_cl_ok
+    mov rax, 24
+.tt_cl_ok:
+    mov byte [r14], '.'
+    inc r14
+    push rax
+    sub rsp, 8
+    mov rdi, r14
+    mov rsi, [rbp - 84]
+    mov edx, eax
+    call mem_copy
+    add rsp, 8
+    pop rax
+    add r14, rax
+
+    ; "  WxH"
+.tt_dim:
+    mov byte [r14], ' '
+    mov byte [r14 + 1], ' '
+    add r14, 2
+    mov edi, [rbp - 128 + 8]
+    mov rsi, r14
+    call u64_to_dec
+    add r14, rax
+    mov byte [r14], 'x'
+    inc r14
+    mov edi, [rbp - 128 + 12]
+    mov rsi, r14
+    call u64_to_dec
+    add r14, rax
+
+    lea rcx, [rbp - 320]
+    sub r14, rcx                ; tip_len
+    mov r13d, r14d
+    shl r13d, 3
+    add r13d, 16                ; tip_w = len * 8 + 16
+
+    ; Position tooltip above margin box, or below if clipped at top
+    mov r10d, [rbp - 128 + 0]   ; tip_x = border.x
+    mov eax, [r12 + FB_WIDTH]
+    sub eax, r13d
+    sub eax, 4
+    cmp r10d, eax
+    jle .tx_r_ok
+    mov r10d, eax
+.tx_r_ok:
+    cmp r10d, 4
+    jge .tx_l_ok
+    mov r10d, 4
+.tx_l_ok:
+
+    mov r11d, [rbp - 112 + 4]   ; margin.y
+    sub r11d, 26
+    mov eax, [rbp - 60]
+    add eax, 4
+    cmp r11d, eax
+    jge .ty_ok
+    mov r11d, [rbp - 112 + 4]
+    add r11d, [rbp - 112 + 12]
+    add r11d, 4
+    mov eax, [rbp - 60]
+    add eax, [rbp - 64]
+    sub eax, 26
+    cmp r11d, eax
+    jle .ty_ok
+    mov r11d, eax
+.ty_ok:
+
+    ; Draw floating dark tooltip (#161B22) + #30363D border + crisp text
+    push r10
+    push r11
+    mov rdi, r12
+    mov esi, r10d
+    mov edx, r11d
+    mov ecx, r13d
+    mov r8d, 22
+    mov r9d, DT_TIP_BG
+    call fb_fill_rect
+
+    mov rdi, r12
+    mov esi, [rsp + 8]
+    mov edx, [rsp]
+    mov ecx, r13d
+    mov r8d, 22
+    mov r9d, DT_BORDER
+    call fb_draw_rect_outline
+
+    mov rdi, r12
+    mov esi, [rsp + 8]
+    add esi, 8
+    mov edx, [rsp]
+    add edx, 4
+    lea rcx, [rbp - 320]
+    mov r8d, r14d
+    mov r9d, DT_TAG_BLUE
+    sub rsp, 16
+    mov qword [rsp], LFLAG_MONO | LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+    pop r11
+    pop r10
+
+    mov rdi, r12
+    call fb_clear_clip
+
+.po_done:
+    add rsp, 344
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+.po_ret:
+    ret
+
+; ============================================================================
 ; devtools_paint(rdi=state_ptr)
-; Paints the full F12 split-pane DevTools drawer (header, sub-tabs, active pane).
+; Paints the full F12 split-pane DevTools drawer (picker + 6 sub-tabs + active pane).
 ; ============================================================================
 devtools_paint:
     cmp dword [rdi + BS_DEVTOOLS_OPEN], 0
@@ -5594,10 +8526,49 @@ devtools_paint:
     mov r8d, DT_BORDER
     call fb_draw_hline
 
-    ; 4. Sub-tabs: Elements (12..100), Network (108..196), Console (204..292)
+    ; 4. Far-left Inspect Picker toggle button [+] (x=8..34) + 6 sub-tabs
+    mov r9d, DT_BG
+    cmp dword [rbx + BS_PICKER_ACTIVE], 0
+    je .pk_bg_ok
+    mov r9d, DT_SEL_BG
+.pk_bg_ok:
+    mov rdi, r12
+    mov esi, 8
+    lea edx, [r13d + 5]
+    mov ecx, 28
+    mov r8d, 20
+    call fb_fill_rect
+    mov r9d, DT_BORDER
+    cmp dword [rbx + BS_PICKER_ACTIVE], 0
+    je .pk_bd_ok
+    mov r9d, DT_ACCENT
+.pk_bd_ok:
+    mov rdi, r12
+    mov esi, 8
+    lea edx, [r13d + 5]
+    mov ecx, 28
+    mov r8d, 20
+    call fb_draw_rect_outline
+    mov r9d, DT_MUTED
+    mov eax, LFLAG_MONO
+    cmp dword [rbx + BS_PICKER_ACTIVE], 0
+    je .pk_tx_ok
+    mov r9d, DT_ACCENT
+    or eax, LFLAG_BOLD
+.pk_tx_ok:
+    mov rdi, r12
+    mov esi, 10
+    lea edx, [r13d + 8]
+    lea rcx, [rel s_picker_btn]
+    mov r8d, 3
+    sub rsp, 16
+    mov [rsp], rax
+    call fb_draw_text
+    add rsp, 16
+
     mov r14d, [rbx + BS_DEVTOOLS_TAB]
 
-    ; --- Tab 0: Elements ---
+    ; --- Tab 0: Elements (x=40..124) ---
     mov r9d, DT_MUTED
     xor eax, eax
     cmp r14d, DTAB_ELEMENTS
@@ -5606,7 +8577,7 @@ devtools_paint:
     mov eax, LFLAG_BOLD
 .t0_draw:
     mov rdi, r12
-    mov esi, 24
+    mov esi, 50
     lea edx, [r13d + 8]
     lea rcx, [rel s_tab_elements]
     mov r8d, 8
@@ -5617,14 +8588,14 @@ devtools_paint:
     cmp r14d, DTAB_ELEMENTS
     jne .t1
     mov rdi, r12
-    mov esi, 12
+    mov esi, 40
     lea edx, [r13d + 28]
-    mov ecx, 88
+    mov ecx, 84
     mov r8d, 2
     mov r9d, DT_ACCENT
     call fb_fill_rect
 
-    ; --- Tab 1: Network ---
+    ; --- Tab 1: Network (x=128..206) ---
 .t1:
     mov r9d, DT_MUTED
     xor eax, eax
@@ -5634,7 +8605,7 @@ devtools_paint:
     mov eax, LFLAG_BOLD
 .t1_draw:
     mov rdi, r12
-    mov esi, 124
+    mov esi, 139
     lea edx, [r13d + 8]
     lea rcx, [rel s_tab_network]
     mov r8d, 7
@@ -5645,14 +8616,14 @@ devtools_paint:
     cmp r14d, DTAB_NETWORK
     jne .t2
     mov rdi, r12
-    mov esi, 108
+    mov esi, 128
     lea edx, [r13d + 28]
-    mov ecx, 88
+    mov ecx, 78
     mov r8d, 2
     mov r9d, DT_ACCENT
     call fb_fill_rect
 
-    ; --- Tab 2: Console ---
+    ; --- Tab 2: Console (x=210..288) ---
 .t2:
     mov r9d, DT_MUTED
     xor eax, eax
@@ -5662,7 +8633,7 @@ devtools_paint:
     mov eax, LFLAG_BOLD
 .t2_draw:
     mov rdi, r12
-    mov esi, 220
+    mov esi, 221
     lea edx, [r13d + 8]
     lea rcx, [rel s_tab_console]
     mov r8d, 7
@@ -5673,14 +8644,14 @@ devtools_paint:
     cmp r14d, DTAB_CONSOLE
     jne .t3
     mov rdi, r12
-    mov esi, 204
+    mov esi, 210
     lea edx, [r13d + 28]
-    mov ecx, 88
+    mov ecx, 78
     mov r8d, 2
     mov r9d, DT_ACCENT
     call fb_fill_rect
 
-    ; --- Tab 3: JIT (x=296..364) ---
+    ; --- Tab 3: JIT (x=292..344) ---
 .t3:
     mov r9d, DT_MUTED
     xor eax, eax
@@ -5690,7 +8661,7 @@ devtools_paint:
     mov eax, LFLAG_BOLD
 .t3_draw:
     mov rdi, r12
-    mov esi, 318
+    mov esi, 306
     lea edx, [r13d + 8]
     lea rcx, [rel s_tab_jit]
     mov r8d, 3
@@ -5701,14 +8672,14 @@ devtools_paint:
     cmp r14d, DTAB_JIT
     jne .t4
     mov rdi, r12
-    mov esi, 296
+    mov esi, 292
     lea edx, [r13d + 28]
-    mov ecx, 68
+    mov ecx, 52
     mov r8d, 2
     mov r9d, DT_ATTR_GREEN
     call fb_fill_rect
 
-    ; --- Tab 4: Sys (x=368..436) ---
+    ; --- Tab 4: Sys (x=348..400) ---
 .t4:
     mov r9d, DT_MUTED
     xor eax, eax
@@ -5718,7 +8689,7 @@ devtools_paint:
     mov eax, LFLAG_BOLD
 .t4_draw:
     mov rdi, r12
-    mov esi, 390
+    mov esi, 362
     lea edx, [r13d + 8]
     lea rcx, [rel s_tab_sys]
     mov r8d, 3
@@ -5727,16 +8698,44 @@ devtools_paint:
     call fb_draw_text
     add rsp, 16
     cmp r14d, DTAB_SYS
-    jne .hdr_summary
+    jne .t5
     mov rdi, r12
-    mov esi, 368
+    mov esi, 348
     lea edx, [r13d + 28]
-    mov ecx, 68
+    mov ecx, 52
     mov r8d, 2
     mov r9d, DT_CYAN
     call fb_fill_rect
 
-    ; 5. Right-side live summary: "DOM: <N> nodes | Reqs: <M>"
+    ; --- Tab 5: Perf (x=404..464) ---
+.t5:
+    mov r9d, DT_MUTED
+    xor eax, eax
+    cmp r14d, DTAB_PERF
+    jne .t5_draw
+    mov r9d, DT_ATTR_ORANGE
+    mov eax, LFLAG_BOLD
+.t5_draw:
+    mov rdi, r12
+    mov esi, 418
+    lea edx, [r13d + 8]
+    lea rcx, [rel s_tab_perf]
+    mov r8d, 4
+    sub rsp, 16
+    mov [rsp], rax
+    call fb_draw_text
+    add rsp, 16
+    cmp r14d, DTAB_PERF
+    jne .hdr_summary
+    mov rdi, r12
+    mov esi, 404
+    lea edx, [r13d + 28]
+    mov ecx, 60
+    mov r8d, 2
+    mov r9d, DT_ATTR_ORANGE
+    call fb_fill_rect
+
+    ; 5. Right-side live summary: "DOM: <N> | Reqs: <M>"
 .hdr_summary:
     lea r15, [rbp - 152]        ; write cursor
     mov rdi, r15
@@ -5752,9 +8751,9 @@ devtools_paint:
 
     mov rdi, r15
     lea rsi, [rel s_nodes_mid]
-    mov edx, 15
+    mov edx, 9
     call mem_copy
-    add r15, 15
+    add r15, 9
 
     mov edi, [rbx + BS_NETLOG_COUNT]
     mov rsi, r15
@@ -5770,7 +8769,7 @@ devtools_paint:
     mov esi, [r12 + FB_WIDTH]
     sub esi, eax
     sub esi, 18                 ; 18px right margin -> never clips at right edge
-    cmp esi, 444
+    cmp esi, 472
     jl .dispatch_tab
 
     mov rdi, r12
@@ -5795,6 +8794,8 @@ devtools_paint:
     je .call_jit
     cmp r14d, DTAB_SYS
     je .call_sys
+    cmp r14d, DTAB_PERF
+    je .call_perf
     call dt_paint_elements
     jmp .done
 .call_net:
@@ -5808,6 +8809,9 @@ devtools_paint:
     jmp .done
 .call_sys:
     call dt_paint_sys
+    jmp .done
+.call_perf:
+    call dt_paint_perf
 
 .done:
     add rsp, 120
@@ -5844,71 +8848,147 @@ devtools_handle_click:
     mov dword [rdi + BS_URL_FOCUSED], 0
     mov dword [rdi + BS_FOCUSED_NODE], -1
 
-    ; Check header sub-tab clicks (y0 .. y0 + 30)
+    ; Check header sub-tab & picker clicks (y0 .. y0 + 30)
     lea r8d, [ecx + DT_HDR_H]
     cmp edx, r8d
     jge .body_click
 
-    ; Tab 0: Elements (12..100)
-    cmp esi, 12
+    ; Far-left [+] Inspect Picker toggle (8..36)
+    cmp esi, 8
     jl .handled
-    cmp esi, 100
+    cmp esi, 36
+    jge .chk_t0
+    xor dword [rdi + BS_PICKER_ACTIVE], 1
+    cmp dword [rdi + BS_PICKER_ACTIVE], 0
+    jne .handled
+    mov dword [rdi + BS_PICKER_NODE], -1
+    jmp .handled
+
+.chk_t0:
+    ; Tab 0: Elements (40..124)
+    cmp esi, 40
+    jl .handled
+    cmp esi, 124
     jge .chk_t1
     mov dword [rdi + BS_DEVTOOLS_TAB], DTAB_ELEMENTS
     mov dword [rdi + BS_DEVTOOLS_SCROLL], 0
     mov dword [rdi + BS_CONSOLE_FOCUSED], 0
+    mov dword [rdi + BS_STYLE_EDIT_FOCUSED], 0
     jmp .handled
 
 .chk_t1:
-    ; Tab 1: Network (108..196)
-    cmp esi, 108
+    ; Tab 1: Network (128..206)
+    cmp esi, 128
     jl .handled
-    cmp esi, 196
+    cmp esi, 206
     jge .chk_t2
     mov dword [rdi + BS_DEVTOOLS_TAB], DTAB_NETWORK
     mov dword [rdi + BS_DEVTOOLS_SCROLL], 0
     mov dword [rdi + BS_CONSOLE_FOCUSED], 0
+    mov dword [rdi + BS_STYLE_EDIT_FOCUSED], 0
     jmp .handled
 
 .chk_t2:
-    ; Tab 2: Console (204..292)
-    cmp esi, 204
+    ; Tab 2: Console (210..288)
+    cmp esi, 210
     jl .handled
-    cmp esi, 292
+    cmp esi, 288
     jge .chk_t3
     mov dword [rdi + BS_DEVTOOLS_TAB], DTAB_CONSOLE
     mov dword [rdi + BS_DEVTOOLS_SCROLL], 0
     mov dword [rdi + BS_CONSOLE_FOCUSED], 1
+    mov dword [rdi + BS_STYLE_EDIT_FOCUSED], 0
     jmp .handled
 
 .chk_t3:
-    ; Tab 3: JIT (296..364)
-    cmp esi, 296
+    ; Tab 3: JIT (292..344)
+    cmp esi, 292
     jl .handled
-    cmp esi, 364
+    cmp esi, 344
     jge .chk_t4
     mov dword [rdi + BS_DEVTOOLS_TAB], DTAB_JIT
     mov dword [rdi + BS_DEVTOOLS_SCROLL], 0
     mov dword [rdi + BS_CONSOLE_FOCUSED], 0
+    mov dword [rdi + BS_STYLE_EDIT_FOCUSED], 0
     jmp .handled
 
 .chk_t4:
-    ; Tab 4: Sys (368..436)
-    cmp esi, 368
+    ; Tab 4: Sys (348..400)
+    cmp esi, 348
     jl .handled
-    cmp esi, 436
-    jge .handled
+    cmp esi, 400
+    jge .chk_t5
     mov dword [rdi + BS_DEVTOOLS_TAB], DTAB_SYS
     mov dword [rdi + BS_DEVTOOLS_SCROLL], 0
     mov dword [rdi + BS_CONSOLE_FOCUSED], 0
+    mov dword [rdi + BS_STYLE_EDIT_FOCUSED], 0
+    jmp .handled
+
+.chk_t5:
+    ; Tab 5: Perf (404..464)
+    cmp esi, 404
+    jl .handled
+    cmp esi, 464
+    jge .handled
+    mov dword [rdi + BS_DEVTOOLS_TAB], DTAB_PERF
+    mov dword [rdi + BS_DEVTOOLS_SCROLL], 0
+    mov dword [rdi + BS_CONSOLE_FOCUSED], 0
+    mov dword [rdi + BS_STYLE_EDIT_FOCUSED], 0
     jmp .handled
 
 .body_click:
     cmp dword [rdi + BS_DEVTOOLS_TAB], DTAB_CONSOLE
     je .focus_con
     mov dword [rdi + BS_CONSOLE_FOCUSED], 0
+    cmp dword [rdi + BS_DEVTOOLS_TAB], DTAB_ELEMENTS
+    je .elem_click
+    mov dword [rdi + BS_STYLE_EDIT_FOCUSED], 0
     cmp dword [rdi + BS_DEVTOOLS_TAB], DTAB_JIT
     jne .handled
+
+    ; --- JIT Tab: Bottom 28px Debugger Control Bar ---
+    lea r8d, [ecx + DEVTOOLS_H - 28]
+    cmp edx, r8d
+    jl .jit_row_click
+    ; Button 1: [Breakpoint] (12..120)
+    cmp esi, 12
+    jl .handled
+    cmp esi, 120
+    jge .dbg_chk_pause
+    cmp dword [rdi + BS_DBG_BP_LINE], 0
+    jne .dbg_bp_clr
+    mov eax, [rdi + BS_DBG_LINE]
+    test eax, eax
+    jnz .dbg_bp_set
+    mov eax, 1
+.dbg_bp_set:
+    mov [rdi + BS_DBG_BP_LINE], eax
+    jmp .handled
+.dbg_bp_clr:
+    mov dword [rdi + BS_DBG_BP_LINE], 0
+    jmp .handled
+
+.dbg_chk_pause:
+    ; Button 2: [Pause/Resume] (128..224)
+    cmp esi, 128
+    jl .handled
+    cmp esi, 224
+    jge .dbg_chk_step
+    xor dword [rdi + BS_DBG_PAUSED], 1
+    jmp .handled
+
+.dbg_chk_step:
+    ; Button 3: [Step Over] (232..336)
+    cmp esi, 232
+    jl .handled
+    cmp esi, 336
+    jge .handled
+    inc dword [rdi + BS_DBG_STEP_COUNT]
+    inc dword [rdi + BS_DBG_LINE]
+    mov dword [rdi + BS_DBG_PAUSED], 1
+    jmp .handled
+
+.jit_row_click:
     ; Left column function row selection (x < DT_JIT_SPLIT_X, y >= y0 + 56)
     cmp esi, DT_JIT_SPLIT_X
     jge .handled
@@ -5919,13 +8999,13 @@ devtools_handle_click:
     sub eax, r8d
     xor edx, edx
     mov r9d, 24
-    div r9d                     ; eax = clicked row index (0..8)
-    cmp eax, 9
+    div r9d                     ; eax = clicked row index (0..7)
+    cmp eax, 8
     jae .handled
     push rdi
     push rax
     sub rsp, 8
-    call js_jit_get_count
+    call dt_jit_total_count
     add rsp, 8
     pop rcx                     ; clicked row
     pop rdi                     ; state_ptr
@@ -5935,8 +9015,52 @@ devtools_handle_click:
     mov dword [rdi + BS_DEVTOOLS_SCROLL], 0
     jmp .handled
 
+.elem_click:
+    ; Compute split_x = max(260, (FB_WIDTH * 3) / 5)
+    push rdx
+    mov eax, [rdi + BS_FB + FB_WIDTH]
+    imul eax, 3
+    xor edx, edx
+    mov r9d, 5
+    div r9d
+    pop rdx
+    cmp eax, 260
+    jge .esx_ok
+    mov eax, 260
+.esx_ok:
+    cmp esi, eax
+    jge .elem_right_click
+    ; Left 60% DOM tree row click -> select BS_SELECTED_NODE
+    mov dword [rdi + BS_STYLE_EDIT_FOCUSED], 0
+    lea r8d, [ecx + 34]
+    cmp edx, r8d
+    jl .handled
+    mov eax, edx
+    sub eax, r8d
+    xor edx, edx
+    mov r9d, 18
+    div r9d
+    cmp eax, [rel g_elem_row_count]
+    jae .handled
+    lea r9, [rel g_elem_row_nodes]
+    mov eax, [r9 + rax * 4]
+    mov [rdi + BS_SELECTED_NODE], eax
+    jmp .handled
+
+.elem_right_click:
+    ; Right 40% Styles pane: clicking bottom CSS editor input focuses it
+    lea r8d, [ecx + DEVTOOLS_H - 46]
+    cmp edx, r8d
+    jl .elem_unfocus
+    mov dword [rdi + BS_STYLE_EDIT_FOCUSED], 1
+    jmp .handled
+.elem_unfocus:
+    mov dword [rdi + BS_STYLE_EDIT_FOCUSED], 0
+    jmp .handled
+
 .focus_con:
     mov dword [rdi + BS_CONSOLE_FOCUSED], 1
+    mov dword [rdi + BS_STYLE_EDIT_FOCUSED], 0
 
 .handled:
     mov dword [rdi + BS_NEEDS_REPAINT], 1
@@ -5954,6 +9078,8 @@ devtools_handle_click:
 devtools_handle_key:
     cmp dword [rdi + BS_DEVTOOLS_OPEN], 0
     je .not_handled
+    cmp dword [rdi + BS_DEVTOOLS_TAB], DTAB_ELEMENTS
+    je .elem_keys
     cmp dword [rdi + BS_DEVTOOLS_TAB], DTAB_JIT
     je .jit_keys
     cmp dword [rdi + BS_DEVTOOLS_TAB], DTAB_CONSOLE
@@ -5961,6 +9087,70 @@ devtools_handle_key:
     cmp dword [rdi + BS_CONSOLE_FOCUSED], 0
     je .not_handled
     jmp .con_keys
+
+.elem_keys:
+    cmp dword [rdi + BS_STYLE_EDIT_FOCUSED], 0
+    je .not_handled
+    test edx, MOD_CTRL
+    jnz .not_handled
+    cmp esi, 0x20
+    jb .ek_special
+    cmp esi, 0x7E
+    ja .ek_special
+    mov eax, [rdi + BS_STYLE_EDIT_LEN]
+    cmp eax, 254
+    jae .ret_handled
+    mov [rdi + BS_STYLE_EDIT_BUF + rax], sil
+    inc eax
+    mov [rdi + BS_STYLE_EDIT_LEN], eax
+    mov byte [rdi + BS_STYLE_EDIT_BUF + rax], 0
+    mov dword [rdi + BS_NEEDS_REPAINT], 1
+    mov eax, 1
+    ret
+.ek_special:
+    cmp esi, UIKEY_BACKSPACE
+    je .ek_bs
+    cmp esi, UIKEY_ESCAPE
+    je .ek_esc
+    cmp esi, UIKEY_ENTER
+    je .ek_enter
+    jmp .not_handled
+.ek_bs:
+    mov eax, [rdi + BS_STYLE_EDIT_LEN]
+    test eax, eax
+    jle .ret_handled
+    dec eax
+    mov [rdi + BS_STYLE_EDIT_LEN], eax
+    mov byte [rdi + BS_STYLE_EDIT_BUF + rax], 0
+    mov dword [rdi + BS_NEEDS_REPAINT], 1
+    mov eax, 1
+    ret
+.ek_esc:
+    mov dword [rdi + BS_STYLE_EDIT_FOCUSED], 0
+    mov dword [rdi + BS_NEEDS_REPAINT], 1
+    mov eax, 1
+    ret
+.ek_enter:
+    push rbx
+    mov rbx, rdi
+    lea rsi, [rbx + BS_STYLE_EDIT_BUF]
+    mov edx, [rbx + BS_STYLE_EDIT_LEN]
+    call devtools_apply_style_edit
+    test eax, eax
+    jz .ek_ent_done
+    ; Re-layout immediately if layout buffer is initialized
+    cmp qword [rbx + BS_LAYOUT + LAY_ITEMS_PTR], 0
+    je .ek_ent_done
+    lea rdi, [rbx + BS_DOC]
+    call css_apply_document
+    mov rdi, rbx
+    call layout_build
+    mov dword [rbx + BS_DOC + DOC_DIRTY], 0
+.ek_ent_done:
+    mov dword [rbx + BS_NEEDS_REPAINT], 1
+    pop rbx
+    mov eax, 1
+    ret
 
 .jit_keys:
     ; Up/Down cycles selected compiled JIT function; PgUp/PgDn scrolls disassembly
@@ -5985,7 +9175,7 @@ devtools_handle_key:
     jmp .jit_handled
 .jit_down:
     push rdi
-    call js_jit_get_count
+    call dt_jit_total_count
     pop rdi
     mov ecx, [rel g_jit_sel_idx]
     inc ecx

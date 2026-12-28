@@ -20,8 +20,9 @@ extern str_casecmp, u64_to_dec, dec_to_i64
 extern sha256_init, sha256_update, sha256_final, sha256_oneshot
 extern hmac_sha256, hkdf_extract, hkdf_expand_label
 extern x25519_base, x25519_scalarmult
-extern aes128_gcm_encrypt, aes128_gcm_decrypt
+extern aes128_ecb_block, aes128_gcm_encrypt, aes128_gcm_decrypt
 extern crc32_compute
+extern vp8_encode_keyframe, vp8_decode_frame
 
 ; ============================================================================
 ; Constants & RtcPeer Struct Layout (16384 bytes per slot, 4 slots in .bss)
@@ -96,6 +97,46 @@ extern crc32_compute
 %define RTC_ERR_CODE            84      ; dword
 %define RTC_LAST_TX_US          88      ; qword
 %define RTC_REMOTE_SA           96      ; 16 bytes (sockaddr_in)
+%define RTC_PEER_ID             112     ; dword (0..3)
+%define RTC_VIDEO_EN            116     ; dword (1 if video enabled or negotiated)
+
+; DTLS-SRTP / RTP / VP8 Video Constants & Per-Peer Control Struct (256B in .bss)
+%define RTC_VID_SHIFT           8
+%define RTC_VID_SIZE            256
+%define RTC_VID_BUF_SHIFT       17
+%define RTC_VID_FRAME_MAX       131072  ; 128 KB max VP8 keyframe
+%define RTC_RTP_MTU_CHUNK       1150    ; VP8 payload bytes per RTP packet
+%define RTC_RTP_PT_VP8          96
+
+%define VID_ENABLED             0       ; dword
+%define VID_REMOTE_VIDEO        4       ; dword
+%define VID_WIDTH               8       ; dword
+%define VID_HEIGHT              12      ; dword
+%define VID_SRTP_ACTIVE         16      ; dword
+%define VID_LAST_AUTH_ERR       20      ; dword
+%define VID_TX_SSRC             24      ; dword (host byte order)
+%define VID_TX_SEQ              28      ; dword (16-bit RTP seq)
+%define VID_TX_ROC              32      ; dword (32-bit SRTP rollover counter)
+%define VID_TX_TS               36      ; dword (90 kHz RTP timestamp)
+%define VID_RX_ROC              40      ; dword
+%define VID_RX_MAX_SEQ          44      ; dword (-1 if unset)
+%define VID_ASM_ACTIVE          48      ; dword
+%define VID_ASM_LEN             52      ; dword
+%define VID_ASM_TS              56      ; dword
+%define VID_ASM_LAST_SEQ        60      ; dword
+%define VID_HAS_READY           64      ; dword
+%define VID_READY_LEN           68      ; dword
+%define VID_TX_FRAMES           72      ; dword
+%define VID_RX_FRAMES           76      ; dword
+%define VID_TX_PKTS             80      ; dword
+%define VID_RX_PKTS             84      ; dword
+%define VID_SRTP_AUTH_OK        88      ; dword
+%define VID_SRTP_AUTH_FAIL      92      ; dword
+%define VID_LAST_VP8_BYTES      96      ; dword
+%define VID_C_SRTP_KEY          128     ; 16 bytes
+%define VID_C_SRTP_SALT         144     ; 12 bytes
+%define VID_S_SRTP_KEY          160     ; 16 bytes
+%define VID_S_SRTP_SALT         176     ; 12 bytes
 
 ; ICE credentials & STUN (128..383)
 %define RTC_LOCAL_UFRAG         128     ; 16 bytes (8 hex + NUL)
@@ -193,6 +234,9 @@ rtc_lbl_s_ap:       db "s ap traffic"
 rtc_lbl_key:        db "key"
 rtc_lbl_iv:         db "iv"
 rtc_lbl_finished:   db "finished"
+rtc_lbl_exp_master: db "exp master"
+rtc_lbl_dtls_srtp:  db "EXTRACTOR-dtls_srtp"
+rtc_lbl_exporter:   db "exporter"
 
 ; Default DataChannel label
 rtc_default_label:  db "data"
@@ -203,6 +247,9 @@ SDP_P1_LEN  equ $ - sdp_p1
 sdp_p2:     db " 2 IN IP4 127.0.0.1", 13, 10, "s=-", 13, 10, "t=0 0", 13, 10
             db "a=group:BUNDLE 0", 13, 10, "m=application "
 SDP_P2_LEN  equ $ - sdp_p2
+sdp_p2_vid: db " 2 IN IP4 127.0.0.1", 13, 10, "s=-", 13, 10, "t=0 0", 13, 10
+            db "a=group:BUNDLE 0 1", 13, 10, "m=application "
+SDP_P2_VID_LEN equ $ - sdp_p2_vid
 sdp_p3:     db " UDP/DTLS/SCTP webrtc-datachannel", 13, 10
             db "c=IN IP4 127.0.0.1", 13, 10, "a=mid:0", 13, 10, "a=ice-ufrag:"
 SDP_P3_LEN  equ $ - sdp_p3
@@ -220,6 +267,12 @@ sdp_p6_ans: db 13, 10, "a=setup:active", 13, 10, "a=sctp-port:5000", 13, 10
 SDP_P6_ANS_LEN equ $ - sdp_p6_ans
 sdp_p7:     db " typ host", 13, 10
 SDP_P7_LEN  equ $ - sdp_p7
+sdp_p8_vid: db "m=video 9 UDP/TLS/RTP/SAVPF 96", 13, 10
+            db "c=IN IP4 127.0.0.1", 13, 10
+            db "a=mid:1", 13, 10
+            db "a=rtpmap:96 VP8/90000", 13, 10
+            db "a=sendrecv", 13, 10
+SDP_P8_VID_LEN equ $ - sdp_p8_vid
 
 ; SDP line prefixes for parser
 sdp_k_ufrag:    db "a=ice-ufrag:"
@@ -230,6 +283,8 @@ sdp_k_sctp:     db "a=sctp-port:"
 sdp_k_cand:     db "a=candidate:"
 sdp_k_mapp:     db "m=application "
 sdp_k_conn:     db "c=IN IP4 "
+sdp_k_mvid:     db "m=video "
+sdp_k_rtpmap96: db "a=rtpmap:96 VP8"
 sdp_v_actpass:  db "actpass"
 sdp_v_active:   db "active"
 sdp_v_passive:  db "passive"
@@ -302,6 +357,14 @@ section .bss
 align 16
 g_rtc_peers:        resb (RTC_MAX_PEERS * RTC_PEER_SIZE)
 align 16
+g_rtc_vid:          resb (RTC_MAX_PEERS * RTC_VID_SIZE)
+align 16
+g_rtc_vid_asm:      resb (RTC_MAX_PEERS * RTC_VID_FRAME_MAX)
+align 16
+g_rtc_vid_rdy:      resb (RTC_MAX_PEERS * RTC_VID_FRAME_MAX)
+align 16
+g_rtc_vid_tx:       resb RTC_VID_FRAME_MAX
+align 16
 g_crc32c_table:     resd 256
 g_crc32c_inited:    resb 1
 
@@ -320,6 +383,10 @@ global webrtc_send
 global webrtc_recv
 global webrtc_get_state
 global webrtc_close
+global webrtc_enable_video
+global webrtc_send_video_frame
+global webrtc_recv_video_frame
+global webrtc_get_srtp_stats
 
 ; ============================================================================
 ; SECTION 1: Core Utilities (Peer lookup, getsockname, CRC32c, Hex, Cert, RXQ)
@@ -788,9 +855,16 @@ rtc_format_sdp:
     test eax, eax
     js .fail
 
-    ; p2
+    ; p2 (BUNDLE 0 1 if video enabled, else BUNDLE 0)
+    cmp dword [rbx + RTC_VIDEO_EN], 0
+    jne .use_p2_vid
     lea rsi, [rel sdp_p2]
     mov edx, SDP_P2_LEN
+    jmp .app_p2
+.use_p2_vid:
+    lea rsi, [rel sdp_p2_vid]
+    mov edx, SDP_P2_VID_LEN
+.app_p2:
     call rtc_buf_append
     test eax, eax
     js .fail
@@ -881,6 +955,16 @@ rtc_format_sdp:
     test eax, eax
     js .fail
 
+    ; Append m=video 9 UDP/TLS/RTP/SAVPF 96 + a=rtpmap:96 VP8/90000 when video is enabled
+    cmp dword [rbx + RTC_VIDEO_EN], 0
+    je .sdp_nul
+    lea rsi, [rel sdp_p8_vid]
+    mov edx, SDP_P8_VID_LEN
+    call rtc_buf_append
+    test eax, eax
+    js .fail
+
+.sdp_nul:
     ; NUL-terminate if room
     cmp r14, r13
     jae .ret_len
@@ -1463,6 +1547,11 @@ rtc_dtls_derive_app_keys:
     mov qword [rsp], 12
     call hkdf_expand_label
     add rsp, 16
+
+    ; Derive DTLS-SRTP session keys via RFC 5705 / RFC 8446 exporter ("EXTRACTOR-dtls_srtp")
+    mov rdi, rbx
+    mov rsi, r12
+    call rtc_dtls_derive_srtp_keys
 
     add rsp, 40
     pop r12
@@ -3140,8 +3229,9 @@ rtc_process_udp_rx:
     movzx eax, byte [r13]
 
     ; RFC 7983 demultiplexing by first byte:
-    ;   0..3   -> STUN
-    ;   20..63 -> DTLS
+    ;   0..3     -> STUN
+    ;   20..63   -> DTLS
+    ;   128..191 -> SRTP / RTP
     cmp al, 3
     jbe .dispatch_stun
     cmp al, DTLS_CT_ALERT
@@ -3150,6 +3240,26 @@ rtc_process_udp_rx:
     je .dispatch_hs
     cmp al, DTLS_CT_APPDATA
     je .dispatch_app
+    cmp al, 128
+    jb .rx_loop
+    cmp al, 191
+    jbe .dispatch_srtp
+    jmp .rx_loop
+
+.dispatch_srtp:
+    mov rdi, rbx
+    mov rsi, r13
+    mov edx, r12d
+    call rtc_handle_srtp
+    ; Stop draining if a complete VP8 frame is ready or an SRTP auth error fired
+    mov eax, [rbx + RTC_PEER_ID]
+    shl rax, RTC_VID_SHIFT
+    lea rcx, [rel g_rtc_vid]
+    add rax, rcx
+    cmp dword [rax + VID_HAS_READY], 0
+    jne .done_ok
+    cmp dword [rax + VID_LAST_AUTH_ERR], 0
+    jne .done_ok
     jmp .rx_loop
 
 .dispatch_stun:
@@ -3531,6 +3641,18 @@ webrtc_create_peer:
     mov rdi, r13
     call rtc_build_self_signed_cert
 
+    ; Store peer_id and clear per-peer video/SRTP state
+    mov [r13 + RTC_PEER_ID], r12d
+    mov eax, r12d
+    shl rax, RTC_VID_SHIFT
+    lea rdi, [rel g_rtc_vid]
+    add rdi, rax
+    push rdi
+    mov esi, RTC_VID_SIZE
+    call mem_zero
+    pop rdi
+    mov dword [rdi + VID_RX_MAX_SEQ], -1
+
     mov dword [r13 + RTC_ACTIVE], 1
     mov eax, r12d
     jmp .ret
@@ -3904,17 +4026,43 @@ webrtc_set_remote_desc:
 .chk_conn:
     ; Fallback: "c=IN IP4 <ip>" (9B)
     cmp rbp, 9
-    jbe .line_lp
+    jbe .chk_mvid
     lea rdi, [r12 + r15]
     lea rsi, [rel sdp_k_conn]
     mov edx, 9
     call str_casecmp
     test rax, rax
-    jnz .line_lp
+    jnz .chk_mvid
     lea rdi, [r12 + r15 + 9]
     lea rsi, [rbp - 9]
     lea rdx, [rsp + 8]
     call rtc_parse_ipv4
+    jmp .line_lp
+
+.chk_mvid:
+    ; Video track: "m=video " (8B) or "a=rtpmap:96 VP8" (15B)
+    cmp rbp, 8
+    jb .line_lp
+    lea rdi, [r12 + r15]
+    lea rsi, [rel sdp_k_mvid]
+    mov edx, 8
+    call str_casecmp
+    test rax, rax
+    jz .got_vid_sdp
+    cmp rbp, 15
+    jb .line_lp
+    lea rdi, [r12 + r15]
+    lea rsi, [rel sdp_k_rtpmap96]
+    mov edx, 15
+    call str_casecmp
+    test rax, rax
+    jnz .line_lp
+.got_vid_sdp:
+    mov dword [rbx + RTC_VIDEO_EN], 1
+    mov eax, [rbx + RTC_PEER_ID]
+    shl rax, RTC_VID_SHIFT
+    lea rcx, [rel g_rtc_vid]
+    mov dword [rcx + rax + VID_REMOTE_VIDEO], 1
     jmp .line_lp
 
 .parse_done:
@@ -4283,8 +4431,779 @@ webrtc_close:
     call sys_close
     mov dword [rbx + RTC_FD], -1
 .mark:
+    mov eax, [rbx + RTC_PEER_ID]
+    shl rax, RTC_VID_SHIFT
+    lea rdi, [rel g_rtc_vid]
+    add rdi, rax
+    mov esi, RTC_VID_SIZE
+    call mem_zero
     mov dword [rbx + RTC_STATE], RTC_ST_CLOSED
     mov dword [rbx + RTC_ACTIVE], 0
 .done:
     pop rbx
+    ret
+
+; ============================================================================
+; SECTION 7: DTLS-SRTP Exporter (RFC 5705/8446/7714) & RTP/VP8 Video Track
+; ============================================================================
+
+; Internal: rtc_get_vid(rdi=peer) -> rax = RtcVideo*
+rtc_get_vid:
+    mov eax, [rdi + RTC_PEER_ID]
+    shl rax, RTC_VID_SHIFT
+    lea rcx, [rel g_rtc_vid]
+    add rax, rcx
+    ret
+
+; Internal: rtc_srtp_kdf(rdi=mkey16, rsi=msalt12, rdx=skey16_out, rcx=ssalt12_out)
+; RFC 3711 Section 4.3.1 / RFC 7714 Section 13 SRTP AES-128-GCM session key & salt KDF (r=0).
+rtc_srtp_kdf:
+    push rbx
+    push r12
+    push r13
+    sub rsp, 32                 ; [0..15] iv16, [16..31] tmp16 (3 pushes+ret=32, +32=64)
+    mov rbx, rdi                ; mkey16
+    mov r12, rdx                ; skey16_out
+    mov r13, rcx                ; ssalt12_out
+
+    ; iv16 = msalt12 || 0x00000000
+    mov rax, [rsi + 0]
+    mov [rsp + 0], rax
+    mov eax, [rsi + 8]
+    mov [rsp + 8], eax
+    mov dword [rsp + 12], 0
+
+    ; Label 0x00 (SRTP encryption key, 16B): AES-128-ECB(mkey, iv)
+    mov rdi, rbx
+    mov rsi, rsp
+    mov rdx, r12
+    call aes128_ecb_block
+
+    ; Label 0x02 (SRTP salt, 12B): iv[7] ^= 0x02; AES-128-ECB(mkey, iv)[0..11]
+    xor byte [rsp + 7], 0x02
+    mov rdi, rbx
+    mov rsi, rsp
+    lea rdx, [rsp + 16]
+    call aes128_ecb_block
+
+    mov rax, [rsp + 16]
+    mov [r13 + 0], rax
+    mov eax, [rsp + 24]
+    mov [r13 + 8], eax
+
+    add rsp, 32
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; Internal: rtc_dtls_derive_srtp_keys(rdi=peer, rsi=th_sfin32)
+; RFC 8446 Section 7.5 + RFC 5764 + RFC 7714 Section 14.2 ("EXTRACTOR-dtls_srtp", 56B).
+rtc_dtls_derive_srtp_keys:
+    push rbx
+    push r12
+    push r13
+    sub rsp, 128                ; [0..31] exp_master, [32..63] derived_srtp, [64..119] km56
+    mov rbx, rdi
+    mov r12, rsi                ; th_sfin32
+
+    mov rdi, rbx
+    call rtc_get_vid
+    mov r13, rax                ; vid
+
+    ; 1. exp_master = HKDF-Expand-Label(master_secret, "exp master", th_sfin32, 32)
+    lea rdi, [rbx + RTC_MASTER_SECRET]
+    lea rsi, [rel rtc_lbl_exp_master]
+    mov edx, 10
+    mov rcx, r12
+    mov r8d, 32
+    mov r9, rsp
+    sub rsp, 16
+    mov qword [rsp], 32
+    call hkdf_expand_label
+    add rsp, 16
+
+    ; 2. derived_srtp = HKDF-Expand-Label(exp_master, "EXTRACTOR-dtls_srtp", SHA256(""), 32)
+    mov rdi, rsp
+    lea rsi, [rel rtc_lbl_dtls_srtp]
+    mov edx, 19
+    lea rcx, [rel rtc_sha256_empty]
+    mov r8d, 32
+    lea r9, [rsp + 32]
+    sub rsp, 16
+    mov qword [rsp], 32
+    call hkdf_expand_label
+    add rsp, 16
+
+    ; 3. km[56] = HKDF-Expand-Label(derived_srtp, "exporter", SHA256(""), 56)
+    ;    km[0..15]=c_mkey, km[16..31]=s_mkey, km[32..43]=c_msalt, km[44..55]=s_msalt
+    lea rdi, [rsp + 32]
+    lea rsi, [rel rtc_lbl_exporter]
+    mov edx, 8
+    lea rcx, [rel rtc_sha256_empty]
+    mov r8d, 32
+    lea r9, [rsp + 64]
+    sub rsp, 16
+    mov qword [rsp], 56
+    call hkdf_expand_label
+    add rsp, 16
+
+    ; 4. Derive client & server SRTP AES-128-GCM session keys & salts
+    lea rdi, [rsp + 64]         ; client master key
+    lea rsi, [rsp + 96]         ; client master salt
+    lea rdx, [r13 + VID_C_SRTP_KEY]
+    lea rcx, [r13 + VID_C_SRTP_SALT]
+    call rtc_srtp_kdf
+
+    lea rdi, [rsp + 80]         ; server master key
+    lea rsi, [rsp + 108]        ; server master salt
+    lea rdx, [r13 + VID_S_SRTP_KEY]
+    lea rcx, [r13 + VID_S_SRTP_SALT]
+    call rtc_srtp_kdf
+
+    mov dword [r13 + VID_SRTP_ACTIVE], 1
+
+    add rsp, 128
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; Internal: rtc_srtp_build_iv(rdi=iv12_out, rsi=salt12, edx=ssrc_be, ecx=roc_host, r8d=seq_be16)
+; RFC 7714 Section 8.1: IV = (0x0000 || SSRC_BE || ROC_BE || SEQ_BE) XOR salt12
+rtc_srtp_build_iv:
+    mov rax, [rsi + 0]
+    mov [rdi + 0], rax
+    mov eax, [rsi + 8]
+    mov [rdi + 8], eax
+    xor [rdi + 2], edx          ; bytes 2..5 = SSRC (BE)
+    mov eax, ecx
+    bswap eax
+    xor [rdi + 6], eax          ; bytes 6..9 = ROC (BE)
+    xor [rdi + 10], r8w         ; bytes 10..11 = SEQ (BE)
+    ret
+
+; Internal: rtc_handle_srtp(rdi=peer, rsi=pkt, edx=pkt_len)
+; Decrypts & authenticates RFC 7714 SRTP AES-128-GCM packet (fail-closed!),
+; parses RFC 7741 VP8 payload descriptor, and reassembles complete VP8 frames.
+rtc_handle_srtp:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 2456               ; [0..11] iv12, [16] hdr_len(d), [20] seq_host(d), [24] ts_host(d)
+                                ; [28] marker(d), [32] pkt_roc(d), [36] pt_len(d), [48..2447] pt_buf
+                                ; 6 pushes+ret=56, +2456=2512 (16B aligned)
+
+    mov rbx, rdi                ; peer
+    mov r12, rsi                ; pkt
+    mov r13d, edx               ; pkt_len
+
+    mov rdi, rbx
+    call rtc_get_vid
+    mov r14, rax                ; vid
+
+    cmp dword [r14 + VID_SRTP_ACTIVE], 1
+    jne .done
+    ; Minimum: 12B RTP hdr + 1B VP8 desc + 16B GCM tag = 29B
+    cmp r13d, 29
+    jb .auth_fail
+    cmp r13d, RTC_IO_MAX
+    ja .auth_fail
+
+    ; Check RTP v2 and payload type 96 (VP8)
+    movzx eax, byte [r12 + 0]
+    mov ecx, eax
+    shr ecx, 6
+    cmp ecx, 2
+    jne .done
+    movzx ecx, byte [r12 + 1]
+    mov edx, ecx
+    shr edx, 7
+    mov [rsp + 28], edx         ; marker M
+    and ecx, 0x7F
+    cmp ecx, RTC_RTP_PT_VP8
+    jne .done
+
+    ; Compute RTP header length (12 + 4*CC + optional extension)
+    mov ecx, eax
+    and ecx, 0x0F
+    shl ecx, 2
+    add ecx, 12
+    test al, 0x10               ; X extension bit?
+    jz .hdr_ok
+    lea edx, [ecx + 4]
+    cmp edx, r13d
+    ja .auth_fail
+    movzx edx, word [r12 + rcx + 2]
+    rol dx, 8
+    shl edx, 2
+    lea ecx, [ecx + edx + 4]
+.hdr_ok:
+    lea eax, [ecx + 17]         ; hdr_len + >=1B payload + 16B tag
+    cmp eax, r13d
+    ja .auth_fail
+    mov [rsp + 16], ecx         ; hdr_len
+
+    mov eax, r13d
+    sub eax, ecx
+    sub eax, 16
+    mov [rsp + 36], eax         ; pt_len
+
+    ; Extract SEQ (BE & host), TS (host), SSRC (BE)
+    movzx r8d, word [r12 + 2]   ; seq_be16
+    mov eax, r8d
+    rol ax, 8
+    mov [rsp + 20], eax         ; seq_host
+    mov edx, [r12 + 4]
+    bswap edx
+    mov [rsp + 24], edx         ; ts_host
+    mov edx, [r12 + 8]          ; ssrc_be
+
+    ; Determine pkt_roc (handle 16-bit sequence wraparound cleanly)
+    mov ecx, [r14 + VID_RX_ROC]
+    mov ebp, [r14 + VID_RX_MAX_SEQ]
+    cmp ebp, 0
+    jl .roc_ok
+    cmp ebp, 0xF000
+    jb .roc_ok
+    cmp eax, 0x1000
+    jae .roc_ok
+    inc ecx                     ; wrapped seq -> roc + 1
+.roc_ok:
+    mov [rsp + 32], ecx         ; pkt_roc
+
+    ; Select RX SRTP key & salt (client receives server_write; server receives client_write)
+    cmp dword [rbx + RTC_IS_DTLS_CLIENT], 1
+    je .rx_srv_keys
+    lea r15, [r14 + VID_C_SRTP_KEY]
+    lea rsi, [r14 + VID_C_SRTP_SALT]
+    jmp .build_iv
+.rx_srv_keys:
+    lea r15, [r14 + VID_S_SRTP_KEY]
+    lea rsi, [r14 + VID_S_SRTP_SALT]
+.build_iv:
+    mov rdi, rsp                ; iv12_out
+    ; rsi=salt12, edx=ssrc_be, ecx=pkt_roc, r8d=seq_be16
+    call rtc_srtp_build_iv
+
+    ; Decrypt & authenticate with AES-128-GCM (AAD = RTP header)
+    mov ecx, [rsp + 16]         ; hdr_len
+    mov r9d, [rsp + 36]         ; ct_len = pt_len
+    lea r8, [r12 + rcx]         ; ct
+    lea r10, [r8 + r9]          ; tag16_in
+    lea rax, [rsp + 48]         ; pt_out
+    mov rdi, r15                ; rx_key16
+    mov rsi, rsp                ; iv12
+    mov rdx, r12                ; aad = RTP header
+    sub rsp, 16
+    mov [rsp + 0], rax
+    mov [rsp + 8], r10
+    call aes128_gcm_decrypt
+    add rsp, 16
+    test rax, rax
+    js .auth_fail
+
+    ; Authentication succeeded!
+    inc dword [r14 + VID_SRTP_AUTH_OK]
+    inc dword [r14 + VID_RX_PKTS]
+
+    ; Commit ROC & max_seq
+    mov eax, [rsp + 32]
+    cmp eax, [r14 + VID_RX_ROC]
+    jbe .upd_max_seq
+    mov [r14 + VID_RX_ROC], eax
+    mov eax, [rsp + 20]
+    mov [r14 + VID_RX_MAX_SEQ], eax
+    jmp .parse_vp8
+.upd_max_seq:
+    mov eax, [rsp + 20]
+    cmp eax, [r14 + VID_RX_MAX_SEQ]
+    jle .parse_vp8
+    mov [r14 + VID_RX_MAX_SEQ], eax
+
+.parse_vp8:
+    ; Parse RFC 7741 VP8 Payload Descriptor at [rsp + 48], len = [rsp + 36]
+    lea r15, [rsp + 48]
+    mov r13d, [rsp + 36]        ; pt_len
+    movzx eax, byte [r15 + 0]   ; desc0
+    mov ecx, eax
+    shr ecx, 4
+    and ecx, 1                  ; s_bit = start of VP8 partition 0
+    mov edx, 1                  ; desc_len = 1
+    test al, 0x80               ; X extension bit?
+    jz .vp8_desc_ok
+    cmp edx, r13d
+    jae .done
+    movzx r8d, byte [r15 + 1]   ; ext byte (I, L, T, K)
+    inc edx
+    test r8d, 0x80              ; I (PictureID)
+    jz .chk_l
+    cmp edx, r13d
+    jae .done
+    test byte [r15 + rdx], 0x80 ; M (15-bit PictureID)
+    jz .pid_7
+    add edx, 2
+    jmp .chk_l
+.pid_7:
+    inc edx
+.chk_l:
+    test r8d, 0x40              ; L (TL0PICIDX)
+    jz .chk_tk
+    inc edx
+.chk_tk:
+    test r8d, 0x30              ; T or K
+    jz .vp8_desc_ok
+    inc edx
+.vp8_desc_ok:
+    cmp edx, r13d
+    jae .done
+    sub r13d, edx               ; r13d = vp8_payload_len
+    add r15, rdx                ; r15 = vp8_payload_ptr
+
+    ; Reassemble VP8 frame into g_rtc_vid_asm[peer_id]
+    mov eax, [rbx + RTC_PEER_ID]
+    shl rax, RTC_VID_BUF_SHIFT
+    lea rbp, [rel g_rtc_vid_asm]
+    add rbp, rax                ; asm_buf
+
+    test ecx, ecx
+    jz .asm_cont
+    ; S=1: start of new VP8 frame
+    mov dword [r14 + VID_ASM_ACTIVE], 1
+    mov dword [r14 + VID_ASM_LEN], 0
+    mov eax, [rsp + 24]
+    mov [r14 + VID_ASM_TS], eax
+    mov eax, [rsp + 20]
+    mov [r14 + VID_ASM_LAST_SEQ], eax
+    jmp .asm_copy
+
+.asm_cont:
+    cmp dword [r14 + VID_ASM_ACTIVE], 1
+    jne .done
+    mov eax, [rsp + 24]
+    cmp eax, [r14 + VID_ASM_TS]
+    jne .asm_abort
+    mov eax, [r14 + VID_ASM_LAST_SEQ]
+    inc eax
+    and eax, 0xFFFF
+    cmp eax, [rsp + 20]
+    jne .asm_abort
+    mov [r14 + VID_ASM_LAST_SEQ], eax
+
+.asm_copy:
+    mov eax, [r14 + VID_ASM_LEN]
+    lea ecx, [eax + r13d]
+    cmp ecx, RTC_VID_FRAME_MAX
+    ja .asm_abort
+    lea rdi, [rbp + rax]
+    mov rsi, r15
+    mov edx, r13d
+    push rcx
+    call mem_copy
+    pop rcx
+    mov [r14 + VID_ASM_LEN], ecx
+
+    ; Final RTP packet of frame (Marker M=1)?
+    cmp dword [rsp + 28], 1
+    jne .done
+
+    ; Publish complete frame to g_rtc_vid_rdy[peer_id]
+    mov eax, [rbx + RTC_PEER_ID]
+    shl rax, RTC_VID_BUF_SHIFT
+    lea rdi, [rel g_rtc_vid_rdy]
+    add rdi, rax
+    mov rsi, rbp
+    mov edx, ecx
+    push rcx
+    call mem_copy
+    pop rcx
+    mov [r14 + VID_READY_LEN], ecx
+    mov [r14 + VID_LAST_VP8_BYTES], ecx
+    mov dword [r14 + VID_HAS_READY], 1
+    mov dword [r14 + VID_ASM_ACTIVE], 0
+    jmp .done
+
+.asm_abort:
+    mov dword [r14 + VID_ASM_ACTIVE], 0
+    jmp .done
+
+.auth_fail:
+    inc dword [r14 + VID_SRTP_AUTH_FAIL]
+    mov dword [r14 + VID_LAST_AUTH_ERR], 1
+
+.done:
+    add rsp, 2456
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+; ============================================================================
+; PUBLIC VIDEO / SRTP API EXPORTS
+; ============================================================================
+
+; ----------------------------------------------------------------------------
+; webrtc_enable_video(edi=peer_id, esi=w, edx=h) -> eax (0 ok, -1 err)
+; ----------------------------------------------------------------------------
+webrtc_enable_video:
+    push rbx
+    push r12
+    push r13
+    sub rsp, 16
+    mov r12d, esi               ; w
+    mov r13d, edx               ; h
+    call rtc_get_peer
+    test rax, rax
+    jz .fail
+    mov rbx, rax
+    cmp r12d, 1
+    jl .fail
+    cmp r13d, 1
+    jl .fail
+    cmp r12d, 4096
+    jg .fail
+    cmp r13d, 4096
+    jg .fail
+
+    mov dword [rbx + RTC_VIDEO_EN], 1
+    mov rdi, rbx
+    call rtc_get_vid
+    mov rdi, rax
+    mov dword [rdi + VID_ENABLED], 1
+    mov [rdi + VID_WIDTH], r12d
+    mov [rdi + VID_HEIGHT], r13d
+
+    ; Initialize random SSRC, starting SEQ=1, TS=90000
+    cmp dword [rdi + VID_TX_SSRC], 0
+    jne .ssrc_ok
+    push rdi
+    lea rdi, [rdi + VID_TX_SSRC]
+    mov esi, 4
+    xor edx, edx
+    call sys_getrandom
+    pop rdi
+    or  dword [rdi + VID_TX_SSRC], 1
+    mov dword [rdi + VID_TX_SEQ], 1
+    mov dword [rdi + VID_TX_TS], 90000
+.ssrc_ok:
+    xor eax, eax
+    jmp .ret
+.fail:
+    mov eax, -1
+.ret:
+    add rsp, 16
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; webrtc_send_video_frame(edi=peer_id, rsi=bgra_pixels, edx=w, ecx=h) -> eax (bytes sent > 0, or <= 0 err)
+; Encodes BGRA frame via vp8_encode_keyframe, chunks into RFC 7741 VP8/RTP packets,
+; encrypts & authenticates each packet with RFC 7714 SRTP AES-128-GCM, and sends via UDP.
+; ----------------------------------------------------------------------------
+webrtc_send_video_frame:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 1256               ; [0..11] iv12, [16] vp8_len(d), [20] offset(d), [24] total_sent(d)
+                                ; [28] chunk_len(d), [32] w(d), [36] h(d), [48..1247] pt_buf (1200B)
+                                ; 6 pushes+ret=56, +1256=1312 (16B aligned)
+
+    mov r12, rsi                ; bgra_pixels
+    mov [rsp + 32], edx         ; w
+    mov [rsp + 36], ecx         ; h
+    call rtc_get_peer
+    test rax, rax
+    jz .fail
+    mov rbx, rax                ; peer
+
+    test r12, r12
+    jz .fail
+    cmp dword [rbx + RTC_STATE], RTC_ST_CLOSED
+    je .fail
+
+    mov rdi, rbx
+    call rtc_get_vid
+    mov r13, rax                ; vid
+    cmp dword [r13 + VID_SRTP_ACTIVE], 1
+    jne .fail
+
+    ; Ensure TX SSRC is initialized even if caller didn't explicitly call webrtc_enable_video
+    cmp dword [r13 + VID_TX_SSRC], 0
+    jne .enc_frame
+    lea rdi, [r13 + VID_TX_SSRC]
+    mov esi, 4
+    xor edx, edx
+    call sys_getrandom
+    or  dword [r13 + VID_TX_SSRC], 1
+    mov dword [r13 + VID_TX_SEQ], 1
+    mov dword [r13 + VID_TX_TS], 90000
+
+.enc_frame:
+    ; 1. Encode BGRA frame into RFC 6386 VP8 keyframe in g_rtc_vid_tx
+    mov rdi, r12
+    mov esi, [rsp + 32]
+    mov edx, [rsp + 36]
+    lea rcx, [rel g_rtc_vid_tx]
+    mov r8d, RTC_VID_FRAME_MAX
+    call vp8_encode_keyframe
+    test rax, rax
+    jle .fail
+    mov [rsp + 16], eax         ; vp8_len
+    mov [r13 + VID_LAST_VP8_BYTES], eax
+
+    ; Advance 90 kHz timestamp by 3000 ticks (30 fps)
+    add dword [r13 + VID_TX_TS], 3000
+    mov dword [rsp + 20], 0     ; offset = 0
+    mov dword [rsp + 24], 0     ; total_sent = 0
+
+    ; Select TX SRTP key (r14) & salt (r15)
+    cmp dword [rbx + RTC_IS_DTLS_CLIENT], 1
+    je .tx_cli_keys
+    lea r14, [r13 + VID_S_SRTP_KEY]
+    lea r15, [r13 + VID_S_SRTP_SALT]
+    jmp .pkt_loop
+.tx_cli_keys:
+    lea r14, [r13 + VID_C_SRTP_KEY]
+    lea r15, [r13 + VID_C_SRTP_SALT]
+
+.pkt_loop:
+    mov eax, [rsp + 16]         ; vp8_len
+    sub eax, [rsp + 20]         ; rem
+    jle .sent_all
+    mov ecx, RTC_RTP_MTU_CHUNK
+    cmp eax, ecx
+    jbe .chunk_ok
+    mov eax, ecx
+.chunk_ok:
+    mov [rsp + 28], eax         ; chunk_len
+
+    ; Build 12-byte RTP header in RTC_TX_BUF (rbp)
+    lea rbp, [rbx + RTC_TX_BUF]
+    mov byte [rbp + 0], 0x80    ; V=2, P=0, X=0, CC=0
+    mov dl, RTC_RTP_PT_VP8      ; PT=96 (VP8)
+    mov ecx, [rsp + 20]
+    add ecx, eax
+    cmp ecx, [rsp + 16]         ; final packet of frame?
+    jb .not_last
+    or  dl, 0x80                ; RTP Marker M=1
+.not_last:
+    mov [rbp + 1], dl
+
+    mov eax, [r13 + VID_TX_SEQ]
+    mov ecx, eax
+    rol cx, 8
+    mov [rbp + 2], cx           ; SEQ (BE)
+
+    mov eax, [r13 + VID_TX_TS]
+    bswap eax
+    mov [rbp + 4], eax          ; TS (BE)
+
+    mov eax, [r13 + VID_TX_SSRC]
+    bswap eax
+    mov [rbp + 8], eax          ; SSRC (BE)
+
+    ; Build plaintext [1B RFC 7741 VP8 descriptor][chunk_bytes] at [rsp + 48]
+    mov byte [rsp + 48], 0x00   ; continuation packet (S=0, PID=0)
+    cmp dword [rsp + 20], 0
+    jne .desc_ok
+    mov byte [rsp + 48], 0x10   ; start of VP8 partition 0 (S=1, PID=0)
+.desc_ok:
+    lea rdi, [rsp + 49]
+    lea rsi, [rel g_rtc_vid_tx]
+    mov eax, [rsp + 20]
+    add rsi, rax
+    mov edx, [rsp + 28]
+    call mem_copy
+
+    ; Build 12-byte RFC 7714 SRTP IV
+    mov rdi, rsp                ; iv12_out
+    mov rsi, r15                ; tx_salt12
+    mov edx, [rbp + 8]          ; ssrc_be
+    mov ecx, [r13 + VID_TX_ROC] ; tx_roc
+    movzx r8d, word [rbp + 2]   ; seq_be16
+    call rtc_srtp_build_iv
+
+    ; AES-128-GCM encrypt payload with 12B RTP header as AAD
+    mov r9d, [rsp + 28]
+    inc r9d                     ; pt_len = 1 + chunk_len
+    lea rax, [rbp + 12]         ; ct_out
+    lea r10, [rbp + 12 + r9]    ; tag16_out
+    mov rdi, r14                ; tx_key16
+    mov rsi, rsp                ; iv12
+    mov rdx, rbp                ; aad = 12B RTP header
+    mov ecx, 12
+    lea r8, [rsp + 48]          ; pt
+    sub rsp, 16
+    mov [rsp + 0], rax
+    mov [rsp + 8], r10
+    call aes128_gcm_encrypt
+    add rsp, 16
+
+    ; Send wire SRTP packet: 12 + (1 + chunk_len) + 16 bytes
+    mov edx, [rsp + 28]
+    add edx, 29
+    push rdx
+    mov edi, [rbx + RTC_FD]
+    mov rsi, rbp
+    xor ecx, ecx
+    lea r8, [rbx + RTC_REMOTE_SA]
+    mov r9d, 16
+    call sys_sendto
+    pop rdx
+    test rax, rax
+    js .fail
+
+    add [rsp + 24], edx         ; total_sent += wire_len
+    inc dword [r13 + VID_TX_PKTS]
+
+    ; Increment 16-bit RTP sequence number (and ROC on wrap)
+    mov eax, [r13 + VID_TX_SEQ]
+    inc eax
+    and eax, 0xFFFF
+    mov [r13 + VID_TX_SEQ], eax
+    jnz .no_roc_wrap
+    inc dword [r13 + VID_TX_ROC]
+.no_roc_wrap:
+    mov eax, [rsp + 28]
+    add [rsp + 20], eax
+    jmp .pkt_loop
+
+.sent_all:
+    inc dword [r13 + VID_TX_FRAMES]
+    mov eax, [rsp + 24]
+    jmp .ret
+
+.fail:
+    mov eax, -1
+.ret:
+    add rsp, 1256
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; webrtc_recv_video_frame(edi=peer_id, rsi=out_img_asset_ptr) -> eax
+; Returns: 1 if complete new frame decrypted & decoded into out_img_asset_ptr,
+;          0 if no complete frame yet, -1 on SRTP auth failure / error.
+; ----------------------------------------------------------------------------
+webrtc_recv_video_frame:
+    push rbx
+    push r12
+    push r13
+    mov r12, rsi                ; out_img_asset_ptr
+    call rtc_get_peer
+    test rax, rax
+    jz .fail
+    mov rbx, rax
+
+    test r12, r12
+    jz .fail
+    cmp dword [rbx + RTC_STATE], RTC_ST_CLOSED
+    je .fail
+
+    mov rdi, rbx
+    call rtc_get_vid
+    mov r13, rax                ; vid
+    cmp dword [r13 + VID_SRTP_ACTIVE], 1
+    jne .fail
+
+    ; Drain UDP packets if no completed frame is buffered yet
+    cmp dword [r13 + VID_HAS_READY], 0
+    jne .have_frame
+    mov rdi, rbx
+    call rtc_process_udp_rx
+    test eax, eax
+    js .fail
+
+    ; Fail-closed on SRTP authentication failure!
+    cmp dword [r13 + VID_LAST_AUTH_ERR], 0
+    je .chk_ready
+    mov dword [r13 + VID_LAST_AUTH_ERR], 0
+    jmp .fail
+
+.chk_ready:
+    cmp dword [r13 + VID_HAS_READY], 0
+    je .none_yet
+
+.have_frame:
+    mov dword [r13 + VID_HAS_READY], 0
+    mov eax, [rbx + RTC_PEER_ID]
+    shl rax, RTC_VID_BUF_SHIFT
+    lea rdi, [rel g_rtc_vid_rdy]
+    add rdi, rax
+    mov esi, [r13 + VID_READY_LEN]
+    mov rdx, r12
+    call vp8_decode_frame
+    test rax, rax
+    js .fail
+
+    inc dword [r13 + VID_RX_FRAMES]
+    mov eax, 1
+    jmp .ret
+
+.none_yet:
+    xor eax, eax
+    jmp .ret
+
+.fail:
+    mov eax, -1
+.ret:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; webrtc_get_srtp_stats(edi=peer_id, rsi=out_stats_32b) -> eax (0 ok, -1 err)
+; [0]=tx_frames, [4]=rx_frames, [8]=tx_pkts, [12]=rx_pkts,
+; [16]=srtp_auth_ok, [20]=srtp_auth_fail, [24]=last_vp8_bytes, [28]=srtp_active
+; ----------------------------------------------------------------------------
+webrtc_get_srtp_stats:
+    test rsi, rsi
+    jz .fail
+    push rsi
+    call rtc_get_peer
+    pop rsi
+    test rax, rax
+    jz .fail
+    mov ecx, [rax + RTC_PEER_ID]
+    shl rcx, RTC_VID_SHIFT
+    lea rdx, [rel g_rtc_vid]
+    add rdx, rcx
+
+    mov eax, [rdx + VID_TX_FRAMES]
+    mov [rsi + 0], eax
+    mov eax, [rdx + VID_RX_FRAMES]
+    mov [rsi + 4], eax
+    mov eax, [rdx + VID_TX_PKTS]
+    mov [rsi + 8], eax
+    mov eax, [rdx + VID_RX_PKTS]
+    mov [rsi + 12], eax
+    mov eax, [rdx + VID_SRTP_AUTH_OK]
+    mov [rsi + 16], eax
+    mov eax, [rdx + VID_SRTP_AUTH_FAIL]
+    mov [rsi + 20], eax
+    mov eax, [rdx + VID_LAST_VP8_BYTES]
+    mov [rsi + 24], eax
+    mov eax, [rdx + VID_SRTP_ACTIVE]
+    mov [rsi + 28], eax
+    xor eax, eax
+    ret
+.fail:
+    mov eax, -1
     ret

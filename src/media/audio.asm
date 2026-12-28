@@ -347,7 +347,7 @@ _audio_render_range:
     movaps xmm0, xmm8
     call _audio_eval_wave4
     mulps xmm0, xmm10
-    movaps [rsp + 32], xmm0
+    movups [rsp + 32], xmm0
     xor edx, edx
 .ot_lp:
     movss xmm0, [rsi + rdx * 4]

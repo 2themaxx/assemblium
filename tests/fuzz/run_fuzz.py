@@ -32,6 +32,13 @@ TARGETS = [
     ("svg", 8000),
     ("bidi", 5000),
     ("vp8_webp_webm", 8000),
+    ("mp4", 5000),
+    ("h264", 5000),
+    ("audio_dec", 5000),
+    ("wgsl_jit", 5000),
+    ("extensions_mv3", 5000),
+    ("vp8_enc", 4000),
+    ("pdf_view", 5000),
     ("ttf", 6000),
     ("woff_woff2", 6000),
     ("brotli", 8000),
@@ -143,6 +150,22 @@ extern void*   wasm_instantiate(const uint8_t* bytes, size_t len);
 extern int64_t wasm_call_export(void* inst, const char* name, size_t nlen, const int64_t* args, size_t argc, int64_t* out_ret);
 extern void    wasm_free(void* inst);
 extern void    wasm_jit_set_enabled(int flag);
+
+extern int64_t mp4_decode(const uint8_t* data, size_t len, void* img_asset, int slot_idx);
+extern void    mp4_reset_videos(void);
+extern int64_t h264_decode_annexb(const uint8_t* data, size_t len, void* img_asset);
+extern void    h264_reset(void);
+extern int64_t audio_dec_wav(const uint8_t* data, int32_t len, void* out_pcm, int32_t max_frames, uint32_t* out_rate, uint32_t* out_ch);
+extern int64_t audio_dec_mp4_chunk(uint32_t fourcc, const uint8_t* ptr, int32_t len, void* out_pcm, int32_t max_frames);
+extern int32_t webgpu_create_shader(const uint8_t* wgsl, int32_t len, const char* name, int32_t nlen);
+extern void    webgpu_reset(void);
+extern void    ext_init(void);
+extern int64_t ext_load_dir(const char* dir);
+extern int32_t ext_check_request(const uint8_t* url, int32_t ulen, int32_t rtype, uint8_t* redir, int32_t rcap);
+extern int64_t vp8_encode_keyframe(const uint8_t* bgra, int32_t w, int32_t h, uint8_t* out, size_t cap);
+extern int32_t pdf_view_load(const uint8_t* data, size_t len, const char* title, int32_t tlen);
+extern int32_t pdf_view_render_page(void* fb, int32_t vp_y0, int32_t vp_h, int32_t scroll_y);
+extern void    pdf_view_close(void);
 
 /* Mirror key ABI structs */
 typedef struct {
@@ -534,6 +557,10 @@ static int run_target_worker(const char* target, uint32_t count, uint32_t start_
     if (strcmp(target, "wasm_jit") == 0) {
         wasm_jit_set_enabled(1);
     }
+    if (strcmp(target, "extensions_mv3") == 0) {
+        ext_init();
+        ext_load_dir("demo/extensions/assemblium-adblock");
+    }
 
     static const char* CSS_FIXTURE_HTML =
         "<html><head><style>body{color:#111}</style></head>"
@@ -744,6 +771,44 @@ static int run_target_worker(const char* target, uint32_t count, uint32_t start_
                 wasm_call_export(inst, "add", 3, args, 2, &ret);
                 wasm_free(inst);
             }
+        } else if (strcmp(target, "mp4") == 0) {
+            ImageAsset img; memset(&img, 0, sizeof(img));
+            mp4_decode(ptr, len, &img, 0);
+            free_img(&img);
+            mp4_reset_videos();
+        } else if (strcmp(target, "h264") == 0) {
+            ImageAsset img; memset(&img, 0, sizeof(img));
+            h264_decode_annexb(ptr, len, &img);
+            free_img(&img);
+            h264_reset();
+        } else if (strcmp(target, "audio_dec") == 0) {
+            int16_t pcm[2048];
+            uint32_t rate = 0, ch = 0;
+            if ((i & 1) == 0) {
+                audio_dec_wav(ptr, (int32_t)(len > 65535 ? 65535 : len), pcm, 1024, &rate, &ch);
+            } else {
+                static const uint32_t fccs[4] = { 0x74776f73u, 0x736f7774u, 0x77616c75u, 0x6134706du };
+                audio_dec_mp4_chunk(fccs[i & 3], ptr, (int32_t)(len > 8192 ? 8192 : len), pcm, 1024);
+            }
+        } else if (strcmp(target, "wgsl_jit") == 0) {
+            webgpu_create_shader(ptr, (int32_t)(len > 8192 ? 8192 : len), "fuzz", 4);
+            if ((i & 7) == 7) webgpu_reset();
+        } else if (strcmp(target, "extensions_mv3") == 0) {
+            uint8_t redir[1024];
+            ext_check_request(ptr, (int32_t)(len > 1024 ? 1024 : len), (int32_t)(i % 6), redir, 1024);
+        } else if (strcmp(target, "vp8_enc") == 0) {
+            int32_t w = (i & 1) ? 32 : 16;
+            int32_t h2 = (i & 2) ? 32 : 16;
+            size_t need = (size_t)w * (size_t)h2 * 4;
+            uint8_t bgra[32 * 32 * 4];
+            memset(bgra, 0x80, need);
+            if (len) memcpy(bgra, ptr, len > need ? need : len);
+            vp8_encode_keyframe(bgra, w, h2, out_gb.base + out_gb.data_cap - 16384, 16384);
+        } else if (strcmp(target, "pdf_view") == 0) {
+            if (pdf_view_load(ptr, len, "fuzz.pdf", 8) == 0) {
+                pdf_view_render_page(&fb, 0, 64, 0);
+            }
+            pdf_view_close();
         }
 
         disarm_timer();

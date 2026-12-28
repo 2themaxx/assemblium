@@ -200,6 +200,7 @@
 %define TAG_PICTURE             54
 %define TAG_SOURCE              55
 %define TAG_UNKNOWN             56
+%define TAG_AUDIO               57
 
 ; CSS Display & Alignment
 %define DISPLAY_NONE            0
@@ -509,6 +510,15 @@
 %define HKIND_CHROME_TAB        8
 %define HKIND_CHROME_TAB_CLOSE  9
 %define HKIND_CHROME_TAB_NEW    10
+%define HKIND_CHROME_EXT        11
+%define HKIND_CHROME_PICKER     12
+%define HKIND_VIDEO_PLAY        13
+%define HKIND_VIDEO_SEEK        14
+%define HKIND_VIDEO_MUTE        15
+%define HKIND_PDF_PREV          16
+%define HKIND_PDF_NEXT          17
+%define HKIND_PDF_ZOUT          18
+%define HKIND_PDF_ZIN           19
 
 ; LITEM_FLAGS bits
 %define LFLAG_BOLD              0x01
@@ -612,6 +622,7 @@
 %define DTAB_CONSOLE            2
 %define DTAB_JIT                3
 %define DTAB_SYS                4
+%define DTAB_PERF               5
 
 ; ============================================================================
 ; Canvas 2D Struct (64 bytes, managed by src/render/canvas.asm)
@@ -642,6 +653,7 @@
 
 %define JITKIND_JS              0
 %define JITKIND_WASM            1
+%define JITKIND_WGSL            2
 
 ; ============================================================================
 ; CDP Server State Struct (64 bytes)
@@ -723,13 +735,41 @@
 %define BS_LANDLOCK_ACTIVE      3988    ; dword (1 if Landlock LSM active)
 %define BS_DISPLAY_BACKEND      3992    ; dword (0=X11, 1=Wayland)
 %define BS_MEMFD_BYTES          4000    ; qword (zero-copy memfd shared framebuffer bytes)
-; Phase 6 (v0.6.0) Extensions (4008..4095)
+; Phase 6 (v0.6.0) Extensions (4008..4039)
 %define BS_USED_BR              4008    ; dword (1 if last load used Brotli br)
 %define BS_FROM_CACHE           4012    ; dword (1 if served from disk cache / SW)
 %define BS_ALSA_ACTIVE          4016    ; dword (1 if raw Linux ALSA PCM active)
 %define BS_DATA_DIR_PTR         4024    ; qword (--data-dir path)
 %define BS_WAD_PATH_PTR         4032    ; qword (--wad path for DOOM1.WAD / freedoom1.wad)
-%define BS_SIZE                 4096
+; Phase 8 (v0.8.0) Extensions (4040..4607)
+%define BS_EXT_LOADED           4040    ; dword (count of loaded MV3 extensions)
+%define BS_EXT_BLOCKED          4044    ; dword (count of MV3 DNR blocked requests)
+%define BS_PICKER_ACTIVE        4048    ; dword (1 if Ctrl+Shift+C box-model picker active)
+%define BS_PICKER_NODE          4052    ; dword (hovered node index, -1 if none)
+%define BS_SELECTED_NODE        4056    ; dword (selected node index in Elements/Styles, -1 if none)
+%define BS_STYLE_EDIT_FOCUSED   4060    ; dword (1 if live CSS editor focused)
+%define BS_STYLE_EDIT_LEN       4064    ; dword
+%define BS_PDF_MODE             4068    ; dword (1 if native PDF viewer active in current tab)
+; Per-stage Perf Flamegraph timings (microseconds, 10 dwords: 4072..4111)
+%define BS_PERF_DNS_US          4072    ; dword
+%define BS_PERF_TLS_US          4076    ; dword
+%define BS_PERF_HTTP_US         4080    ; dword
+%define BS_PERF_DECOMP_US       4084    ; dword
+%define BS_PERF_HTML_US         4088    ; dword
+%define BS_PERF_CSS_US          4092    ; dword
+%define BS_PERF_LAYOUT_US       4096    ; dword
+%define BS_PERF_JS_US           4100    ; dword
+%define BS_PERF_JIT_US          4104    ; dword
+%define BS_PERF_PAINT_US        4108    ; dword
+; Interactive JS/WASM Debugger state (4112..4127)
+%define BS_DBG_PAUSED           4112    ; dword
+%define BS_DBG_LINE             4116    ; dword
+%define BS_DBG_BP_LINE          4120    ; dword
+%define BS_DBG_STEP_COUNT       4124    ; dword
+%define BS_STYLE_EDIT_BUF       4128    ; 256 bytes: live CSS declaration edit line (4128..4383)
+%define BS_MOUSE_X              4384    ; dword (last mouse X in window coords)
+%define BS_MOUSE_Y              4388    ; dword (last mouse Y in window coords)
+%define BS_SIZE                 4608
 
 ; Per-Tab Snapshot Struct (stored in main.asm, 1536 bytes per tab)
 %define TAB_ACTIVE              0       ; dword (1 if slot used)

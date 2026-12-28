@@ -56,6 +56,7 @@ extern vm_enqueue_mt, vm_drain_microtasks
 extern js_call_fn, js_call_val, vm_get_fn_obj, vm_get_node_expando
 extern json_parse_str, json_stringify_val, vm_notify_mutation, map_js_style_prop
 extern vm_exec_arr, vm_exec_str
+extern vm_exec_map_method, vm_exec_set_method, vm_exec_regexp_method, vm_exec_promise_ns
 
 ; Phase 6 Subsystem Externs (sw.asm, storage.asm, webrtc.asm)
 extern sw_register, sw_has_worker, sw_cache_put, sw_cache_match
@@ -63,6 +64,14 @@ extern storage_idb_open, storage_idb_put, storage_idb_get, storage_idb_delete, s
 extern webrtc_create_peer, webrtc_create_offer, webrtc_create_answer
 extern webrtc_set_remote_desc, webrtc_create_channel
 extern webrtc_connect_step, webrtc_send, webrtc_recv, webrtc_get_state, webrtc_close
+
+; Phase 8 (v0.8.0) Subsystem Externs (webgpu.asm, extensions.asm, mp4.asm)
+extern webgpu_has_avx2, webgpu_request_adapter, webgpu_request_device
+extern webgpu_create_shader, webgpu_create_pipeline
+extern webgpu_create_buffer, webgpu_write_buffer
+extern webgpu_dispatch, webgpu_present_canvas
+extern ext_storage_set, ext_storage_get, ext_get_blocked_count, ext_get_loaded_count
+extern mp4_video_control, mp4_video_get_state
 
 ; ============================================================================
 ; Shared VM Constants (must stay synchronized with src/js/vm.asm)
@@ -104,6 +113,7 @@ extern webrtc_connect_step, webrtc_send, webrtc_recv, webrtc_get_state, webrtc_c
 %define OBJ_PROMISE_CTOR    21
 %define OBJ_MAP_CTOR        22
 %define OBJ_SET_CTOR        23
+%define OBJ_REGEXP_CTOR     27
 %define OBJ_OBJECT_NS       34
 %define OBJ_ARRAY_NS        35
 %define OBJ_SYMBOL_CTOR     36
@@ -160,6 +170,12 @@ extern webrtc_connect_step, webrtc_send, webrtc_recv, webrtc_get_state, webrtc_c
 %define OBJ_TEXTDEC_CTOR    87
 %define OBJ_DOCFRAG_CTOR    88
 %define OBJ_SHADOW_CTOR     89
+%define OBJ_NAVIGATOR_GPU   91
+%define OBJ_CHROME_NS       92
+%define OBJ_CHROME_STORAGE  93
+%define OBJ_CHROME_LOCAL    94
+%define OBJ_CHROME_DNR      95
+%define OBJ_CHROME_RUNTIME  96
 %define OBJ_URL_CTOR        28      ; matches src/js/vm.asm!
 %define OBJ_FORMDATA_CTOR   30      ; matches src/js/vm.asm!
 
@@ -207,6 +223,52 @@ extern webrtc_connect_step, webrtc_send, webrtc_recv, webrtc_get_state, webrtc_c
 %define NFN_OBJ_GETPROTO    41
 %define NFN_OBJ_SETPROTO    42
 %define NFN_DOMPARSER_PARSE 43
+%define NFN_ERR_TOSTRING    44
+%define NFN_MAP_GET         45
+%define NFN_MAP_SET         46
+%define NFN_MAP_HAS         47
+%define NFN_MAP_DELETE      48
+%define NFN_MAP_CLEAR       49
+%define NFN_SET_ADD         50
+%define NFN_SET_HAS         51
+%define NFN_SET_DELETE      52
+%define NFN_SET_CLEAR       53
+%define NFN_REGEXP_EXEC     54
+%define NFN_REGEXP_TEST     55
+%define NFN_PROM_RESOLVE    56
+%define NFN_PROM_REJECT     57
+%define NFN_SYM_FOR         58
+%define NFN_SYM_KEYFOR      59
+%define NFN_JSON_PARSE      60
+%define NFN_JSON_STRINGIFY  61
+%define NFN_WGPU_REQ_DEV    62
+%define NFN_WGPU_SHADER     63
+%define NFN_WGPU_RPIPE      64
+%define NFN_WGPU_CPIPE      65
+%define NFN_WGPU_BUF        66
+%define NFN_WGPU_ENC        67
+%define NFN_WGPU_WRITE_BUF  68
+%define NFN_WGPU_SUBMIT     69
+%define NFN_WGPU_CTX_CFG    70
+%define NFN_WGPU_CTX_TEX    71
+%define NFN_WGPU_TEX_VIEW   72
+%define NFN_WGPU_BEGIN_RP   73
+%define NFN_WGPU_BEGIN_CP   74
+%define NFN_WGPU_FINISH     75
+%define NFN_WGPU_PASS_PIPE  76
+%define NFN_WGPU_RP_DRAW    77
+%define NFN_WGPU_CP_DISP    78
+%define NFN_WGPU_NOOP       79
+
+; WebGPU recorded command slot (32 bytes, 16 slots in .bss)
+%define WGCMD_KIND          0       ; dword: 0=none, 1=render, 2=compute
+%define WGCMD_PIPE          4       ; dword
+%define WGCMD_CANVAS        8       ; dword
+%define WGCMD_WX            12      ; dword
+%define WGCMD_WY            16      ; dword
+%define WGCMD_WZ            20      ; dword
+%define WGCMD_DRAWN         24      ; dword
+%define WGCMD_SIZE          32
 
 ; Well-known Symbol IDs (1..4 reserved at VM init)
 %define SYM_ITERATOR        1
@@ -247,6 +309,7 @@ extern webrtc_connect_step, webrtc_send, webrtc_recv, webrtc_get_state, webrtc_c
 %define OBJF_MAP            0x100
 %define OBJF_SET            0x200
 %define OBJF_REGEXP         0x400
+%define OBJF_ARRAYBUF       0x8000
 %define OBJF_ITER           0x40000000
 %define OBJF_PROXY          0x00010000
 %define OBJF_WEAKMAP        0x00020000
@@ -338,6 +401,8 @@ extern webrtc_connect_step, webrtc_send, webrtc_recv, webrtc_get_state, webrtc_c
 %define VM_DOC              0
 %define VM_ERROR            36
 %define VM_FN_COUNT         56
+%define VM_ERR_MSG          168
+%define VM_ERR_LEN          232
 %define VM_RAF_FN           264
 %define VM_THROW_VAL        288
 %define VM_THIS_VAL         312
@@ -381,6 +446,27 @@ es_f64_e:           dq 0x4005BF0A8B145769       ; Math.E
 es_f64_ln2:         dq 0x3FE62E42FEFA39EF       ; Math.LN2
 es_f64_sqrt2:       dq 0x3FF6A09E667F3BCC       ; Math.SQRT2
 es_f64_max_u32:     dq 0x41F0000000000000       ; 2^32
+es_f64_max_val:     dq 0x7FEFFFFFFFFFFFFF       ; Number.MAX_VALUE
+es_f64_min_val:     dq 0x0000000000000001       ; Number.MIN_VALUE
+es_f64_neg_inf:     dq 0xFFF0000000000000       ; -Infinity
+es_f64_epsilon:     dq 0x3CB0000000000000       ; Number.EPSILON
+
+; ES spec .length for NFN_ID 0..61
+es_nfn_len_tbl:
+    db 0 ; 0
+    db 1, 0, 0 ; 1..3: hasOwnProperty, toString, valueOf
+    db 2, 1, 0, 0, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 ; 4..19: Array.prototype.*
+    db 2, 2, 2, 1, 0 ; 20..24: String.prototype.slice/split/replace/indexOf/trim
+    db 1, 2, 1, 0 ; 25..28: Function.prototype.call/apply/bind/toString
+    db 2, 0, 0 ; 29..31: Promise.prototype.then, msg, idb
+    db 2, 1, 2, 2, 3, 1, 0, 0, 1, 1, 2, 2 ; 32..43: Object.*/Array.isArray/now/DOMParser
+    db 0 ; 44: Error.prototype.toString
+    db 1, 2, 1, 1, 0 ; 45..49: Map.prototype.get/set/has/delete/clear
+    db 1, 1, 1, 0 ; 50..53: Set.prototype.add/has/delete/clear
+    db 1, 1 ; 54..55: RegExp.prototype.exec/test
+    db 1, 1 ; 56..57: Promise.resolve/reject
+    db 1, 1 ; 58..59: Symbol.for/keyFor
+    db 2, 3 ; 60..61: JSON.parse/stringify
 
 ; Global built-in names
 s_Symbol:           db "Symbol", 0
@@ -506,7 +592,34 @@ s_MAX_SAFE_INT:     db "MAX_SAFE_INTEGER", 0
 s_MIN_SAFE_INT:     db "MIN_SAFE_INTEGER", 0
 s_NaN:              db "NaN", 0
 s_POS_INF:          db "POSITIVE_INFINITY", 0
+s_NEG_INF:          db "NEGATIVE_INFINITY", 0
+s_MAX_VALUE:        db "MAX_VALUE", 0
+s_MIN_VALUE:        db "MIN_VALUE", 0
+s_EPSILON:          db "EPSILON", 0
 s_Infinity:         db "Infinity", 0
+s_isExtensible:     db "isExtensible", 0
+s_constructor:      db "constructor", 0
+s_exec:             db "exec", 0
+s_test:             db "test", 0
+s_parse:            db "parse", 0
+s_stringify:        db "stringify", 0
+s_Array:            db "Array", 0
+s_Object:           db "Object", 0
+s_Map:              db "Map", 0
+s_Set:              db "Set", 0
+s_Promise:          db "Promise", 0
+s_RegExp:           db "RegExp", 0
+s_tag_math:         db "[object Math]", 0
+s_tag_json:         db "[object JSON]", 0
+s_tag_regexp:       db "[object RegExp]", 0
+s_tag_map:          db "[object Map]", 0
+s_tag_set:          db "[object Set]", 0
+s_colon_sp:         db ": ", 0
+s_prim_key:         db "__prim__", 0
+s_err_not_map:      db "Method Map.prototype called on incompatible receiver", 0
+s_err_not_set:      db "Method Set.prototype called on incompatible receiver", 0
+s_err_null_obj:     db "Cannot convert undefined or null to object", 0
+s_err_not_obj:      db "Receiver is not an object", 0
 
 ; Object.* & Reflect.* & Symbol.*
 s_keys:             db "keys", 0
@@ -811,8 +924,64 @@ s_localhost_def:    db "http://localhost/", 0
 s_sp:               db " "
 s_nl:               db 10
 
+; v0.8.0 WebGPU, Chrome MV3, and HTMLMediaElement strings
+s_gpu:              db "gpu", 0
+s_hasAVX2:          db "hasAVX2", 0
+s_requestAdapter:   db "requestAdapter", 0
+s_requestDevice:    db "requestDevice", 0
+s_avx2:             db "avx2", 0
+s_queue:            db "queue", 0
+s_writeBuffer:      db "writeBuffer", 0
+s_submit:           db "submit", 0
+s_createShaderMod:  db "createShaderModule", 0
+s_createRenderPipe: db "createRenderPipeline", 0
+s_createCompPipe:   db "createComputePipeline", 0
+s_createBuffer:     db "createBuffer", 0
+s_createCmdEnc:     db "createCommandEncoder", 0
+s_configure:        db "configure", 0
+s_getCurrentTex:    db "getCurrentTexture", 0
+s_createView:       db "createView", 0
+s_dunder_canvasId:  db "__canvasId", 0
+s_beginRenderPass:  db "beginRenderPass", 0
+s_beginCompPass:    db "beginComputePass", 0
+s_finish:           db "finish", 0
+s_setPipeline:      db "setPipeline", 0
+s_draw:             db "draw", 0
+s_dispatchWg:       db "dispatchWorkgroups", 0
+s_end_k:            db "end", 0
+s_code_k:           db "code", 0
+s_wgsl_def:         db "wgsl", 0
+s_fragment_k:       db "fragment", 0
+s_compute_k:        db "compute", 0
+s_module_k:         db "module", 0
+s_size_k:           db "size", 0
+s_usage_k:          db "usage", 0
+s_colorAttach:      db "colorAttachments", 0
+s_view_k:           db "view", 0
+s_chrome:           db "chrome", 0
+s_storage_k:        db "storage", 0
+s_local_k:          db "local", 0
+s_runtime_k:        db "runtime", 0
+s_dnr_k:            db "declarativeNetRequest", 0
+s_getBlockedCnt:    db "getBlockedCount", 0
+s_ext_id_val:       db "assemblium-mv3", 0
+s_play_k:           db "play", 0
+s_pause_k:          db "pause", 0
+s_currentTime_k:    db "currentTime", 0
+s_duration_k:       db "duration", 0
+s_paused_k:         db "paused", 0
+s_muted_k:          db "muted", 0
+s_ended_k:          db "ended", 0
+s_videoWidth_k:     db "videoWidth", 0
+s_videoHeight_k:    db "videoHeight", 0
+
 section .bss
 alignb 16
+g_wgpu_canvas_id:   resd 1
+g_wgpu_ubuf_id:     resd 1
+g_wgpu_sbuf_id:     resd 1
+g_wgpu_cmd_next:    resd 1
+g_wgpu_cmds:        resb 16 * WGCMD_SIZE
 g_session_storage:  resb SS_MAX_ENTRIES * SS_ENTRY_SIZE
 g_loc_href:         resb 1024
 g_loc_href_len:     resd 1
@@ -821,6 +990,11 @@ g_hist_state_str:   resb 512
 g_hist_state_len:   resd 1
 g_prng_state:       resq 1
 g_proto_prom:       resd 1
+g_proto_map:        resd 1
+g_proto_set:        resd 1
+g_proto_regexp:     resd 1
+g_math_hobj:        resd 1
+g_json_hobj:        resd 1
 g_loc_synced:       resd 1
 g_rtc_peer_count:   resd 1
 g_rtc_peer_hobjs:   resd 8
@@ -853,8 +1027,12 @@ global es_dataset_set
 global es_symbol_desc
 global es_qsa_split
 global g_proto_prom
+global g_proto_map, g_proto_set, g_proto_regexp
+global g_math_hobj, g_json_hobj
+global es_throw_err, es_nfn_length
 global es_rtc_poll_all
 global g_rtc_peer_count
+global es_webgpu_make_ctx
 
 ; ============================================================================
 ; es_init_vm(rdi=vm)
@@ -869,6 +1047,12 @@ es_init_vm:
     push r13
     sub rsp, 32                 ; JsVal tmp
     mov rbx, rdi
+
+    ; Reset WebGPU JS host binding state
+    mov dword [rel g_wgpu_canvas_id], -1
+    mov dword [rel g_wgpu_ubuf_id], -1
+    mov dword [rel g_wgpu_sbuf_id], -1
+    mov dword [rel g_wgpu_cmd_next], 0
 
     ; Seed PRNG if 0
     cmp qword [rel g_prng_state], 0
@@ -948,6 +1132,16 @@ es_init_vm:
     SET_NFN r12d, s_some,     4, NFN_ARR_SOME
     SET_NFN r12d, s_every,    5, NFN_ARR_EVERY
     SET_NFN r12d, s_find,     4, NFN_ARR_FIND
+    mov dword [rsp + VAL_TYPE], JVT_OBJ
+    mov dword [rsp + VAL_EXTRA], 0
+    mov qword [rsp + VAL_DATA], OBJ_ARRAY_NS
+    mov qword [rsp + VAL_LEN], 0
+    mov rdi, rbx
+    mov esi, r12d
+    lea rdx, [rel s_constructor]
+    mov ecx, 11
+    mov r8, rsp
+    call vm_hobj_set
 
     ; String.prototype
     mov rdi, rbx
@@ -977,6 +1171,8 @@ es_init_vm:
     mov rdi, rbx
     call vm_hobj_new
     mov [rbx + VM_PROTO_ERR], eax
+    mov r12d, eax
+    SET_NFN r12d, s_toString, 8, NFN_ERR_TOSTRING
     mov rdi, rbx
     call vm_hobj_new
     mov [rbx + VM_PROTO_EVT], eax
@@ -990,6 +1186,43 @@ es_init_vm:
     mov [rel g_proto_prom], eax
     mov r12d, eax
     SET_NFN r12d, s_then,     4, NFN_PROM_THEN
+
+    ; Map.prototype
+    mov rdi, rbx
+    call vm_hobj_new
+    mov [rel g_proto_map], eax
+    mov r12d, eax
+    SET_NFN r12d, s_get,      3, NFN_MAP_GET
+    SET_NFN r12d, s_set,      3, NFN_MAP_SET
+    SET_NFN r12d, s_has,      3, NFN_MAP_HAS
+    SET_NFN r12d, s_delete,   6, NFN_MAP_DELETE
+    SET_NFN r12d, s_clear,    5, NFN_MAP_CLEAR
+
+    ; Set.prototype
+    mov rdi, rbx
+    call vm_hobj_new
+    mov [rel g_proto_set], eax
+    mov r12d, eax
+    SET_NFN r12d, s_add,      3, NFN_SET_ADD
+    SET_NFN r12d, s_has,      3, NFN_SET_HAS
+    SET_NFN r12d, s_delete,   6, NFN_SET_DELETE
+    SET_NFN r12d, s_clear,    5, NFN_SET_CLEAR
+
+    ; RegExp.prototype
+    mov rdi, rbx
+    call vm_hobj_new
+    mov [rel g_proto_regexp], eax
+    mov r12d, eax
+    SET_NFN r12d, s_exec,     4, NFN_REGEXP_EXEC
+    SET_NFN r12d, s_test,     4, NFN_REGEXP_TEST
+
+    ; Backing expando HOBJs for Math & JSON namespaces
+    mov rdi, rbx
+    call vm_hobj_new
+    mov [rel g_math_hobj], eax
+    mov rdi, rbx
+    call vm_hobj_new
+    mov [rel g_json_hobj], eax
 
     ; Initialize location.href from DOC_BASE_URL_PTR (Url* struct) or default http://localhost/
     mov dword [rel g_rtc_peer_count], 0
@@ -1138,6 +1371,7 @@ es_lookup_builtin:
     CHK_ESB s_ShadowRoot,      10, OBJ_SHADOW_CTOR
     CHK_ESB s_URL,              3, OBJ_URL_CTOR
     CHK_ESB s_FormData,         8, OBJ_FORMDATA_CTOR
+    CHK_ESB s_chrome,           6, OBJ_CHROME_NS
 
     xor eax, eax
 .ret:
@@ -1191,6 +1425,14 @@ es_get_obj_prop:
     je .gp_num
     cmp rax, OBJ_ERROR_CTOR
     je .gp_err
+    cmp rax, OBJ_TYPEERROR_CTOR
+    je .gp_err
+    cmp rax, OBJ_RANGEERROR_CTOR
+    je .gp_err
+    cmp rax, OBJ_SYNTAXERR_CTOR
+    je .gp_err
+    cmp rax, OBJ_REFERROR_CTOR
+    je .gp_err
     cmp rax, OBJ_EVENT_CTOR
     je .gp_evt
     cmp rax, OBJ_NODE_CTOR
@@ -1201,9 +1443,21 @@ es_get_obj_prop:
     je .gp_node
     cmp rax, OBJ_PROMISE_CTOR
     je .gp_prom
+    cmp rax, OBJ_MAP_CTOR
+    je .gp_map
+    cmp rax, OBJ_SET_CTOR
+    je .gp_set
+    cmp rax, OBJ_REGEXP_CTOR
+    je .gp_regexp
     jmp .not_proto
 
 .gp_prom: mov eax, [rel g_proto_prom]
+          jmp .gp_ret
+.gp_map:  mov eax, [rel g_proto_map]
+          jmp .gp_ret
+.gp_set:  mov eax, [rel g_proto_set]
+          jmp .gp_ret
+.gp_regexp: mov eax, [rel g_proto_regexp]
           jmp .gp_ret
 .gp_obj:  mov eax, [rbx + VM_PROTO_OBJ]
           jmp .gp_ret
@@ -1228,10 +1482,115 @@ es_get_obj_prop:
     jmp .ret
 
 .not_proto:
+    ; Check ".name" on built-in constructors (required by assert.throws & ES spec!)
+    cmp r14, 4
+    jne .not_name_prop
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_name]
+    mov ecx, 4
+    push rax
+    call str_eq
+    pop rcx
+    test eax, eax
+    mov rax, rcx
+    jz .not_name_prop
+    cmp rax, OBJ_ERROR_CTOR
+    je .gn_err
+    cmp rax, OBJ_TYPEERROR_CTOR
+    je .gn_terr
+    cmp rax, OBJ_RANGEERROR_CTOR
+    je .gn_rerr
+    cmp rax, OBJ_SYNTAXERR_CTOR
+    je .gn_serr
+    cmp rax, OBJ_REFERROR_CTOR
+    je .gn_referr
+    cmp rax, OBJ_OBJECT_NS
+    je .gn_obj
+    cmp rax, OBJ_ARRAY_NS
+    je .gn_arr
+    cmp rax, OBJ_STRING_CTOR
+    je .gn_str
+    cmp rax, OBJ_NUMBER_CTOR
+    je .gn_num
+    cmp rax, OBJ_BOOLEAN_CTOR
+    je .gn_bool
+    cmp rax, OBJ_FUNCTION_CTOR
+    je .gn_fn
+    cmp rax, OBJ_MAP_CTOR
+    je .gn_map
+    cmp rax, OBJ_SET_CTOR
+    je .gn_set
+    cmp rax, OBJ_PROMISE_CTOR
+    je .gn_prom
+    cmp rax, OBJ_SYMBOL_CTOR
+    je .gn_sym
+    cmp rax, OBJ_REGEXP_CTOR
+    je .gn_re
+    cmp rax, OBJ_PROXY_CTOR
+    je .gn_px
+    jmp .not_name_prop
+.gn_err:    lea rax, [rel s_Error]
+            mov ecx, 5
+            jmp .ret_str
+.gn_terr:   lea rax, [rel s_TypeError]
+            mov ecx, 9
+            jmp .ret_str
+.gn_rerr:   lea rax, [rel s_RangeError]
+            mov ecx, 10
+            jmp .ret_str
+.gn_serr:   lea rax, [rel s_SyntaxError]
+            mov ecx, 11
+            jmp .ret_str
+.gn_referr: lea rax, [rel s_ReferenceError]
+            mov ecx, 14
+            jmp .ret_str
+.gn_obj:    lea rax, [rel s_Object]
+            mov ecx, 6
+            jmp .ret_str
+.gn_arr:    lea rax, [rel s_Array]
+            mov ecx, 5
+            jmp .ret_str
+.gn_str:    lea rax, [rel s_String]
+            mov ecx, 6
+            jmp .ret_str
+.gn_num:    lea rax, [rel s_Number]
+            mov ecx, 6
+            jmp .ret_str
+.gn_bool:   lea rax, [rel s_Boolean]
+            mov ecx, 7
+            jmp .ret_str
+.gn_fn:     lea rax, [rel s_Function]
+            mov ecx, 8
+            jmp .ret_str
+.gn_map:    lea rax, [rel s_Map]
+            mov ecx, 3
+            jmp .ret_str
+.gn_set:    lea rax, [rel s_Set]
+            mov ecx, 3
+            jmp .ret_str
+.gn_prom:   lea rax, [rel s_Promise]
+            mov ecx, 7
+            jmp .ret_str
+.gn_sym:    lea rax, [rel s_Symbol]
+            mov ecx, 6
+            jmp .ret_str
+.gn_re:     lea rax, [rel s_RegExp]
+            mov ecx, 6
+            jmp .ret_str
+.gn_px:     lea rax, [rel s_Proxy]
+            mov ecx, 5
+            jmp .ret_str
+
+.not_name_prop:
     cmp rax, OBJ_OBJECT_NS
     je .p_object_ns
     cmp rax, OBJ_ARRAY_NS
     je .p_array_ns
+    cmp rax, OBJ_PROMISE_CTOR
+    je .p_promise_ns
+    cmp rax, OBJ_JSON
+    je .p_json_ns
     cmp rax, OBJ_PERF_NS
     je .p_perf_ns
     cmp rax, OBJ_DATE_CTOR
@@ -1254,6 +1613,14 @@ es_get_obj_prop:
     je .p_dataset
     cmp rax, OBJ_NODE_CTOR
     je .p_node_const
+    cmp rax, OBJ_NAVIGATOR_GPU
+    je .p_nav_gpu
+    cmp rax, OBJ_CHROME_NS
+    je .p_chrome
+    cmp rax, OBJ_CHROME_STORAGE
+    je .p_chrome_storage
+    cmp rax, OBJ_CHROME_RUNTIME
+    je .p_chrome_runtime
     xor eax, eax
     jmp .ret
 
@@ -1342,6 +1709,48 @@ es_get_obj_prop:
     mov eax, NFN_ARR_ISARRAY
     jmp .ret_nfn
 
+.p_promise_ns:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_resolve]
+    mov ecx, 7
+    call str_eq
+    test eax, eax
+    jnz .ppn_res
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_reject]
+    mov ecx, 6
+    call str_eq
+    test eax, eax
+    jz .miss
+    mov eax, NFN_PROM_REJECT
+    jmp .ret_nfn
+.ppn_res:
+    mov eax, NFN_PROM_RESOLVE
+    jmp .ret_nfn
+
+.p_json_ns:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_parse]
+    mov ecx, 5
+    call str_eq
+    test eax, eax
+    jnz .pjn_parse
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_stringify]
+    mov ecx, 9
+    call str_eq
+    test eax, eax
+    jz .miss
+    mov eax, NFN_JSON_STRINGIFY
+    jmp .ret_nfn
+.pjn_parse:
+    mov eax, NFN_JSON_PARSE
+    jmp .ret_nfn
+
 .p_perf_ns:
     mov rdi, r13
     mov rsi, r14
@@ -1407,8 +1816,29 @@ es_get_obj_prop:
     mov ecx, 11
     call str_eq
     test eax, eax
-    jz .miss
+    jz .ps_for
     mov eax, SYM_TOPRIMITIVE
+    jmp .ps_ret
+.ps_for:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_for]
+    mov ecx, 3
+    call str_eq
+    test eax, eax
+    jz .ps_keyfor
+    mov eax, NFN_SYM_FOR
+    jmp .ret_nfn
+.ps_keyfor:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_keyFor]
+    mov ecx, 6
+    call str_eq
+    test eax, eax
+    jz .miss
+    mov eax, NFN_SYM_KEYFOR
+    jmp .ret_nfn
 .ps_ret:
     mov dword [r15 + VAL_TYPE], JVT_SYMBOL
     mov [r15 + VAL_DATA], rax
@@ -1785,11 +2215,99 @@ es_get_obj_prop:
     mov ecx, 13
     call str_eq
     test eax, eax
-    jz .miss
+    jz .pn_gpu
     mov dword [r15 + VAL_TYPE], JVT_OBJ
     mov qword [r15 + VAL_DATA], OBJ_SERVICEWORKER
     mov eax, 1
     jmp .ret
+.pn_gpu:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_gpu]
+    mov ecx, 3
+    call str_eq
+    test eax, eax
+    jz .miss
+    mov dword [r15 + VAL_TYPE], JVT_OBJ
+    mov qword [r15 + VAL_DATA], OBJ_NAVIGATOR_GPU
+    mov eax, 1
+    jmp .ret
+
+.p_nav_gpu:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_hasAVX2]
+    mov ecx, 7
+    call str_eq
+    test eax, eax
+    jz .miss
+    call webgpu_has_avx2
+    mov dword [r15 + VAL_TYPE], JVT_BOOL
+    mov [r15 + VAL_DATA], rax
+    mov eax, 1
+    jmp .ret
+
+.p_chrome:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_storage_k]
+    mov ecx, 7
+    call str_eq
+    test eax, eax
+    jz .pch_rt
+    mov dword [r15 + VAL_TYPE], JVT_OBJ
+    mov qword [r15 + VAL_DATA], OBJ_CHROME_STORAGE
+    mov eax, 1
+    jmp .ret
+.pch_rt:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_runtime_k]
+    mov ecx, 7
+    call str_eq
+    test eax, eax
+    jz .pch_dnr
+    mov dword [r15 + VAL_TYPE], JVT_OBJ
+    mov qword [r15 + VAL_DATA], OBJ_CHROME_RUNTIME
+    mov eax, 1
+    jmp .ret
+.pch_dnr:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_dnr_k]
+    mov ecx, 21
+    call str_eq
+    test eax, eax
+    jz .miss
+    mov dword [r15 + VAL_TYPE], JVT_OBJ
+    mov qword [r15 + VAL_DATA], OBJ_CHROME_DNR
+    mov eax, 1
+    jmp .ret
+
+.p_chrome_storage:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_local_k]
+    mov ecx, 5
+    call str_eq
+    test eax, eax
+    jz .miss
+    mov dword [r15 + VAL_TYPE], JVT_OBJ
+    mov qword [r15 + VAL_DATA], OBJ_CHROME_LOCAL
+    mov eax, 1
+    jmp .ret
+
+.p_chrome_runtime:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_id_key]
+    mov ecx, 2
+    call str_eq
+    test eax, eax
+    jz .miss
+    lea rax, [rel s_ext_id_val]
+    mov ecx, 14
+    jmp .ret_str
 
 .p_number:
     mov rdi, r13
@@ -1837,9 +2355,61 @@ es_get_obj_prop:
     mov ecx, 17
     call str_eq
     test eax, eax
-    jz .miss
+    jz .pnum_ninf
     mov dword [r15 + VAL_TYPE], JVT_FLOAT
     mov rax, [rel es_f64_inf]
+    mov [r15 + VAL_DATA], rax
+    mov eax, 1
+    jmp .ret
+.pnum_ninf:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_NEG_INF]
+    mov ecx, 17
+    call str_eq
+    test eax, eax
+    jz .pnum_maxv
+    mov dword [r15 + VAL_TYPE], JVT_FLOAT
+    mov rax, [rel es_f64_neg_inf]
+    mov [r15 + VAL_DATA], rax
+    mov eax, 1
+    jmp .ret
+.pnum_maxv:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_MAX_VALUE]
+    mov ecx, 9
+    call str_eq
+    test eax, eax
+    jz .pnum_minv
+    mov dword [r15 + VAL_TYPE], JVT_FLOAT
+    mov rax, [rel es_f64_max_val]
+    mov [r15 + VAL_DATA], rax
+    mov eax, 1
+    jmp .ret
+.pnum_minv:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_MIN_VALUE]
+    mov ecx, 9
+    call str_eq
+    test eax, eax
+    jz .pnum_eps
+    mov dword [r15 + VAL_TYPE], JVT_FLOAT
+    mov rax, [rel es_f64_min_val]
+    mov [r15 + VAL_DATA], rax
+    mov eax, 1
+    jmp .ret
+.pnum_eps:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_EPSILON]
+    mov ecx, 7
+    call str_eq
+    test eax, eax
+    jz .miss
+    mov dword [r15 + VAL_TYPE], JVT_FLOAT
+    mov rax, [rel es_f64_epsilon]
     mov [r15 + VAL_DATA], rax
     mov eax, 1
     jmp .ret
@@ -2344,18 +2914,23 @@ es_exec_ctor:
 
 .c_err:    lea r14, [rel s_Error]
            mov r15d, 5
+           mov qword [rsp + 56], OBJ_ERROR_CTOR
            jmp .c_err_go
 .c_terr:   lea r14, [rel s_TypeError]
            mov r15d, 9
+           mov qword [rsp + 56], OBJ_TYPEERROR_CTOR
            jmp .c_err_go
 .c_rerr:   lea r14, [rel s_RangeError]
            mov r15d, 10
+           mov qword [rsp + 56], OBJ_RANGEERROR_CTOR
            jmp .c_err_go
 .c_serr:   lea r14, [rel s_SyntaxError]
            mov r15d, 11
+           mov qword [rsp + 56], OBJ_SYNTAXERR_CTOR
            jmp .c_err_go
 .c_referr: lea r14, [rel s_ReferenceError]
            mov r15d, 14
+           mov qword [rsp + 56], OBJ_REFERROR_CTOR
 .c_err_go:
     mov rdi, rbx
     call vm_hobj_new
@@ -2419,6 +2994,16 @@ es_exec_ctor:
     mov ecx, 9
     mov r8, rsp
     call vm_hobj_set
+    ; .constructor = ctor OBJ_*
+    mov dword [rsp + VAL_TYPE], JVT_OBJ
+    mov rax, [rsp + 56]
+    mov [rsp + VAL_DATA], rax
+    mov rdi, rbx
+    mov esi, [rsp + 48]
+    lea rdx, [rel s_constructor]
+    mov ecx, 11
+    mov r8, rsp
+    call vm_hobj_set
     mov dword [r13 + VAL_TYPE], JVT_HOBJ
     mov eax, [rsp + 48]
     mov [r13 + VAL_DATA], rax
@@ -2437,13 +3022,17 @@ es_exec_ctor:
     mov [r13 + VAL_DATA], rax
     mov rax, [rsp + 8]
     mov [r13 + VAL_LEN], rax
-    jmp .handled
+    jmp .cstr_box
 .cstr_e:
     mov dword [r13 + VAL_TYPE], JVT_STR
     lea rax, [rel s_empty]
     mov [r13 + VAL_DATA], rax
     mov qword [r13 + VAL_LEN], 0
-    jmp .handled
+.cstr_box:
+    cmp dword [r12 + PF_IS_NEW], 0
+    je .handled
+    mov r14d, [rbx + VM_PROTO_STR]
+    jmp .c_box_prim
 
 .c_number:
     cmp qword [r12 + PF_ARGC], 1
@@ -2454,6 +3043,8 @@ es_exec_ctor:
     je .cnum_cp
     lea rdi, [r12 + PF_ARGS]
     call val_to_f64
+    ucomisd xmm0, xmm0
+    jp .cnum_f
     cvttsd2si rax, xmm0
     cvtsi2sd xmm1, rax
     ucomisd xmm0, xmm1
@@ -2461,20 +3052,24 @@ es_exec_ctor:
     jne .cnum_f
     mov dword [r13 + VAL_TYPE], JVT_INT
     mov [r13 + VAL_DATA], rax
-    jmp .handled
+    jmp .cnum_box
 .cnum_f:
     mov dword [r13 + VAL_TYPE], JVT_FLOAT
     movsd [r13 + VAL_DATA], xmm0
-    jmp .handled
+    jmp .cnum_box
 .cnum_cp:
     mov rdi, r13
     lea rsi, [r12 + PF_ARGS]
     call val_copy
-    jmp .handled
+    jmp .cnum_box
 .cnum_0:
     mov dword [r13 + VAL_TYPE], JVT_INT
     mov qword [r13 + VAL_DATA], 0
-    jmp .handled
+.cnum_box:
+    cmp dword [r12 + PF_IS_NEW], 0
+    je .handled
+    mov r14d, [rbx + VM_PROTO_NUM]
+    jmp .c_box_prim
 
 .c_boolean:
     xor eax, eax
@@ -2485,6 +3080,36 @@ es_exec_ctor:
 .cbool_s:
     mov dword [r13 + VAL_TYPE], JVT_BOOL
     mov [r13 + VAL_DATA], rax
+    cmp dword [r12 + PF_IS_NEW], 0
+    je .handled
+    mov r14d, [rbx + VM_PROTO_OBJ]
+
+.c_box_prim:
+    ; Box primitive in [r13] into an HOBJ with __prim__ and __proto__=r14d
+    mov rdi, rsp
+    mov rsi, r13
+    call val_copy
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .handled
+    mov r15d, eax
+    mov rdi, rbx
+    mov esi, r15d
+    lea rdx, [rel s_prim_key]
+    mov ecx, 8
+    mov r8, rsp
+    call vm_hobj_set
+    mov dword [rsp + VAL_TYPE], JVT_HOBJ
+    mov [rsp + VAL_DATA], r14
+    mov rdi, rbx
+    mov esi, r15d
+    lea rdx, [rel s_dunder_proto]
+    mov ecx, 9
+    mov r8, rsp
+    call vm_hobj_set
+    mov dword [r13 + VAL_TYPE], JVT_HOBJ
+    mov [r13 + VAL_DATA], r15
     jmp .handled
 
 .c_array:
@@ -2542,6 +3167,13 @@ es_exec_ctor:
     je .cobj_cp
     cmp dword [r12 + PF_ARGS + VAL_TYPE], JVT_FN
     je .cobj_cp
+    cmp dword [r12 + PF_ARGS + VAL_TYPE], JVT_NULL
+    je .cobj_new
+    mov rdi, r13
+    lea rsi, [r12 + PF_ARGS]
+    call val_copy
+    mov r14d, [rbx + VM_PROTO_OBJ]
+    jmp .c_box_prim
 .cobj_new:
     mov rdi, rbx
     call vm_hobj_new
@@ -3554,6 +4186,12 @@ es_exec_ns_method:
     je .ns_idb
     cmp rax, OBJ_MATH
     je .ns_math
+    cmp rax, OBJ_NAVIGATOR_GPU
+    je .ns_nav_gpu
+    cmp rax, OBJ_CHROME_LOCAL
+    je .ns_chrome_local
+    cmp rax, OBJ_CHROME_DNR
+    je .ns_chrome_dnr
     xor eax, eax
     jmp .ret
 
@@ -4073,9 +4711,20 @@ es_exec_ns_method:
     jmp .handled
 .ogp_arr:
     cmp dword [r12 + PF_ARGS + VAL_TYPE], JVT_ARR
-    jne .handled
+    jne .ogp_fn
     mov dword [r13 + VAL_TYPE], JVT_HOBJ
     mov eax, [rbx + VM_PROTO_ARR]
+    mov [r13 + VAL_DATA], rax
+    jmp .handled
+.ogp_fn:
+    mov eax, [r12 + PF_ARGS + VAL_TYPE]
+    cmp eax, JVT_FN
+    je .ogp_fnp
+    cmp eax, JVT_NATIVE_FN
+    jne .handled
+.ogp_fnp:
+    mov dword [r13 + VAL_TYPE], JVT_HOBJ
+    mov eax, [rbx + VM_PROTO_FN]
     mov [r13 + VAL_DATA], rax
     jmp .handled
 
@@ -4131,6 +4780,43 @@ es_exec_ns_method:
     jmp .handled
 
 .o_getnames:
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel s_isExtensible]
+    mov ecx, 12
+    call str_eq
+    test eax, eax
+    jz .o_getnames_real
+    xor eax, eax
+    cmp qword [r12 + PF_ARGC], 1
+    jb .oie_ret
+    mov ecx, [r12 + PF_ARGS + VAL_TYPE]
+    cmp ecx, JVT_HOBJ
+    je .oie_hobj
+    cmp ecx, JVT_ARR
+    je .oie_t
+    cmp ecx, JVT_FN
+    je .oie_t
+    cmp ecx, JVT_NATIVE_FN
+    je .oie_t
+    cmp ecx, JVT_OBJ
+    je .oie_t
+    jmp .oie_ret
+.oie_hobj:
+    mov ecx, [r12 + PF_ARGS + VAL_DATA]
+    imul rdx, rcx, HOBJ_SIZE
+    test dword [rbx + VM_OBJS_OFF + rdx + HOBJ_FLAGS], OBJF_FROZEN
+    setz al
+    movzx eax, al
+    jmp .oie_ret
+.oie_t:
+    mov eax, 1
+.oie_ret:
+    mov dword [r13 + VAL_TYPE], JVT_BOOL
+    mov [r13 + VAL_DATA], rax
+    jmp .handled
+
+.o_getnames_real:
     mov rdi, r14
     mov rsi, r15
     lea rdx, [rel s_getOwnPropNames]
@@ -4562,9 +5248,17 @@ es_exec_ns_method:
     test eax, eax
     jz .miss
     cmp qword [r12 + PF_ARGC], 1
-    jb .handled
+    jb .nkf_terr
     cmp dword [r12 + PF_ARGS + VAL_TYPE], JVT_SYMBOL
-    jne .handled
+    je .nkf_sym
+.nkf_terr:
+    mov rdi, rbx
+    mov esi, OBJ_TYPEERROR_CTOR
+    lea rdx, [rel s_err_not_obj]
+    mov ecx, 25
+    call es_throw_err
+    jmp .handled
+.nkf_sym:
     mov eax, [r12 + PF_ARGS + VAL_DATA]
     test eax, eax
     jz .handled
@@ -4625,6 +5319,75 @@ es_exec_ns_method:
     lea rdx, [rsp]
     lea rcx, [rsp + 8]
     call val_to_str
+    ; Check Proxy set trap so booleanTrapResult == false returns false!
+    mov eax, [r12 + PF_ARGS + VAL_DATA]
+    cmp eax, VM_MAX_OBJS
+    jae .rf_b_false
+    imul rcx, rax, HOBJ_SIZE
+    lea r14, [rbx + VM_OBJS_OFF + rcx]
+    test dword [r14 + HOBJ_FLAGS], OBJF_PROXY
+    jz .rf_set_plain
+    mov esi, [r14 + HOBJ_EXTRA2]
+    cmp esi, VM_MAX_OBJS
+    jae .rf_set_plain
+    mov rdi, rbx
+    lea rdx, [rel s_set]
+    mov ecx, 3
+    lea r8, [rsp + 16]
+    call vm_hobj_get_raw
+    test eax, eax
+    jz .rf_set_pfwd
+    ; Call handler.set(target, prop, value, receiver) with this = handler!
+    sub rsp, 160
+    mov dword [rsp + 0 + VAL_TYPE], JVT_HOBJ
+    mov rax, [r14 + HOBJ_EXTRA]
+    mov [rsp + 0 + VAL_DATA], rax
+    mov dword [rsp + 24 + VAL_TYPE], JVT_STR
+    mov rax, [rsp + 160 + 0]
+    mov [rsp + 24 + VAL_DATA], rax
+    mov rax, [rsp + 160 + 8]
+    mov [rsp + 24 + VAL_LEN], rax
+    lea rdi, [rsp + 48]
+    lea rsi, [r12 + PF_ARGS + VAL_SIZE*2]
+    call val_copy
+    lea rdi, [rsp + 72]
+    lea rsi, [r12 + PF_ARGS]
+    cmp qword [r12 + PF_ARGC], 4
+    jb .rfs_recv
+    lea rsi, [r12 + PF_ARGS + VAL_SIZE*3]
+.rfs_recv:
+    call val_copy
+    ; this = handler at [rsp + 96]
+    mov dword [rsp + 96 + VAL_TYPE], JVT_HOBJ
+    mov rax, [r14 + HOBJ_EXTRA2]
+    mov [rsp + 96 + VAL_DATA], rax
+    mov qword [rsp + 96 + VAL_LEN], 0
+    mov rdi, rbx
+    lea rsi, [rsp + 160 + 16]
+    lea rdx, [rsp + 96]
+    mov rcx, rsp
+    mov r8d, 4
+    lea r9, [rsp + 120]
+    call js_call_val
+    lea rdi, [rsp + 120]
+    call val_is_truthy
+    add rsp, 160
+    jmp .rf_b
+.rf_set_pfwd:
+    mov rdi, rbx
+    mov esi, [r14 + HOBJ_EXTRA]
+    mov rdx, [rsp]
+    mov rcx, [rsp + 8]
+    lea r8, [r12 + PF_ARGS + VAL_SIZE*2]
+    call vm_hobj_set
+    test eax, eax
+    setz al
+    movzx eax, al
+    jmp .rf_b
+.rf_b_false:
+    xor eax, eax
+    jmp .rf_b
+.rf_set_plain:
     mov rdi, rbx
     mov esi, [r12 + PF_ARGS + VAL_DATA]
     mov rdx, [rsp]
@@ -5520,6 +6283,282 @@ es_exec_ns_method:
     divsd xmm0, [rel es_f64_max_u32]
     mov dword [r13 + VAL_TYPE], JVT_FLOAT
     movsd [r13 + VAL_DATA], xmm0
+    jmp .handled
+
+; --- navigator.gpu.* (WebGPU) ---
+.ns_nav_gpu:
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel s_requestAdapter]
+    mov ecx, 14
+    call str_eq
+    test eax, eax
+    jz .miss
+    call webgpu_request_adapter
+    mov r14d, eax
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .handled
+    mov r15d, eax
+    imul rcx, rax, HOBJ_SIZE
+    mov [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA], r14
+    mov rdi, rbx
+    mov esi, r15d
+    lea rdx, [rel s_requestDevice]
+    mov ecx, 13
+    mov r8d, NFN_WGPU_REQ_DEV
+    call es_set_nfn_prop
+    mov dword [rsp + VAL_TYPE], JVT_HOBJ
+    mov [rsp + VAL_DATA], r15
+    mov qword [rsp + VAL_LEN], 0
+    mov rdi, rbx
+    mov rsi, rsp
+    mov rdx, r13
+    call vm_promise_wrap
+    jmp .handled
+
+; --- chrome.storage.local.{set, get} ---
+.ns_chrome_local:
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel s_set]
+    mov ecx, 3
+    call str_eq
+    test eax, eax
+    jnz .chl_set
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel s_get]
+    mov ecx, 3
+    call str_eq
+    test eax, eax
+    jz .miss
+
+    ; chrome.storage.local.get(keyOrArrOrObj, cb?) -> res HOBJ
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .handled
+    mov r14d, eax               ; res_id
+    mov dword [r13 + VAL_TYPE], JVT_HOBJ
+    mov [r13 + VAL_DATA], r14
+    mov qword [r13 + VAL_LEN], 0
+
+    cmp qword [r12 + PF_ARGC], 1
+    jb .chl_get_cb
+    mov eax, [r12 + PF_ARGS + VAL_TYPE]
+    cmp eax, JVT_STR
+    je .chl_get_str
+    cmp eax, JVT_ARR
+    je .chl_get_arr
+    cmp eax, JVT_HOBJ
+    je .chl_get_obj
+    jmp .chl_get_cb
+
+.chl_get_str:
+    mov rdi, [r12 + PF_ARGS + VAL_DATA]
+    mov esi, [r12 + PF_ARGS + VAL_LEN]
+    lea rdx, [rsp + 32]         ; out_vp
+    lea rcx, [rsp + 40]         ; out_vl
+    call ext_storage_get
+    test eax, eax
+    jz .chl_get_cb
+    mov rdi, rbx
+    mov rsi, [rsp + 32]
+    mov rdx, [rsp + 40]
+    call vm_arena_strdup
+    mov dword [rsp + VAL_TYPE], JVT_STR
+    mov [rsp + VAL_DATA], rax
+    mov rax, [rsp + 40]
+    mov [rsp + VAL_LEN], rax
+    mov rdi, rbx
+    mov esi, r14d
+    mov rdx, [r12 + PF_ARGS + VAL_DATA]
+    mov rcx, [r12 + PF_ARGS + VAL_LEN]
+    mov r8, rsp
+    call vm_hobj_set
+    jmp .chl_get_cb
+
+.chl_get_arr:
+    mov eax, [r12 + PF_ARGS + VAL_DATA]
+    cmp eax, VM_MAX_ARRS
+    jae .chl_get_cb
+    mov [rsp + 64], eax         ; arr_id
+    shl rax, 5
+    mov eax, [rbx + VM_ARRS_OFF + rax + HARR_LEN]
+    mov [rsp + 68], eax         ; arr_len
+    xor r15d, r15d              ; i = 0
+.chl_ga_l:
+    cmp r15d, [rsp + 68]
+    jae .chl_get_cb
+    mov rdi, rbx
+    mov esi, [rsp + 64]
+    mov edx, r15d
+    lea rcx, [rsp + 72]         ; elem JsVal (72..95)
+    call vm_harr_get
+    mov rdi, rbx
+    lea rsi, [rsp + 72]
+    lea rdx, [rsp + 48]         ; kp
+    lea rcx, [rsp + 56]         ; kl
+    call val_to_str
+    mov rdi, [rsp + 48]
+    mov esi, [rsp + 56]
+    lea rdx, [rsp + 32]         ; vp
+    lea rcx, [rsp + 40]         ; vl
+    call ext_storage_get
+    test eax, eax
+    jz .chl_ga_n
+    mov rdi, rbx
+    mov rsi, [rsp + 32]
+    mov rdx, [rsp + 40]
+    call vm_arena_strdup
+    mov dword [rsp + VAL_TYPE], JVT_STR
+    mov [rsp + VAL_DATA], rax
+    mov rax, [rsp + 40]
+    mov [rsp + VAL_LEN], rax
+    mov rdi, rbx
+    mov esi, r14d
+    mov rdx, [rsp + 48]
+    mov rcx, [rsp + 56]
+    mov r8, rsp
+    call vm_hobj_set
+.chl_ga_n:
+    inc r15d
+    jmp .chl_ga_l
+
+.chl_get_obj:
+    mov eax, [r12 + PF_ARGS + VAL_DATA]
+    cmp eax, VM_MAX_OBJS
+    jae .chl_get_cb
+    imul rax, rax, HOBJ_SIZE
+    lea rax, [rbx + VM_OBJS_OFF + rax]
+    mov [rsp + 64], rax         ; src_hobj_ptr
+    xor r15d, r15d
+.chl_go_l:
+    mov r8, [rsp + 64]
+    cmp r15d, [r8 + HOBJ_PROP_COUNT]
+    jae .chl_get_cb
+    imul rcx, r15, PROP_SIZE
+    lea r9, [r8 + HOBJ_PROPS + rcx]
+    mov [rsp + 72], r9
+    mov rdi, [r9 + PROP_KEY_PTR]
+    mov esi, [r9 + PROP_KEY_LEN]
+    lea rdx, [rsp + 32]
+    lea rcx, [rsp + 40]
+    call ext_storage_get
+    mov r9, [rsp + 72]
+    test eax, eax
+    jz .chl_go_def
+    mov rdi, rbx
+    mov rsi, [rsp + 32]
+    mov rdx, [rsp + 40]
+    call vm_arena_strdup
+    mov dword [rsp + VAL_TYPE], JVT_STR
+    mov [rsp + VAL_DATA], rax
+    mov rax, [rsp + 40]
+    mov [rsp + VAL_LEN], rax
+    mov r8, rsp
+    jmp .chl_go_st
+.chl_go_def:
+    lea r8, [r9 + PROP_VAL]
+.chl_go_st:
+    mov r9, [rsp + 72]
+    mov rdi, rbx
+    mov esi, r14d
+    mov rdx, [r9 + PROP_KEY_PTR]
+    mov rcx, [r9 + PROP_KEY_LEN]
+    call vm_hobj_set
+    inc r15d
+    jmp .chl_go_l
+
+.chl_get_cb:
+    cmp qword [r12 + PF_ARGC], 2
+    jb .handled
+    mov eax, [r12 + PF_ARGS + VAL_SIZE + VAL_TYPE]
+    cmp eax, JVT_FN
+    je .chl_gcb_go
+    cmp eax, JVT_NATIVE_FN
+    jne .handled
+.chl_gcb_go:
+    mov rdi, rbx
+    lea rsi, [r12 + PF_ARGS + VAL_SIZE]
+    xor edx, edx
+    mov rcx, r13
+    mov r8d, 1
+    lea r9, [rsp + 96]
+    call js_call_val
+    jmp .handled
+
+.chl_set:
+    cmp qword [r12 + PF_ARGC], 1
+    jb .chl_set_cb
+    cmp dword [r12 + PF_ARGS + VAL_TYPE], JVT_HOBJ
+    jne .chl_set_cb
+    mov eax, [r12 + PF_ARGS + VAL_DATA]
+    cmp eax, VM_MAX_OBJS
+    jae .chl_set_cb
+    imul rax, rax, HOBJ_SIZE
+    lea rax, [rbx + VM_OBJS_OFF + rax]
+    mov [rsp + 64], rax
+    xor r15d, r15d
+.chl_s_l:
+    mov r8, [rsp + 64]
+    cmp r15d, [r8 + HOBJ_PROP_COUNT]
+    jae .chl_set_cb
+    imul rcx, r15, PROP_SIZE
+    lea r9, [r8 + HOBJ_PROPS + rcx]
+    mov [rsp + 72], r9
+    mov rdi, rbx
+    lea rsi, [r9 + PROP_VAL]
+    lea rdx, [rsp + 32]         ; vp
+    lea rcx, [rsp + 40]         ; vl
+    call val_to_str
+    mov r9, [rsp + 72]
+    mov rdi, [r9 + PROP_KEY_PTR]
+    mov esi, [r9 + PROP_KEY_LEN]
+    mov rdx, [rsp + 32]
+    mov ecx, [rsp + 40]
+    call ext_storage_set
+    inc r15d
+    jmp .chl_s_l
+.chl_set_cb:
+    cmp qword [r12 + PF_ARGC], 2
+    jb .chl_set_ret
+    mov eax, [r12 + PF_ARGS + VAL_SIZE + VAL_TYPE]
+    cmp eax, JVT_FN
+    je .chl_scb_go
+    cmp eax, JVT_NATIVE_FN
+    jne .chl_set_ret
+.chl_scb_go:
+    mov rdi, rbx
+    lea rsi, [r12 + PF_ARGS + VAL_SIZE]
+    xor edx, edx
+    xor ecx, ecx
+    xor r8d, r8d
+    lea r9, [rsp + 96]
+    call js_call_val
+.chl_set_ret:
+    mov rdi, rsp
+    call val_set_null
+    mov rdi, rbx
+    mov rsi, rsp
+    mov rdx, r13
+    call vm_promise_wrap
+    jmp .handled
+
+; --- chrome.declarativeNetRequest.getBlockedCount() ---
+.ns_chrome_dnr:
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel s_getBlockedCnt]
+    mov ecx, 15
+    call str_eq
+    test eax, eax
+    jz .miss
+    call ext_get_blocked_count
+    mov dword [r13 + VAL_TYPE], JVT_INT
+    mov [r13 + VAL_DATA], rax
     jmp .handled
 
 .handled:
@@ -7120,11 +8159,28 @@ es_exec_fn_method:
     mov ecx, 8
     call str_eq
     test eax, eax
-    jz .chk_fn_prop_call
+    jz .chk_fn_hasown
     mov dword [r13 + VAL_TYPE], JVT_STR
     lea rax, [rel s_fn_src_str]
     mov [r13 + VAL_DATA], rax
     mov qword [r13 + VAL_LEN], 29
+    jmp .done
+
+.chk_fn_hasown:
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel s_hasOwnProperty]
+    mov ecx, 14
+    call str_eq
+    test eax, eax
+    jz .chk_fn_prop_call
+    mov rdi, rbx
+    mov esi, NFN_OBJ_HASOWN
+    lea rdx, [r12 + PF_OBJ]
+    lea rcx, [r12 + PF_ARGS]
+    mov r8d, [r12 + PF_ARGC]
+    mov r9, r13
+    call es_call_native_fn
     jmp .done
 
 .chk_fn_prop_call:
@@ -7340,6 +8396,21 @@ es_call_native_fn:
     mov rdi, r13
     call val_set_null
 
+    ; v0.8.0 WebGPU Native Functions (NFN_WGPU_REQ_DEV .. NFN_WGPU_NOOP)
+    cmp r14d, NFN_WGPU_REQ_DEV
+    jb .nf_chk_hasown
+    cmp r14d, NFN_WGPU_NOOP
+    ja .nf_chk_hasown
+    mov rdi, rbx
+    mov esi, r14d
+    mov rdx, r12
+    mov rcx, [rsp + PF_FRAME + 0]
+    mov r8d, [rsp + PF_FRAME + 8]
+    mov r9, r13
+    call es_exec_wgpu_nfn
+    jmp .done
+
+.nf_chk_hasown:
     ; NFN_OBJ_HASOWN: Object.prototype.hasOwnProperty.call(obj, key)
     cmp r14d, NFN_OBJ_HASOWN
     jne .nf_tostring
@@ -7348,13 +8419,58 @@ es_call_native_fn:
     jb .nf_ho_b
     test r12, r12
     jz .nf_ho_b
-    cmp dword [r12 + VAL_TYPE], JVT_HOBJ
-    jne .nf_ho_b
     mov rdi, rbx
     mov rsi, [rsp + PF_FRAME + 0]
     lea rdx, [rsp + PF_FRAME + 16]
     lea rcx, [rsp + PF_FRAME + 24]
     call val_to_str
+    mov ecx, [r12 + VAL_TYPE]
+    cmp ecx, JVT_HOBJ
+    je .nf_ho_hobj
+    cmp ecx, JVT_NATIVE_FN
+    je .nf_ho_nfn
+    cmp ecx, JVT_FN
+    je .nf_ho_fn
+    xor eax, eax
+    jmp .nf_ho_b
+.nf_ho_nfn:
+    ; Built-in functions have own "length" and "name", NOT "prototype"
+    mov rdi, [rsp + PF_FRAME + 16]
+    mov rsi, [rsp + PF_FRAME + 24]
+    lea rdx, [rel s_length]
+    mov ecx, 6
+    call str_eq
+    test eax, eax
+    jnz .nf_ho_b
+    mov rdi, [rsp + PF_FRAME + 16]
+    mov rsi, [rsp + PF_FRAME + 24]
+    lea rdx, [rel s_name]
+    mov ecx, 4
+    call str_eq
+    jmp .nf_ho_b
+.nf_ho_fn:
+    mov rdi, [rsp + PF_FRAME + 16]
+    mov rsi, [rsp + PF_FRAME + 24]
+    lea rdx, [rel s_length]
+    mov ecx, 6
+    call str_eq
+    test eax, eax
+    jnz .nf_ho_b
+    mov rdi, rbx
+    mov esi, [r12 + VAL_DATA]
+    call vm_get_fn_obj
+    test eax, eax
+    js .nf_ho_zero
+    mov rdi, rbx
+    mov esi, eax
+    mov rdx, [rsp + PF_FRAME + 16]
+    mov rcx, [rsp + PF_FRAME + 24]
+    call vm_hobj_has_own
+    jmp .nf_ho_b
+.nf_ho_zero:
+    xor eax, eax
+    jmp .nf_ho_b
+.nf_ho_hobj:
     mov rdi, rbx
     mov esi, [r12 + VAL_DATA]
     mov rdx, [rsp + PF_FRAME + 16]
@@ -7367,7 +8483,7 @@ es_call_native_fn:
 
 .nf_tostring:
     cmp r14d, NFN_OBJ_TOSTRING
-    jne .nf_arr_slice
+    jne .nf_err_tostring
     test r12, r12
     jz .nts_undef
     mov eax, [r12 + VAL_TYPE]
@@ -7393,15 +8509,46 @@ es_call_native_fn:
     je .nts_bi
     cmp eax, JVT_NODE
     je .nts_node
+    cmp eax, JVT_OBJ
+    je .nts_builtin_obj
     cmp eax, JVT_HOBJ
     jne .nts_obj
     mov eax, [r12 + VAL_DATA]
     imul rcx, rax, HOBJ_SIZE
-    test dword [rbx + VM_OBJS_OFF + rcx + HOBJ_FLAGS], OBJF_ERROR
+    mov edx, [rbx + VM_OBJS_OFF + rcx + HOBJ_FLAGS]
+    test edx, OBJF_ERROR
     jnz .nts_err
-    test dword [rbx + VM_OBJS_OFF + rcx + HOBJ_FLAGS], OBJF_DATE
+    test edx, OBJF_DATE
     jnz .nts_date
+    test edx, OBJF_REGEXP
+    jnz .nts_regexp
+    test edx, OBJF_MAP
+    jnz .nts_map
+    test edx, OBJF_SET
+    jnz .nts_set
     jmp .nts_obj
+.nts_builtin_obj:
+    mov rax, [r12 + VAL_DATA]
+    cmp rax, OBJ_MATH
+    je .nts_math
+    cmp rax, OBJ_JSON
+    je .nts_json
+    jmp .nts_obj
+.nts_math:  lea rax, [rel s_tag_math]
+            mov ecx, 13
+            jmp .nts_ret
+.nts_json:  lea rax, [rel s_tag_json]
+            mov ecx, 13
+            jmp .nts_ret
+.nts_regexp: lea rax, [rel s_tag_regexp]
+            mov ecx, 15
+            jmp .nts_ret
+.nts_map:   lea rax, [rel s_tag_map]
+            mov ecx, 12
+            jmp .nts_ret
+.nts_set:   lea rax, [rel s_tag_set]
+            mov ecx, 12
+            jmp .nts_ret
 .nts_null_u:
     cmp qword [r12 + VAL_DATA], 0
     je .nts_undef
@@ -7448,6 +8595,141 @@ es_call_native_fn:
     mov dword [r13 + VAL_TYPE], JVT_STR
     mov [r13 + VAL_DATA], rax
     mov [r13 + VAL_LEN], rcx
+    jmp .done
+
+.nf_err_tostring:
+    cmp r14d, NFN_OBJ_VALUEOF
+    jne .nf_err_tostring_chk
+    test r12, r12
+    jz .done
+    cmp dword [r12 + VAL_TYPE], JVT_HOBJ
+    jne .nf_vo_cp
+    mov rdi, rbx
+    mov esi, [r12 + VAL_DATA]
+    lea rdx, [rel s_prim_key]
+    mov ecx, 8
+    mov r8, r13
+    call vm_hobj_get_raw
+    test eax, eax
+    jnz .done
+.nf_vo_cp:
+    mov rdi, r13
+    mov rsi, r12
+    call val_copy
+    jmp .done
+.nf_err_tostring_chk:
+    cmp r14d, NFN_ERR_TOSTRING
+    jne .nf_arr_slice
+    test r12, r12
+    jz .nets_terr
+    cmp dword [r12 + VAL_TYPE], JVT_HOBJ
+    je .nets_ok
+.nets_terr:
+    mov rdi, rbx
+    mov esi, OBJ_TYPEERROR_CTOR
+    lea rdx, [rel s_err_not_obj]
+    mov ecx, 25
+    call es_throw_err
+    jmp .done
+.nets_ok:
+    ; Step 3-4: name = (this.name === undefined) ? "Error" : ToString(this.name)
+    lea rax, [rel s_Error]
+    mov [rsp + PF_FRAME + 16], rax
+    mov qword [rsp + PF_FRAME + 24], 5
+    mov rdi, rbx
+    mov esi, [r12 + VAL_DATA]
+    lea rdx, [rel s_name]
+    mov ecx, 4
+    lea r8, [rsp + PF_FRAME + 32]
+    call vm_hobj_get
+    test eax, eax
+    jz .nets_msg
+    cmp dword [rsp + PF_FRAME + 32 + VAL_TYPE], JVT_NULL
+    jne .nets_name_s
+    cmp qword [rsp + PF_FRAME + 32 + VAL_DATA], 0
+    je .nets_msg
+.nets_name_s:
+    mov rdi, rbx
+    lea rsi, [rsp + PF_FRAME + 32]
+    lea rdx, [rsp + PF_FRAME + 16]
+    lea rcx, [rsp + PF_FRAME + 24]
+    call val_to_str
+.nets_msg:
+    ; Step 5-6: msg = (this.message === undefined) ? "" : ToString(this.message)
+    lea rax, [rel s_empty]
+    mov [rsp + PF_P1], rax
+    mov qword [rsp + PF_L1], 0
+    mov rdi, rbx
+    mov esi, [r12 + VAL_DATA]
+    lea rdx, [rel s_message]
+    mov ecx, 7
+    lea r8, [rsp + PF_FRAME + 32]
+    call vm_hobj_get
+    test eax, eax
+    jz .nets_fmt
+    cmp dword [rsp + PF_FRAME + 32 + VAL_TYPE], JVT_NULL
+    jne .nets_msg_s
+    cmp qword [rsp + PF_FRAME + 32 + VAL_DATA], 0
+    je .nets_fmt
+.nets_msg_s:
+    mov rdi, rbx
+    lea rsi, [rsp + PF_FRAME + 32]
+    lea rdx, [rsp + PF_P1]
+    lea rcx, [rsp + PF_L1]
+    call val_to_str
+.nets_fmt:
+    mov r8, [rsp + PF_FRAME + 24] ; name_len
+    mov r9, [rsp + PF_L1]         ; msg_len
+    test r8, r8
+    jz .nets_ret_msg
+    test r9, r9
+    jz .nets_ret_name
+    ; name + ": " + msg in PF_SCRATCH
+    mov r10, r8
+    add r10, 2
+    add r10, r9
+    cmp r10, 1020
+    jbe .nets_c
+    mov r10d, 1020
+.nets_c:
+    lea rdi, [rsp + PF_SCRATCH]
+    mov rsi, [rsp + PF_FRAME + 16]
+    mov rdx, r8
+    push r8
+    push r9
+    call mem_copy
+    pop r9
+    pop r8
+    mov word [rsp + PF_SCRATCH + r8], ': '
+    lea rdi, [rsp + PF_SCRATCH + r8 + 2]
+    mov rsi, [rsp + PF_P1]
+    mov rdx, r9
+    push r8
+    push r9
+    call mem_copy
+    pop r9
+    pop r8
+    lea rdx, [r8 + r9 + 2]
+    mov rdi, rbx
+    lea rsi, [rsp + PF_SCRATCH]
+    push rdx
+    call vm_arena_strdup
+    pop rcx
+    mov dword [r13 + VAL_TYPE], JVT_STR
+    mov [r13 + VAL_DATA], rax
+    mov [r13 + VAL_LEN], rcx
+    jmp .done
+.nets_ret_msg:
+    mov dword [r13 + VAL_TYPE], JVT_STR
+    mov rax, [rsp + PF_P1]
+    mov [r13 + VAL_DATA], rax
+    mov [r13 + VAL_LEN], r9
+    jmp .done
+.nets_ret_name:
+    mov dword [r13 + VAL_TYPE], JVT_STR
+    mov rax, [rsp + PF_FRAME + 16]
+    mov [r13 + VAL_DATA], rax
+    mov [r13 + VAL_LEN], r8
     jmp .done
 
 .nf_arr_slice:
@@ -7537,8 +8819,15 @@ es_call_native_fn:
 
 .nf_dispatch_pf:
     ; Handle static native functions (Object.assign, Array.isArray, performance.now, Date.now, etc.)
+    cmp r14d, NFN_MAP_GET
+    jae .nf_chk_ext_nfn
     cmp r14d, NFN_OBJ_ASSIGN
     jb .nf_dispatch_inst
+    jmp .nf_static_setup
+.nf_chk_ext_nfn:
+    cmp r14d, NFN_PROM_RESOLVE
+    jb .nf_dispatch_inst
+.nf_static_setup:
     mov rcx, [rsp + PF_FRAME + 8]
     cmp rcx, 16
     jbe .nfs_ac
@@ -7576,6 +8865,97 @@ es_call_native_fn:
     je .nfs_osp
     cmp r14d, NFN_DOMPARSER_PARSE
     je .nfs_domparse
+    cmp r14d, NFN_PROM_RESOLVE
+    je .nfs_pres
+    cmp r14d, NFN_PROM_REJECT
+    je .nfs_prej
+    cmp r14d, NFN_SYM_FOR
+    je .nfs_sfor
+    cmp r14d, NFN_SYM_KEYFOR
+    je .nfs_skf
+    cmp r14d, NFN_JSON_PARSE
+    je .nfs_jparse
+    cmp r14d, NFN_JSON_STRINGIFY
+    je .nfs_jstr
+    jmp .done
+.nfs_pres:
+    mov dword [rsp + PF_OBJ + VAL_TYPE], JVT_OBJ
+    mov qword [rsp + PF_OBJ + VAL_DATA], OBJ_PROMISE_CTOR
+    lea rax, [rel s_resolve]
+    mov [rsp + PF_MPTR], rax
+    mov qword [rsp + PF_MLEN], 7
+    mov rdi, rbx
+    mov rsi, rsp
+    mov rdx, r13
+    call vm_exec_promise_ns
+    jmp .done
+.nfs_prej:
+    mov dword [rsp + PF_OBJ + VAL_TYPE], JVT_OBJ
+    mov qword [rsp + PF_OBJ + VAL_DATA], OBJ_PROMISE_CTOR
+    lea rax, [rel s_reject]
+    mov [rsp + PF_MPTR], rax
+    mov qword [rsp + PF_MLEN], 6
+    mov rdi, rbx
+    mov rsi, rsp
+    mov rdx, r13
+    call vm_exec_promise_ns
+    jmp .done
+.nfs_sfor:
+    mov dword [rsp + PF_OBJ + VAL_TYPE], JVT_OBJ
+    mov qword [rsp + PF_OBJ + VAL_DATA], OBJ_SYMBOL_CTOR
+    lea rax, [rel s_for]
+    mov [rsp + PF_MPTR], rax
+    mov qword [rsp + PF_MLEN], 3
+    mov rdi, rbx
+    mov rsi, rsp
+    mov rdx, r13
+    call es_exec_ns_method
+    jmp .done
+.nfs_skf:
+    mov dword [rsp + PF_OBJ + VAL_TYPE], JVT_OBJ
+    mov qword [rsp + PF_OBJ + VAL_DATA], OBJ_SYMBOL_CTOR
+    lea rax, [rel s_keyFor]
+    mov [rsp + PF_MPTR], rax
+    mov qword [rsp + PF_MLEN], 6
+    mov rdi, rbx
+    mov rsi, rsp
+    mov rdx, r13
+    call es_exec_ns_method
+    jmp .done
+.nfs_jparse:
+    cmp qword [rsp + PF_ARGC], 1
+    jb .done
+    mov rdi, rbx
+    lea rsi, [rsp + PF_ARGS]
+    lea rdx, [rsp + PF_P1]
+    lea rcx, [rsp + PF_L1]
+    call val_to_str
+    mov rdi, rbx
+    mov rsi, [rsp + PF_P1]
+    mov rdx, [rsp + PF_L1]
+    mov rcx, r13
+    call json_parse_str
+    jmp .done
+.nfs_jstr:
+    cmp qword [rsp + PF_ARGC], 1
+    jb .done
+    mov qword [rsp + PF_FRAME + 16], 0
+    mov rdi, rbx
+    lea rsi, [rsp + PF_ARGS]
+    lea rdx, [rsp + PF_SCRATCH]
+    lea rcx, [rsp + PF_FRAME + 16]
+    mov r8d, 1020
+    xor r9d, r9d
+    call json_stringify_val
+    mov rdi, rbx
+    lea rsi, [rsp + PF_SCRATCH]
+    mov rdx, [rsp + PF_FRAME + 16]
+    push rdx
+    call vm_arena_strdup
+    pop rcx
+    mov dword [r13 + VAL_TYPE], JVT_STR
+    mov [r13 + VAL_DATA], rax
+    mov [r13 + VAL_LEN], rcx
     jmp .done
 .nfs_domparse:
     ; DOMParser.prototype.parseFromString(html, mime) -> detached fragment node with parsed HTML!
@@ -7864,6 +9244,28 @@ es_call_native_fn:
     je .nfp_sio
     cmp r14d, NFN_STR_TRIM
     je .nfp_strim
+    cmp r14d, NFN_MAP_GET
+    je .nfp_mget
+    cmp r14d, NFN_MAP_SET
+    je .nfp_mset
+    cmp r14d, NFN_MAP_HAS
+    je .nfp_mhas
+    cmp r14d, NFN_MAP_DELETE
+    je .nfp_mdel
+    cmp r14d, NFN_MAP_CLEAR
+    je .nfp_mclr
+    cmp r14d, NFN_SET_ADD
+    je .nfp_sadd
+    cmp r14d, NFN_SET_HAS
+    je .nfp_shas
+    cmp r14d, NFN_SET_DELETE
+    je .nfp_sdel
+    cmp r14d, NFN_SET_CLEAR
+    je .nfp_sclr
+    cmp r14d, NFN_REGEXP_EXEC
+    je .nfp_rexec
+    cmp r14d, NFN_REGEXP_TEST
+    je .nfp_rtest
     jmp .done
 
 %macro DISPATCH_ARR 2
@@ -7916,6 +9318,106 @@ es_call_native_fn:
     call vm_promise_then_catch
     jmp .done
 
+.nfp_mget:  lea rax, [rel s_get]
+            mov ecx, 3
+            jmp .nfp_map_go
+.nfp_mset:  lea rax, [rel s_set]
+            mov ecx, 3
+            jmp .nfp_map_go
+.nfp_mhas:  lea rax, [rel s_has]
+            mov ecx, 3
+            jmp .nfp_map_go
+.nfp_mdel:  lea rax, [rel s_delete]
+            mov ecx, 6
+            jmp .nfp_map_go
+.nfp_mclr:  lea rax, [rel s_clear]
+            mov ecx, 5
+.nfp_map_go:
+    mov [rsp + PF_MPTR], rax
+    mov [rsp + PF_MLEN], rcx
+    cmp dword [r12 + VAL_TYPE], JVT_HOBJ
+    jne .nfp_not_map
+    mov eax, [r12 + VAL_DATA]
+    cmp eax, VM_MAX_OBJS
+    jae .nfp_not_map
+    imul rcx, rax, HOBJ_SIZE
+    lea rcx, [rbx + VM_OBJS_OFF + rcx]
+    mov edx, [rcx + HOBJ_FLAGS]
+    and edx, OBJF_MAP | OBJF_WEAKMAP
+    cmp edx, OBJF_MAP
+    jne .nfp_not_map
+    mov rdi, rbx
+    mov rsi, rsp
+    mov rdx, r13
+    call vm_exec_map_method
+    jmp .done
+.nfp_not_map:
+    mov rdi, rbx
+    mov esi, OBJ_TYPEERROR_CTOR
+    lea rdx, [rel s_err_not_map]
+    mov ecx, 52
+    call es_throw_err
+    jmp .done
+
+.nfp_sadd:  lea rax, [rel s_add]
+            mov ecx, 3
+            jmp .nfp_set_go
+.nfp_shas:  lea rax, [rel s_has]
+            mov ecx, 3
+            jmp .nfp_set_go
+.nfp_sdel:  lea rax, [rel s_delete]
+            mov ecx, 6
+            jmp .nfp_set_go
+.nfp_sclr:  lea rax, [rel s_clear]
+            mov ecx, 5
+.nfp_set_go:
+    mov [rsp + PF_MPTR], rax
+    mov [rsp + PF_MLEN], rcx
+    cmp dword [r12 + VAL_TYPE], JVT_HOBJ
+    jne .nfp_not_set
+    mov eax, [r12 + VAL_DATA]
+    cmp eax, VM_MAX_OBJS
+    jae .nfp_not_set
+    imul rcx, rax, HOBJ_SIZE
+    lea rcx, [rbx + VM_OBJS_OFF + rcx]
+    mov edx, [rcx + HOBJ_FLAGS]
+    and edx, OBJF_SET | OBJF_WEAKSET
+    cmp edx, OBJF_SET
+    jne .nfp_not_set
+    mov rdi, rbx
+    mov rsi, rsp
+    mov rdx, r13
+    call vm_exec_set_method
+    jmp .done
+.nfp_not_set:
+    mov rdi, rbx
+    mov esi, OBJ_TYPEERROR_CTOR
+    lea rdx, [rel s_err_not_set]
+    mov ecx, 52
+    call es_throw_err
+    jmp .done
+
+.nfp_rexec: lea rax, [rel s_exec]
+            mov ecx, 4
+            jmp .nfp_re_go
+.nfp_rtest: lea rax, [rel s_test]
+            mov ecx, 4
+.nfp_re_go:
+    mov [rsp + PF_MPTR], rax
+    mov [rsp + PF_MLEN], rcx
+    cmp dword [r12 + VAL_TYPE], JVT_HOBJ
+    jne .done
+    mov eax, [r12 + VAL_DATA]
+    cmp eax, VM_MAX_OBJS
+    jae .done
+    imul rcx, rax, HOBJ_SIZE
+    lea rcx, [rbx + VM_OBJS_OFF + rcx]
+    mov rdi, rbx
+    mov rsi, rsp
+    mov rdx, r13
+    call vm_exec_regexp_method
+    jmp .done
+
 .done:
     add rsp, PF_FRAME + 64
     pop r15
@@ -7924,6 +9426,1026 @@ es_call_native_fn:
     pop r12
     pop rbx
     pop rbp
+    ret
+
+; ============================================================================
+; es_nfn_length(edi=nfn_id) -> eax = ES spec .length
+; ============================================================================
+es_nfn_length:
+    xor eax, eax
+    cmp edi, 61
+    ja .ret
+    lea rcx, [rel es_nfn_len_tbl]
+    movzx eax, byte [rcx + rdi]
+.ret:
+    ret
+
+; ============================================================================
+; v0.8.0 WebGPU JS Host Bindings Helpers
+; ============================================================================
+
+; es_set_nfn_prop(rdi=vm, esi=hobj_id, rdx=key_ptr, rcx=key_len, r8d=nfn_id)
+es_set_nfn_prop:
+    sub rsp, 40
+    mov dword [rsp + VAL_TYPE], JVT_NATIVE_FN
+    mov dword [rsp + VAL_EXTRA], 0
+    mov [rsp + VAL_DATA], r8
+    mov qword [rsp + VAL_LEN], 0
+    mov r8, rsp
+    call vm_hobj_set
+    add rsp, 40
+    ret
+
+; es_webgpu_make_ctx(rdi=vm, esi=canvas_id, rdx=out_val)
+es_webgpu_make_ctx:
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub rsp, 8
+    mov rbx, rdi
+    mov r12d, esi
+    mov r13, rdx
+    mov [rel g_wgpu_canvas_id], r12d
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .fail
+    mov r14d, eax
+    imul rcx, rax, HOBJ_SIZE
+    mov [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA], r12
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [rel s_configure]
+    mov ecx, 9
+    mov r8d, NFN_WGPU_CTX_CFG
+    call es_set_nfn_prop
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [rel s_getCurrentTex]
+    mov ecx, 17
+    mov r8d, NFN_WGPU_CTX_TEX
+    call es_set_nfn_prop
+    mov dword [r13 + VAL_TYPE], JVT_HOBJ
+    mov [r13 + VAL_DATA], r14
+    mov qword [r13 + VAL_LEN], 0
+.fail:
+    add rsp, 8
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; es_wgpu_exec_cmd(rdi=vm, esi=cmd_hobj_id)
+es_wgpu_exec_cmd:
+    push rbx
+    push r12
+    sub rsp, 8
+    mov rbx, rdi
+    cmp esi, VM_MAX_OBJS
+    jae .ret
+    imul rcx, rsi, HOBJ_SIZE
+    mov rax, [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA]
+    cmp rax, 16
+    jae .ret
+    shl rax, 5
+    lea r12, [rel g_wgpu_cmds]
+    add r12, rax
+    cmp dword [r12 + WGCMD_DRAWN], 0
+    je .ret
+    mov edi, [r12 + WGCMD_PIPE]
+    test edi, edi
+    js .ret
+    mov eax, [r12 + WGCMD_KIND]
+    cmp eax, 1
+    je .do_render
+    cmp eax, 2
+    jne .ret
+    mov esi, [r12 + WGCMD_WX]
+    mov edx, [r12 + WGCMD_WY]
+    mov ecx, [r12 + WGCMD_WZ]
+    mov r8d, [rel g_wgpu_ubuf_id]
+    mov r9d, [rel g_wgpu_sbuf_id]
+    call webgpu_dispatch
+    jmp .ret
+.do_render:
+    mov esi, [r12 + WGCMD_CANVAS]
+    test esi, esi
+    jns .cid_ok
+    mov esi, [rel g_wgpu_canvas_id]
+.cid_ok:
+    mov edx, [rel g_wgpu_ubuf_id]
+    call webgpu_present_canvas
+    mov rax, [rbx + VM_DOC]
+    test rax, rax
+    jz .ret
+    mov dword [rax + DOC_DIRTY], 1
+.ret:
+    add rsp, 8
+    pop r12
+    pop rbx
+    ret
+
+; es_exec_wgpu_nfn(rdi=vm, esi=nfn_id, rdx=this_val, rcx=args, r8d=argc, r9=out_val)
+es_exec_wgpu_nfn:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 136
+    mov rbx, rdi                ; vm
+    mov r14d, esi               ; nfn_id
+    mov r12, rdx                ; this_val
+    mov r13, r9                 ; out_val
+    mov [rsp + 72], rcx         ; args
+    mov [rsp + 80], r8          ; argc
+
+    cmp r14d, NFN_WGPU_REQ_DEV
+    je .wg_req_dev
+    cmp r14d, NFN_WGPU_SHADER
+    je .wg_shader
+    cmp r14d, NFN_WGPU_RPIPE
+    je .wg_rpipe
+    cmp r14d, NFN_WGPU_CPIPE
+    je .wg_cpipe
+    cmp r14d, NFN_WGPU_BUF
+    je .wg_buf
+    cmp r14d, NFN_WGPU_ENC
+    je .wg_enc
+    cmp r14d, NFN_WGPU_WRITE_BUF
+    je .wg_write_buf
+    cmp r14d, NFN_WGPU_SUBMIT
+    je .wg_submit
+    cmp r14d, NFN_WGPU_CTX_CFG
+    je .wg_ctx_cfg
+    cmp r14d, NFN_WGPU_CTX_TEX
+    je .wg_ctx_tex
+    cmp r14d, NFN_WGPU_TEX_VIEW
+    je .wg_tex_view
+    cmp r14d, NFN_WGPU_BEGIN_RP
+    je .wg_begin_rp
+    cmp r14d, NFN_WGPU_BEGIN_CP
+    je .wg_begin_cp
+    cmp r14d, NFN_WGPU_FINISH
+    je .wg_finish
+    cmp r14d, NFN_WGPU_PASS_PIPE
+    je .wg_pass_pipe
+    cmp r14d, NFN_WGPU_RP_DRAW
+    je .wg_rp_draw
+    cmp r14d, NFN_WGPU_CP_DISP
+    je .wg_cp_disp
+    jmp .done                   ; NFN_WGPU_NOOP
+
+.wg_req_dev:
+    mov edi, 1
+    test r12, r12
+    jz .wrd_call
+    cmp dword [r12 + VAL_TYPE], JVT_HOBJ
+    jne .wrd_call
+    mov eax, [r12 + VAL_DATA]
+    cmp eax, VM_MAX_OBJS
+    jae .wrd_call
+    imul rcx, rax, HOBJ_SIZE
+    mov edi, [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA]
+.wrd_call:
+    call webgpu_request_device
+    ; Create queue HOBJ
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .done
+    mov r15d, eax               ; queue_id
+    mov rdi, rbx
+    mov esi, r15d
+    lea rdx, [rel s_writeBuffer]
+    mov ecx, 11
+    mov r8d, NFN_WGPU_WRITE_BUF
+    call es_set_nfn_prop
+    mov rdi, rbx
+    mov esi, r15d
+    lea rdx, [rel s_submit]
+    mov ecx, 6
+    mov r8d, NFN_WGPU_SUBMIT
+    call es_set_nfn_prop
+
+    ; Create device HOBJ
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .done
+    mov r14d, eax               ; dev_id
+    ; dev.queue = queue_id
+    mov dword [rsp + VAL_TYPE], JVT_HOBJ
+    mov [rsp + VAL_DATA], r15
+    mov qword [rsp + VAL_LEN], 0
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [rel s_queue]
+    mov ecx, 5
+    mov r8, rsp
+    call vm_hobj_set
+    ; dev.avx2 = webgpu_has_avx2()
+    call webgpu_has_avx2
+    mov dword [rsp + VAL_TYPE], JVT_BOOL
+    mov [rsp + VAL_DATA], rax
+    mov qword [rsp + VAL_LEN], 0
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [rel s_avx2]
+    mov ecx, 4
+    mov r8, rsp
+    call vm_hobj_set
+    ; Attach device methods
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [rel s_createShaderMod]
+    mov ecx, 18
+    mov r8d, NFN_WGPU_SHADER
+    call es_set_nfn_prop
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [rel s_createRenderPipe]
+    mov ecx, 20
+    mov r8d, NFN_WGPU_RPIPE
+    call es_set_nfn_prop
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [rel s_createCompPipe]
+    mov ecx, 21
+    mov r8d, NFN_WGPU_CPIPE
+    call es_set_nfn_prop
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [rel s_createBuffer]
+    mov ecx, 12
+    mov r8d, NFN_WGPU_BUF
+    call es_set_nfn_prop
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [rel s_createCmdEnc]
+    mov ecx, 20
+    mov r8d, NFN_WGPU_ENC
+    call es_set_nfn_prop
+    ; Wrap device HOBJ in resolved Promise
+    mov dword [rsp + VAL_TYPE], JVT_HOBJ
+    mov [rsp + VAL_DATA], r14
+    mov qword [rsp + VAL_LEN], 0
+    mov rdi, rbx
+    mov rsi, rsp
+    mov rdx, r13
+    call vm_promise_wrap
+    jmp .done
+
+.wg_shader:
+    cmp qword [rsp + 80], 1
+    jb .done
+    mov r15, [rsp + 72]
+    cmp dword [r15 + VAL_TYPE], JVT_HOBJ
+    jne .done
+    mov r14d, [r15 + VAL_DATA]  ; desc_id
+    ; code
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [rel s_code_k]
+    mov ecx, 4
+    mov r8, rsp
+    call vm_hobj_get
+    test eax, eax
+    jz .done
+    mov rdi, rbx
+    mov rsi, rsp
+    lea rdx, [rsp + 88]         ; code_ptr
+    lea rcx, [rsp + 96]         ; code_len
+    call val_to_str
+    ; optional label
+    lea rax, [rel s_wgsl_def]
+    mov [rsp + 104], rax
+    mov qword [rsp + 112], 4
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [rel s_label]
+    mov ecx, 5
+    lea r8, [rsp + 24]
+    call vm_hobj_get
+    test eax, eax
+    jz .wsh_call
+    mov rdi, rbx
+    lea rsi, [rsp + 24]
+    lea rdx, [rsp + 104]
+    lea rcx, [rsp + 112]
+    call val_to_str
+.wsh_call:
+    mov rdi, [rsp + 88]
+    mov esi, [rsp + 96]
+    mov rdx, [rsp + 104]
+    mov ecx, [rsp + 112]
+    call webgpu_create_shader
+    mov r15d, eax               ; shader_id
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .done
+    imul rcx, rax, HOBJ_SIZE
+    movsxd rdx, r15d
+    mov [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA], rdx
+    mov dword [r13 + VAL_TYPE], JVT_HOBJ
+    mov [r13 + VAL_DATA], rax
+    mov qword [r13 + VAL_LEN], 0
+    jmp .done
+
+.wg_rpipe:
+    mov dword [rsp + 120], 1    ; kind = 1 (render/fragment)
+    lea rdx, [rel s_fragment_k]
+    mov ecx, 8
+    jmp .wg_mk_pipe
+.wg_cpipe:
+    mov dword [rsp + 120], 0    ; kind = 0 (compute)
+    lea rdx, [rel s_compute_k]
+    mov ecx, 7
+.wg_mk_pipe:
+    cmp qword [rsp + 80], 1
+    jb .done
+    mov r15, [rsp + 72]
+    cmp dword [r15 + VAL_TYPE], JVT_HOBJ
+    jne .done
+    mov rdi, rbx
+    mov esi, [r15 + VAL_DATA]
+    mov r8, rsp
+    call vm_hobj_get
+    test eax, eax
+    jz .done
+    cmp dword [rsp + VAL_TYPE], JVT_HOBJ
+    jne .done
+    mov rdi, rbx
+    mov esi, [rsp + VAL_DATA]
+    lea rdx, [rel s_module_k]
+    mov ecx, 6
+    lea r8, [rsp + 24]
+    call vm_hobj_get
+    test eax, eax
+    jz .done
+    cmp dword [rsp + 24 + VAL_TYPE], JVT_HOBJ
+    jne .done
+    mov eax, [rsp + 24 + VAL_DATA]
+    cmp eax, VM_MAX_OBJS
+    jae .done
+    imul rcx, rax, HOBJ_SIZE
+    mov edi, [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA]
+    mov esi, [rsp + 120]
+    call webgpu_create_pipeline
+    mov r15d, eax               ; pipe_id
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .done
+    imul rcx, rax, HOBJ_SIZE
+    movsxd rdx, r15d
+    mov [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA], rdx
+    mov edx, [rsp + 120]
+    mov [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA2], rdx
+    mov dword [r13 + VAL_TYPE], JVT_HOBJ
+    mov [r13 + VAL_DATA], rax
+    mov qword [r13 + VAL_LEN], 0
+    jmp .done
+
+.wg_buf:
+    cmp qword [rsp + 80], 1
+    jb .done
+    mov r15, [rsp + 72]
+    cmp dword [r15 + VAL_TYPE], JVT_HOBJ
+    jne .done
+    mov r14d, [r15 + VAL_DATA]
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [rel s_size_k]
+    mov ecx, 4
+    mov r8, rsp
+    call vm_hobj_get
+    test eax, eax
+    jz .done
+    mov rdi, rsp
+    call val_to_int
+    mov [rsp + 88], rax         ; byte_size
+    mov qword [rsp + 96], 0     ; usage
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [rel s_usage_k]
+    mov ecx, 5
+    lea r8, [rsp + 24]
+    call vm_hobj_get
+    test eax, eax
+    jz .wb_call
+    lea rdi, [rsp + 24]
+    call val_to_int
+    mov [rsp + 96], rax
+.wb_call:
+    mov rdi, [rsp + 88]
+    mov esi, [rsp + 96]
+    call webgpu_create_buffer
+    mov r15d, eax               ; buf_id
+    test r15d, r15d
+    js .wb_wrap
+    mov eax, [rsp + 96]
+    test eax, 0x40              ; GPUBufferUsage.UNIFORM
+    jz .wb_chk_s
+    mov [rel g_wgpu_ubuf_id], r15d
+.wb_chk_s:
+    test eax, 0x80              ; GPUBufferUsage.STORAGE
+    jz .wb_wrap
+    mov [rel g_wgpu_sbuf_id], r15d
+.wb_wrap:
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .done
+    imul rcx, rax, HOBJ_SIZE
+    movsxd rdx, r15d
+    mov [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA], rdx
+    mov rdx, [rsp + 96]
+    mov [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA2], rdx
+    mov dword [r13 + VAL_TYPE], JVT_HOBJ
+    mov [r13 + VAL_DATA], rax
+    mov qword [r13 + VAL_LEN], 0
+    jmp .done
+
+.wg_write_buf:
+    cmp qword [rsp + 80], 3
+    jb .done
+    mov r15, [rsp + 72]
+    cmp dword [r15 + VAL_TYPE], JVT_HOBJ
+    jne .done
+    mov eax, [r15 + VAL_DATA]
+    cmp eax, VM_MAX_OBJS
+    jae .done
+    imul rcx, rax, HOBJ_SIZE
+    mov r14d, [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA]    ; buf_id
+    mov eax, [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA2]    ; usage
+    test eax, 0x40
+    jz .wwb_s
+    mov [rel g_wgpu_ubuf_id], r14d
+.wwb_s:
+    test eax, 0x80
+    jz .wwb_off
+    mov [rel g_wgpu_sbuf_id], r14d
+.wwb_off:
+    lea rdi, [r15 + VAL_SIZE]
+    call val_to_int
+    mov [rsp + 88], rax         ; offset
+    lea r8, [r15 + VAL_SIZE * 2]
+    cmp dword [r8 + VAL_TYPE], JVT_BYTES
+    je .wwb_bytes
+    cmp dword [r8 + VAL_TYPE], JVT_HOBJ
+    jne .done
+    mov eax, [r8 + VAL_DATA]
+    cmp eax, VM_MAX_OBJS
+    jae .done
+    imul rcx, rax, HOBJ_SIZE
+    test dword [rbx + VM_OBJS_OFF + rcx + HOBJ_FLAGS], OBJF_ARRAYBUF
+    jz .done
+    mov rdx, [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA]
+    mov rcx, [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA2]
+    jmp .wwb_go
+.wwb_bytes:
+    mov rdx, [r8 + VAL_DATA]
+    mov rcx, [r8 + VAL_LEN]
+.wwb_go:
+    mov edi, r14d
+    mov rsi, [rsp + 88]
+    call webgpu_write_buffer
+    jmp .done
+
+.wg_submit:
+    cmp qword [rsp + 80], 1
+    jb .done
+    mov r15, [rsp + 72]
+    cmp dword [r15 + VAL_TYPE], JVT_ARR
+    je .wsub_arr
+    cmp dword [r15 + VAL_TYPE], JVT_HOBJ
+    jne .done
+    mov rdi, rbx
+    mov esi, [r15 + VAL_DATA]
+    call es_wgpu_exec_cmd
+    jmp .done
+.wsub_arr:
+    mov r14d, [r15 + VAL_DATA]
+    cmp r14d, VM_MAX_ARRS
+    jae .done
+    shl r14, 5
+    mov eax, [rbx + VM_ARRS_OFF + r14 + HARR_LEN]
+    mov [rsp + 88], eax
+    mov r14d, [r15 + VAL_DATA]  ; arr_id
+    xor r15d, r15d
+.wsub_l:
+    cmp r15d, [rsp + 88]
+    jae .done
+    mov rdi, rbx
+    mov esi, r14d
+    mov edx, r15d
+    mov rcx, rsp
+    call vm_harr_get
+    cmp dword [rsp + VAL_TYPE], JVT_HOBJ
+    jne .wsub_n
+    mov rdi, rbx
+    mov esi, [rsp + VAL_DATA]
+    call es_wgpu_exec_cmd
+.wsub_n:
+    inc r15d
+    jmp .wsub_l
+
+.wg_ctx_cfg:
+    test r12, r12
+    jz .done
+    cmp dword [r12 + VAL_TYPE], JVT_HOBJ
+    jne .done
+    mov eax, [r12 + VAL_DATA]
+    cmp eax, VM_MAX_OBJS
+    jae .done
+    imul rcx, rax, HOBJ_SIZE
+    mov eax, [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA]
+    mov [rel g_wgpu_canvas_id], eax
+    jmp .done
+
+.wg_ctx_tex:
+    mov r15d, [rel g_wgpu_canvas_id]
+    test r12, r12
+    jz .wct_mk
+    cmp dword [r12 + VAL_TYPE], JVT_HOBJ
+    jne .wct_mk
+    mov eax, [r12 + VAL_DATA]
+    cmp eax, VM_MAX_OBJS
+    jae .wct_mk
+    imul rcx, rax, HOBJ_SIZE
+    mov r15d, [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA]
+.wct_mk:
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .done
+    mov r14d, eax
+    imul rcx, rax, HOBJ_SIZE
+    movsxd rdx, r15d
+    mov [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA], rdx
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [rel s_createView]
+    mov ecx, 10
+    mov r8d, NFN_WGPU_TEX_VIEW
+    call es_set_nfn_prop
+    mov dword [r13 + VAL_TYPE], JVT_HOBJ
+    mov [r13 + VAL_DATA], r14
+    mov qword [r13 + VAL_LEN], 0
+    jmp .done
+
+.wg_tex_view:
+    mov r15d, [rel g_wgpu_canvas_id]
+    test r12, r12
+    jz .wtv_mk
+    cmp dword [r12 + VAL_TYPE], JVT_HOBJ
+    jne .wtv_mk
+    mov eax, [r12 + VAL_DATA]
+    cmp eax, VM_MAX_OBJS
+    jae .wtv_mk
+    imul rcx, rax, HOBJ_SIZE
+    mov r15d, [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA]
+.wtv_mk:
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .done
+    mov r14d, eax
+    imul rcx, rax, HOBJ_SIZE
+    movsxd rdx, r15d
+    mov [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA], rdx
+    mov dword [rsp + VAL_TYPE], JVT_INT
+    mov [rsp + VAL_DATA], rdx
+    mov qword [rsp + VAL_LEN], 0
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [rel s_dunder_canvasId]
+    mov ecx, 10
+    mov r8, rsp
+    call vm_hobj_set
+    mov dword [r13 + VAL_TYPE], JVT_HOBJ
+    mov [r13 + VAL_DATA], r14
+    mov qword [r13 + VAL_LEN], 0
+    jmp .done
+
+.wg_enc:
+    mov r15d, [rel g_wgpu_cmd_next]
+    and r15d, 15
+    inc dword [rel g_wgpu_cmd_next]
+    mov eax, r15d
+    shl rax, 5
+    lea r8, [rel g_wgpu_cmds]
+    add r8, rax
+    mov dword [r8 + WGCMD_KIND], 0
+    mov dword [r8 + WGCMD_PIPE], -1
+    mov eax, [rel g_wgpu_canvas_id]
+    mov [r8 + WGCMD_CANVAS], eax
+    mov dword [r8 + WGCMD_WX], 1
+    mov dword [r8 + WGCMD_WY], 1
+    mov dword [r8 + WGCMD_WZ], 1
+    mov dword [r8 + WGCMD_DRAWN], 0
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .done
+    mov r14d, eax
+    imul rcx, rax, HOBJ_SIZE
+    mov [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA], r15
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [rel s_beginRenderPass]
+    mov ecx, 15
+    mov r8d, NFN_WGPU_BEGIN_RP
+    call es_set_nfn_prop
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [rel s_beginCompPass]
+    mov ecx, 16
+    mov r8d, NFN_WGPU_BEGIN_CP
+    call es_set_nfn_prop
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [rel s_finish]
+    mov ecx, 6
+    mov r8d, NFN_WGPU_FINISH
+    call es_set_nfn_prop
+    mov dword [r13 + VAL_TYPE], JVT_HOBJ
+    mov [r13 + VAL_DATA], r14
+    mov qword [r13 + VAL_LEN], 0
+    jmp .done
+
+.wg_begin_rp:
+    test r12, r12
+    jz .done
+    cmp dword [r12 + VAL_TYPE], JVT_HOBJ
+    jne .done
+    mov eax, [r12 + VAL_DATA]
+    cmp eax, VM_MAX_OBJS
+    jae .done
+    imul rcx, rax, HOBJ_SIZE
+    mov r15, [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA] ; slot (0..15)
+    cmp r15, 16
+    jae .done
+    mov rax, r15
+    shl rax, 5
+    lea r8, [rel g_wgpu_cmds]
+    add r8, rax
+    mov dword [r8 + WGCMD_KIND], 1
+    mov dword [r8 + WGCMD_DRAWN], 0
+    mov eax, [rel g_wgpu_canvas_id]
+    mov [r8 + WGCMD_CANVAS], eax
+    ; Optional desc.colorAttachments[0].view.__canvasId
+    cmp qword [rsp + 80], 1
+    jb .wbr_mk
+    mov r9, [rsp + 72]
+    cmp dword [r9 + VAL_TYPE], JVT_HOBJ
+    jne .wbr_mk
+    mov rdi, rbx
+    mov esi, [r9 + VAL_DATA]
+    lea rdx, [rel s_colorAttach]
+    mov ecx, 16
+    mov r8, rsp
+    call vm_hobj_get
+    test eax, eax
+    jz .wbr_mk
+    cmp dword [rsp + VAL_TYPE], JVT_ARR
+    jne .wbr_mk
+    mov rdi, rbx
+    mov esi, [rsp + VAL_DATA]
+    xor edx, edx
+    lea rcx, [rsp + 24]
+    call vm_harr_get
+    cmp dword [rsp + 24 + VAL_TYPE], JVT_HOBJ
+    jne .wbr_mk
+    mov rdi, rbx
+    mov esi, [rsp + 24 + VAL_DATA]
+    lea rdx, [rel s_view_k]
+    mov ecx, 4
+    lea r8, [rsp + 48]
+    call vm_hobj_get
+    test eax, eax
+    jz .wbr_mk
+    cmp dword [rsp + 48 + VAL_TYPE], JVT_HOBJ
+    jne .wbr_mk
+    mov eax, [rsp + 48 + VAL_DATA]
+    cmp eax, VM_MAX_OBJS
+    jae .wbr_mk
+    imul rcx, rax, HOBJ_SIZE
+    mov eax, [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA]
+    test eax, eax
+    js .wbr_mk
+    mov rcx, r15
+    shl rcx, 5
+    lea r8, [rel g_wgpu_cmds]
+    mov [r8 + rcx + WGCMD_CANVAS], eax
+.wbr_mk:
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .done
+    mov r14d, eax
+    imul rcx, rax, HOBJ_SIZE
+    mov [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA], r15
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [rel s_setPipeline]
+    mov ecx, 11
+    mov r8d, NFN_WGPU_PASS_PIPE
+    call es_set_nfn_prop
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [rel s_draw]
+    mov ecx, 4
+    mov r8d, NFN_WGPU_RP_DRAW
+    call es_set_nfn_prop
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [rel s_end_k]
+    mov ecx, 3
+    mov r8d, NFN_WGPU_NOOP
+    call es_set_nfn_prop
+    mov dword [r13 + VAL_TYPE], JVT_HOBJ
+    mov [r13 + VAL_DATA], r14
+    mov qword [r13 + VAL_LEN], 0
+    jmp .done
+
+.wg_begin_cp:
+    test r12, r12
+    jz .done
+    cmp dword [r12 + VAL_TYPE], JVT_HOBJ
+    jne .done
+    mov eax, [r12 + VAL_DATA]
+    cmp eax, VM_MAX_OBJS
+    jae .done
+    imul rcx, rax, HOBJ_SIZE
+    mov r15, [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA]
+    cmp r15, 16
+    jae .done
+    mov rax, r15
+    shl rax, 5
+    lea r8, [rel g_wgpu_cmds]
+    add r8, rax
+    mov dword [r8 + WGCMD_KIND], 2
+    mov dword [r8 + WGCMD_DRAWN], 0
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .done
+    mov r14d, eax
+    imul rcx, rax, HOBJ_SIZE
+    mov [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA], r15
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [rel s_setPipeline]
+    mov ecx, 11
+    mov r8d, NFN_WGPU_PASS_PIPE
+    call es_set_nfn_prop
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [rel s_dispatchWg]
+    mov ecx, 18
+    mov r8d, NFN_WGPU_CP_DISP
+    call es_set_nfn_prop
+    mov rdi, rbx
+    mov esi, r14d
+    lea rdx, [rel s_end_k]
+    mov ecx, 3
+    mov r8d, NFN_WGPU_NOOP
+    call es_set_nfn_prop
+    mov dword [r13 + VAL_TYPE], JVT_HOBJ
+    mov [r13 + VAL_DATA], r14
+    mov qword [r13 + VAL_LEN], 0
+    jmp .done
+
+.wg_finish:
+    test r12, r12
+    jz .done
+    mov rdi, r13
+    mov rsi, r12
+    call val_copy
+    jmp .done
+
+.wg_pass_pipe:
+    test r12, r12
+    jz .done
+    cmp qword [rsp + 80], 1
+    jb .done
+    cmp dword [r12 + VAL_TYPE], JVT_HOBJ
+    jne .done
+    mov eax, [r12 + VAL_DATA]
+    cmp eax, VM_MAX_OBJS
+    jae .done
+    imul rcx, rax, HOBJ_SIZE
+    mov r15, [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA]
+    cmp r15, 16
+    jae .done
+    mov r9, [rsp + 72]
+    cmp dword [r9 + VAL_TYPE], JVT_HOBJ
+    jne .done
+    mov eax, [r9 + VAL_DATA]
+    cmp eax, VM_MAX_OBJS
+    jae .done
+    imul rcx, rax, HOBJ_SIZE
+    mov edx, [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA]
+    shl r15, 5
+    lea r8, [rel g_wgpu_cmds]
+    mov [r8 + r15 + WGCMD_PIPE], edx
+    jmp .done
+
+.wg_rp_draw:
+    test r12, r12
+    jz .done
+    cmp dword [r12 + VAL_TYPE], JVT_HOBJ
+    jne .done
+    mov eax, [r12 + VAL_DATA]
+    cmp eax, VM_MAX_OBJS
+    jae .done
+    imul rcx, rax, HOBJ_SIZE
+    mov r15, [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA]
+    cmp r15, 16
+    jae .done
+    shl r15, 5
+    lea r8, [rel g_wgpu_cmds]
+    mov dword [r8 + r15 + WGCMD_DRAWN], 1
+    jmp .done
+
+.wg_cp_disp:
+    test r12, r12
+    jz .done
+    cmp dword [r12 + VAL_TYPE], JVT_HOBJ
+    jne .done
+    mov eax, [r12 + VAL_DATA]
+    cmp eax, VM_MAX_OBJS
+    jae .done
+    imul rcx, rax, HOBJ_SIZE
+    mov r15, [rbx + VM_OBJS_OFF + rcx + HOBJ_EXTRA]
+    cmp r15, 16
+    jae .done
+    shl r15, 5
+    lea r14, [rel g_wgpu_cmds]
+    add r14, r15
+    mov dword [r14 + WGCMD_WX], 1
+    mov dword [r14 + WGCMD_WY], 1
+    mov dword [r14 + WGCMD_WZ], 1
+    mov dword [r14 + WGCMD_DRAWN], 1
+    mov r15, [rsp + 72]
+    cmp qword [rsp + 80], 1
+    jb .done
+    mov rdi, r15
+    call val_to_int
+    mov [r14 + WGCMD_WX], eax
+    cmp qword [rsp + 80], 2
+    jb .done
+    lea rdi, [r15 + VAL_SIZE]
+    call val_to_int
+    mov [r14 + WGCMD_WY], eax
+    cmp qword [rsp + 80], 3
+    jb .done
+    lea rdi, [r15 + VAL_SIZE * 2]
+    call val_to_int
+    mov [r14 + WGCMD_WZ], eax
+    jmp .done
+
+.done:
+    add rsp, 136
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; ============================================================================
+; es_throw_err(rdi=vm, esi=ctor_obj_id, rdx=msg_ptr, rcx=msg_len)
+; Throws a real Error/TypeError/SyntaxError/ReferenceError/RangeError object!
+; ============================================================================
+es_throw_err:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 32
+    mov rbx, rdi
+    mov r12d, esi
+    mov r13, rdx
+    mov r14, rcx
+
+    cmp dword [rbx + VM_ERROR], 0
+    jne .et_done
+    mov rdi, rbx
+    call vm_hobj_new
+    test eax, eax
+    js .et_done
+    mov r15d, eax
+    imul rcx, rax, HOBJ_SIZE
+    or dword [rbx + VM_OBJS_OFF + rcx + HOBJ_FLAGS], OBJF_ERROR
+
+    ; Pick error name string from ctor_obj_id
+    lea r8, [rel s_Error]
+    mov r9d, 5
+    cmp r12d, OBJ_TYPEERROR_CTOR
+    jne .et_c2
+    lea r8, [rel s_TypeError]
+    mov r9d, 9
+    jmp .et_sn
+.et_c2:
+    cmp r12d, OBJ_RANGEERROR_CTOR
+    jne .et_c3
+    lea r8, [rel s_RangeError]
+    mov r9d, 10
+    jmp .et_sn
+.et_c3:
+    cmp r12d, OBJ_SYNTAXERR_CTOR
+    jne .et_c4
+    lea r8, [rel s_SyntaxError]
+    mov r9d, 11
+    jmp .et_sn
+.et_c4:
+    cmp r12d, OBJ_REFERROR_CTOR
+    jne .et_sn
+    lea r8, [rel s_ReferenceError]
+    mov r9d, 14
+.et_sn:
+    mov dword [rsp + VAL_TYPE], JVT_STR
+    mov [rsp + VAL_DATA], r8
+    mov [rsp + VAL_LEN], r9
+    mov rdi, rbx
+    mov esi, r15d
+    lea rdx, [rel s_name]
+    mov ecx, 4
+    mov r8, rsp
+    call vm_hobj_set
+
+    ; .message
+    mov rdi, rbx
+    mov rsi, r13
+    mov rdx, r14
+    call vm_arena_strdup
+    mov dword [rsp + VAL_TYPE], JVT_STR
+    mov [rsp + VAL_DATA], rax
+    mov [rsp + VAL_LEN], r14
+    mov rdi, rbx
+    mov esi, r15d
+    lea rdx, [rel s_message]
+    mov ecx, 7
+    mov r8, rsp
+    call vm_hobj_set
+
+    ; .constructor = JVT_OBJ(ctor_obj_id)
+    mov dword [rsp + VAL_TYPE], JVT_OBJ
+    mov [rsp + VAL_DATA], r12
+    mov qword [rsp + VAL_LEN], 0
+    mov rdi, rbx
+    mov esi, r15d
+    lea rdx, [rel s_constructor]
+    mov ecx, 11
+    mov r8, rsp
+    call vm_hobj_set
+
+    ; __proto__ = Error.prototype
+    mov dword [rsp + VAL_TYPE], JVT_HOBJ
+    mov eax, [rbx + VM_PROTO_ERR]
+    mov [rsp + VAL_DATA], rax
+    mov rdi, rbx
+    mov esi, r15d
+    lea rdx, [rel s_dunder_proto]
+    mov ecx, 9
+    mov r8, rsp
+    call vm_hobj_set
+
+    ; Set VM_THROW_VAL and VM_ERROR = 2
+    mov dword [rbx + VM_THROW_VAL + VAL_TYPE], JVT_HOBJ
+    mov [rbx + VM_THROW_VAL + VAL_DATA], r15
+    mov qword [rbx + VM_THROW_VAL + VAL_LEN], 0
+    mov rax, r14
+    cmp rax, 63
+    jbe .et_ml
+    mov eax, 63
+.et_ml:
+    mov [rbx + VM_ERR_LEN], eax
+    lea rdi, [rbx + VM_ERR_MSG]
+    mov rsi, r13
+    mov rdx, rax
+    push rax
+    call mem_copy
+    pop rax
+    mov byte [rbx + VM_ERR_MSG + rax], 0
+    mov dword [rbx + VM_ERROR], 2
+.et_done:
+    add rsp, 32
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
     ret
 
 ; ============================================================================
@@ -10592,6 +13114,132 @@ es_dom_get_prop:
     jmp .hit
 
 .g_nt:
+    ; HTMLMediaElement properties on <video> / <audio>
+    mov r8, [rsp]
+    mov eax, [r8 + NODE_TAG_ID]
+    cmp eax, TAG_VIDEO
+    je .g_media
+    cmp eax, TAG_AUDIO
+    jne .g_nt_real
+.g_media:
+    sub rsp, 64
+    mov edi, [r8 + NODE_IMG_INDEX]
+    cmp edi, 4
+    jb .gm_sl
+    xor edi, edi
+.gm_sl:
+    mov rsi, rsp
+    call mp4_video_get_state
+    test eax, eax
+    jz .gm_chk
+    ; Inactive slot -> zero state (paused=true)
+    mov rdi, rsp
+    mov esi, 64
+    call mem_zero
+.gm_chk:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_currentTime_k]
+    mov ecx, 11
+    call str_eq
+    test eax, eax
+    jz .gm_dur
+    mov eax, [rsp + 12]
+    cvtsi2sd xmm0, rax
+    divsd xmm0, [rel es_f64_1000]
+    mov dword [r15 + VAL_TYPE], JVT_FLOAT
+    movsd [r15 + VAL_DATA], xmm0
+    add rsp, 64
+    jmp .hit
+.gm_dur:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_duration_k]
+    mov ecx, 8
+    call str_eq
+    test eax, eax
+    jz .gm_paused
+    mov eax, [rsp + 16]
+    cvtsi2sd xmm0, rax
+    divsd xmm0, [rel es_f64_1000]
+    mov dword [r15 + VAL_TYPE], JVT_FLOAT
+    movsd [r15 + VAL_DATA], xmm0
+    add rsp, 64
+    jmp .hit
+.gm_paused:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_paused_k]
+    mov ecx, 6
+    call str_eq
+    test eax, eax
+    jz .gm_muted
+    xor eax, eax
+    cmp dword [rsp + 0], 0
+    sete al
+    mov dword [r15 + VAL_TYPE], JVT_BOOL
+    mov [r15 + VAL_DATA], rax
+    add rsp, 64
+    jmp .hit
+.gm_muted:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_muted_k]
+    mov ecx, 5
+    call str_eq
+    test eax, eax
+    jz .gm_ended
+    xor eax, eax
+    cmp dword [rsp + 4], 0
+    setne al
+    mov dword [r15 + VAL_TYPE], JVT_BOOL
+    mov [r15 + VAL_DATA], rax
+    add rsp, 64
+    jmp .hit
+.gm_ended:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_ended_k]
+    mov ecx, 5
+    call str_eq
+    test eax, eax
+    jz .gm_vw
+    xor eax, eax
+    cmp dword [rsp + 8], 0
+    setne al
+    mov dword [r15 + VAL_TYPE], JVT_BOOL
+    mov [r15 + VAL_DATA], rax
+    add rsp, 64
+    jmp .hit
+.gm_vw:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_videoWidth_k]
+    mov ecx, 10
+    call str_eq
+    test eax, eax
+    jz .gm_vh
+    mov eax, [rsp + 20]
+    mov dword [r15 + VAL_TYPE], JVT_INT
+    mov [r15 + VAL_DATA], rax
+    add rsp, 64
+    jmp .hit
+.gm_vh:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_videoHeight_k]
+    mov ecx, 11
+    call str_eq
+    test eax, eax
+    jz .gm_done
+    mov eax, [rsp + 24]
+    mov dword [r15 + VAL_TYPE], JVT_INT
+    mov [r15 + VAL_DATA], rax
+    add rsp, 64
+    jmp .hit
+.gm_done:
+    add rsp, 64
+.g_nt_real:
     ; nodeType (W3C: 1=ELEMENT, 3=TEXT, 8=COMMENT, 9=DOCUMENT, 11=FRAGMENT)
     mov rdi, r13
     mov rsi, r14
@@ -11225,6 +13873,67 @@ es_dom_set_prop:
     jmp .hit
 
 .set_expando:
+    ; HTMLMediaElement setters on <video> / <audio>: currentTime, muted
+    mov r8, [rbx + VM_DOC]
+    cmp r12d, [r8 + DOC_NODE_COUNT]
+    jae .set_expando_real
+    mov r9, [r8 + DOC_NODES_PTR]
+    movsxd rax, r12d
+    shl rax, 7
+    lea r8, [r9 + rax]
+    mov eax, [r8 + NODE_TAG_ID]
+    cmp eax, TAG_VIDEO
+    je .sm_chk
+    cmp eax, TAG_AUDIO
+    jne .set_expando_real
+.sm_chk:
+    mov [rsp + 16], r8
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_currentTime_k]
+    mov ecx, 11
+    call str_eq
+    test eax, eax
+    jz .sm_muted
+    mov rdi, r15
+    call val_to_f64
+    mulsd xmm0, [rel es_f64_1000]
+    cvttsd2si edx, xmm0
+    mov r8, [rsp + 16]
+    mov edi, [r8 + NODE_IMG_INDEX]
+    cmp edi, 4
+    jb .sm_sk
+    xor edi, edi
+.sm_sk:
+    mov esi, 3                  ; cmd=3 seek
+    call mp4_video_control
+    mov r8, [rbx + VM_DOC]
+    mov dword [r8 + DOC_DIRTY], 1
+    jmp .hit
+.sm_muted:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel s_muted_k]
+    mov ecx, 5
+    call str_eq
+    test eax, eax
+    jz .set_expando_real
+    mov rdi, r15
+    call val_is_truthy
+    mov edx, eax
+    mov r8, [rsp + 16]
+    mov edi, [r8 + NODE_IMG_INDEX]
+    cmp edi, 4
+    jb .sm_mt
+    xor edi, edi
+.sm_mt:
+    mov esi, 5                  ; cmd=5 set mute
+    call mp4_video_control
+    mov r8, [rbx + VM_DOC]
+    mov dword [r8 + DOC_DIRTY], 1
+    jmp .hit
+
+.set_expando_real:
     ; Store arbitrary property in node's expando HOBJ!
     mov rdi, rbx
     mov esi, r12d
@@ -11915,6 +14624,54 @@ es_dom_method:
     jmp .handled
 
 .dm_fb_real:
+    ; HTMLMediaElement methods on <video> / <audio>: play(), pause()
+    mov r8, [rbx + VM_DOC]
+    mov eax, [rsp + 32]
+    cmp eax, [r8 + DOC_NODE_COUNT]
+    jae .dm_fb_focus
+    mov r9, [r8 + DOC_NODES_PTR]
+    movsxd rcx, eax
+    shl rcx, 7
+    lea r8, [r9 + rcx]
+    mov eax, [r8 + NODE_TAG_ID]
+    cmp eax, TAG_VIDEO
+    je .dm_med
+    cmp eax, TAG_AUDIO
+    jne .dm_fb_focus
+.dm_med:
+    mov [rsp + 40], r8
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel s_play_k]
+    mov ecx, 4
+    call str_eq
+    test eax, eax
+    jz .dm_med_pause
+    mov esi, 1                  ; cmd=1 play
+    jmp .dm_med_go
+.dm_med_pause:
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel s_pause_k]
+    mov ecx, 5
+    call str_eq
+    test eax, eax
+    jz .dm_fb_focus
+    mov esi, 2                  ; cmd=2 pause
+.dm_med_go:
+    mov r8, [rsp + 40]
+    mov edi, [r8 + NODE_IMG_INDEX]
+    cmp edi, 4
+    jb .dm_med_sl
+    xor edi, edi
+.dm_med_sl:
+    xor edx, edx
+    call mp4_video_control
+    mov r8, [rbx + VM_DOC]
+    mov dword [r8 + DOC_DIRTY], 1
+    jmp .handled
+
+.dm_fb_focus:
     ; focus() / blur() -> no-op success
     mov rdi, r14
     mov rsi, r15

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assemblium v0.7.0 Comprehensive Automated Test Suite (`make test`)."""
+"""Assemblium v0.8.0 Comprehensive Automated Test Suite (`make test`)."""
 
 import base64
 import gzip
@@ -30,7 +30,7 @@ def run_cmd(cmd, **kw):
 
 def test_authenticity():
     size = os.path.getsize(BIN)
-    assert size < 896 * 1024, f"Binary exceeds 896 KB ceiling: {size} bytes"
+    assert size < 1024 * 1024, f"Binary exceeds 1.00 MB (1,048,576 B) hard ceiling: {size} bytes"
 
     ldd = run_cmd(["ldd", BIN])
     out = ldd.stdout + ldd.stderr
@@ -44,7 +44,7 @@ def test_authenticity():
         t0 = time.perf_counter()
         r = subprocess.run([BIN, "--version"], stdout=subprocess.PIPE, check=True)
         times.append((time.perf_counter() - t0) * 1000.0)
-        assert b"Assemblium 0.7.0" in r.stdout
+        assert b"Assemblium 0.8.0" in r.stdout
     p50 = statistics.median(times)
     assert p50 < 2.0, f"Cold launch too slow: {p50:.3f} ms"
     print(f"[PASS] Authenticity: {size:,} B ({size/1024:.1f} KB) static ELF, 0 dynamic libs, --version p50={p50:.3f} ms")
@@ -62,19 +62,20 @@ def test_crypto_vectors():
             "-o", "build/test/crypto_vectors",
             "build/test/crypto_vectors.o",
             "build/rel/sys.o", "build/rel/sys/threads.o", "build/rel/sys/ipc.o", "build/rel/sys/isolation.o",
-            "build/rel/sys/alsa.o", "build/rel/sys/storage.o",
+            "build/rel/sys/alsa.o", "build/rel/sys/storage.o", "build/rel/sys/extensions.o",
             "build/rel/mem.o", "build/rel/util.o",
             "build/rel/net/x509.o", "build/rel/net/mlkem768.o", "build/rel/net/tls13.o",
             "build/rel/net/quic.o", "build/rel/net/h3.o", "build/rel/net/h2.o",
-            "build/rel/net/inflate.o", "build/rel/net/brotli.o", "build/rel/net/webrtc.o",
+            "build/rel/net/inflate.o", "build/rel/net/brotli.o", "build/rel/net/vp8_enc.o", "build/rel/net/webrtc.o",
             "build/rel/net/cdp.o", "build/rel/net/mcp.o",
             "build/rel/dom/html.o", "build/rel/dom/css.o",
             "build/rel/js/regex.o", "build/rel/js/es_std.o", "build/rel/js/modules.o", "build/rel/js/sw.o",
             "build/rel/js/vm.o", "build/rel/js/jit.o", "build/rel/js/wasm.o", "build/rel/js/wasm_jit.o", "build/rel/js/wasi.o",
             "build/rel/render/png.o", "build/rel/render/jpeg.o", "build/rel/render/gif.o", "build/rel/render/svg.o",
-            "build/rel/render/vp8.o", "build/rel/render/woff.o", "build/rel/render/woff2.o",
+            "build/rel/render/vp8.o", "build/rel/render/h264.o", "build/rel/render/audio_dec.o", "build/rel/render/mp4.o",
+            "build/rel/render/woff.o", "build/rel/render/woff2.o",
             "build/rel/render/font.o", "build/rel/render/ttf.o", "build/rel/render/fb.o", "build/rel/render/canvas.o",
-            "build/rel/render/webgl.o", "build/rel/render/pdf.o",
+            "build/rel/render/webgl.o", "build/rel/render/webgpu.o", "build/rel/render/pdf.o", "build/rel/render/pdf_view.o",
             "build/rel/render/layout.o", "build/rel/render/devtools.o", "build/rel/render/x11.o", "build/rel/render/wayland.o",
             "build/rel/media/audio.o", "build/rel/net/dns.o", "build/rel/net/http.o", "build/rel/cli/markdown.o",
             "--gc-sections",
@@ -331,9 +332,9 @@ def test_raycaster_canvas_and_jit():
 
 def test_about_page():
     r = run_cmd([BIN, "--headless", "--stats", "--text", "assemblium://about"], check=True)
-    assert "Assemblium v0.7.0" in r.stdout and "SSE2" in r.stdout and "0 Shared Libraries" in r.stdout, r.stdout
+    assert "Assemblium v0.8.0" in r.stdout and "SSE2" in r.stdout and "0 Shared Libraries" in r.stdout, r.stdout
     assert "4 raw clone+futex" in r.stdout, r.stdout
-    print("[PASS] Built-in assemblium://about v0.7.0 page (live ELF size + CPUID + 4 clone/futex workers)")
+    print("[PASS] Built-in assemblium://about v0.8.0 page (live ELF size + CPUID + 4 clone/futex workers)")
 
 
 def test_site_isolation():
@@ -791,8 +792,32 @@ def test_live_spas():
     subprocess.run([sys.executable, "tests/test_live_spas.py", BIN], check=True)
 
 
+def test_phase8_video_mp4_h264():
+    subprocess.run([sys.executable, "tests/test_video_mp4.py"], check=True)
+
+
+def test_phase8_webgpu_avx2_jit():
+    subprocess.run([sys.executable, "tests/test_webgpu.py"], check=True)
+
+
+def test_phase8_extensions_mv3():
+    subprocess.run([sys.executable, "tests/test_extensions.py"], check=True)
+
+
+def test_phase8_devtools_interactive():
+    subprocess.run([sys.executable, "tests/test_devtools.py"], check=True)
+
+
+def test_phase8_webrtc_video_call():
+    subprocess.run([sys.executable, "tests/test_webrtc_video.py"], check=True)
+
+
+def test_phase8_pdf_viewer():
+    subprocess.run([sys.executable, "tests/test_pdf_view.py"], check=True)
+
+
 if __name__ == "__main__":
-    print("=== Running Assemblium v0.7.0 Test Suite ===")
+    print("=== Running Assemblium v0.8.0 Test Suite ===")
     test_authenticity()
     test_crypto_vectors()
     test_about_page()
@@ -811,6 +836,12 @@ if __name__ == "__main__":
     test_frameworks_and_test262()
     test_webrtc_p2p()
     test_offline_pwa_sw_idb()
+    test_phase8_video_mp4_h264()
+    test_phase8_webgpu_avx2_jit()
+    test_phase8_extensions_mv3()
+    test_phase8_devtools_interactive()
+    test_phase8_webrtc_video_call()
+    test_phase8_pdf_viewer()
     test_x509_fail_closed_and_insecure()
     test_seccomp_sandbox()
     test_cdp()

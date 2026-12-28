@@ -11,7 +11,9 @@ extern fb_blit_image_scaled, fb_blit_image_tiled, fb_measure_text
 extern fb_set_clip, fb_clear_clip
 extern fb_fill_linear_gradient, fb_fill_radial_gradient, fb_draw_box_shadow
 extern fb_draw_text_styled, fb_measure_text_styled
-extern devtools_paint
+extern devtools_paint, devtools_paint_picker_overlay
+extern pdf_view_render_page
+extern mp4_video_get_state
 extern canvas_find_by_node, canvas_create, canvas_get_info
 extern css_get_ext
 extern data_uri_decode, png_decode, gif_decode, inflate_zlib
@@ -193,10 +195,14 @@ str_fwd_lbl:        db ">"
 str_plus_lbl:       db "+"
 str_close_lbl:      db "x"
 str_f12_lbl:        db "F12"
+str_mv3_lbl:        db "MV3:"
+str_mp4_bar:        db "|| H.264 MP4 (ASM)"
+str_audio_bar:      db "> ALSA PCM Audio Track (44.1 kHz)"
+str_mp4_paused:     db ">  H.264 MP4 (ASM)"
 str_new_tab:        db "New Tab"
 str_x509_badge:     db "X.509"
 str_tls_badge:      db "TLS"
-str_brand:          db "Assemblium v0.7"
+str_brand:          db "Assemblium v0.8"
 str_kb_elf:         db " KB ELF | "
 str_us_boot:        db " us boot | "
 str_ms_boot:        db " ms boot | "
@@ -1379,6 +1385,8 @@ lay_measure_intrinsic_w:
     ; --- Text node measurement ---
     cmp dword [r12 + NODE_TYPE], NODE_TEXT
     jne .not_text
+    cmp dword [rbx + LCTX_FONT_PX], 0
+    jl .ret_0_pop
     mov r14, [r12 + NODE_TEXT_PTR]
     mov r15d, [r12 + NODE_TEXT_LEN]
     test r14, r14
@@ -1542,6 +1550,16 @@ lay_measure_intrinsic_w:
     mov eax, [r13 + CE_WIDTH]
     test eax, eax
     jz .chk_leaf_tags
+    jns .resolve_expl_w
+    ; CSS Sizing Level 3 §5.2: percentage width (e.g. w-full / width:100%) inside intrinsic sizing
+    ; cannot resolve against an indefinite parent (depth > 0) or a flex-grow / flex-row item —
+    ; measure actual content intrinsic width instead of artificially inflating to 100% of container!
+    cmp dword [rsp + 8], 0
+    jg .chk_leaf_tags
+    cmp byte [r12 + NODE_STYLE_FLEX_GROW], 0
+    jne .chk_leaf_tags
+    cmp eax, -10000
+    je .chk_leaf_tags
 .resolve_expl_w:
     jns .expl_px
     ; Negative: -(pct * 100) relative to avail_w
@@ -1847,7 +1865,7 @@ lay_measure_intrinsic_w:
     jz .cm_style_node
     mov ecx, [r13 + CE_FONT_SIZE]
     test ecx, ecx
-    jle .cm_fw
+    jz .cm_fw
     mov [rbx + LCTX_FONT_PX], ecx
 .cm_fw:
     mov ecx, [r13 + CE_FONT_WEIGHT]
@@ -3629,7 +3647,8 @@ lay_layout_flex:
     jmp .sh1_loop
 
 .sh2_start:
-    ; Pass 2: if still overflowing, shrink ONLY shrinkable items down to floor 24px
+    ; Pass 2 (CSS Flexbox §4.5): ONLY shrink items with overflow:hidden or percentage width below item_min_w!
+    ; Auto-width overflow:visible items keep min-width:auto = item_min_w so nav links NEVER overlap!
     test r12d, r12d
     jle .sh_recalc
     xor r8d, r8d                ; rem_cap_sum
@@ -3641,6 +3660,24 @@ lay_layout_flex:
     lea rsi, [rbp - 1664]
     cmp dword [rsi + rax * 4], 0
     je .sh2_sn
+    ; Check if child has overflow:hidden or percentage width (CE_WIDTH < 0)
+    lea rsi, [rbp - 256]
+    mov edi, [rsi + rax * 4]
+    movsxd rdx, edi
+    shl rdx, 7
+    add rdx, [rbx + LCTX_NODES]
+    test dword [rdx + NODE_FLAGS], NFLAG_OVERFLOW_HIDDEN
+    jnz .sh2_s_ok
+    push rcx
+    push r8
+    call css_get_ext
+    pop r8
+    pop rcx
+    test rax, rax
+    jz .sh2_sn
+    cmp dword [rax + CE_WIDTH], 0
+    jge .sh2_sn
+.sh2_s_ok:
     lea rsi, [rbp - 512]
     mov edi, [rsi + rcx * 4]
     sub edi, 24
@@ -3666,6 +3703,25 @@ lay_layout_flex:
     lea rsi, [rbp - 1664]
     cmp dword [rsi + rax * 4], 0
     je .sh2_ln
+    lea rsi, [rbp - 256]
+    mov edi, [rsi + rax * 4]
+    movsxd rdx, edi
+    shl rdx, 7
+    add rdx, [rbx + LCTX_NODES]
+    test dword [rdx + NODE_FLAGS], NFLAG_OVERFLOW_HIDDEN
+    jnz .sh2_l_ok
+    push rcx
+    push r8
+    push r9
+    call css_get_ext
+    pop r9
+    pop r8
+    pop rcx
+    test rax, rax
+    jz .sh2_ln
+    cmp dword [rax + CE_WIDTH], 0
+    jge .sh2_ln
+.sh2_l_ok:
     lea rsi, [rbp - 512]
     mov edi, [rsi + rcx * 4]
     sub edi, 24
@@ -4164,9 +4220,17 @@ lay_layout_grid:
     mov edx, [rbp - 92]
     test edx, edx
     jle .g_no_col0
+    ; If grid_col0_px is larger than net_w - 140 (e.g. minmax(0, 59.25rem) min-content),
+    ; clamp col0 to net_w - 160 so col 0 keeps full main-column width instead of 50/50 split!
     lea eax, [edx + 120]
     cmp eax, ecx
-    jge .g_no_col0
+    jl .g_col0_fit
+    cmp ecx, 320
+    jl .g_no_col0
+    mov edx, ecx
+    sub edx, 160
+    mov [rbp - 92], edx
+.g_col0_fit:
     sub ecx, edx                ; remaining for cols 1..N-1
     mov eax, ecx
     xor edx, edx
@@ -4205,13 +4269,17 @@ lay_layout_grid:
     lea rax, [rbp - 352]
     mov r13d, [rax + r12 * 4]   ; child_idx
 
-    ; Determine CE_GRID_COL_SPAN (1..cols)
+    ; Determine CE_GRID_COL_SPAN: lower 16 bits = span (1..cols), upper 16 bits = col_start + 1 (0 = auto)!
     mov edi, r13d
     call css_get_ext
     mov r14d, 1                 ; span = 1
+    xor esi, esi                ; explicit col_start_1 = 0
     test rax, rax
     jz .g_span_ok
     mov ecx, [rax + CE_GRID_COL_SPAN]
+    mov esi, ecx
+    shr esi, 16                 ; col_start + 1 (0 if auto)
+    and ecx, 0xFFFF
     cmp ecx, 1
     jle .g_span_ok
     mov r14d, ecx
@@ -4220,8 +4288,31 @@ lay_layout_grid:
     mov r14d, [rbp - 40]
 .g_span_ok:
 
-    ; Wrap to next grid row if cur_col > 0 and cur_col + span > cols
     mov r15d, [rbp - 72]        ; cur_col
+    ; Honor explicit grid-area column start (CSS Grid Level 1!)
+    test esi, esi
+    jz .g_auto_wrap
+    dec esi                     ; target_col (0-based)
+    cmp esi, [rbp - 40]
+    jl .g_tc_ok
+    mov esi, [rbp - 40]
+    dec esi
+.g_tc_ok:
+    cmp r15d, esi
+    jle .g_tc_set
+    ; cur_col > target_col -> start new row at target_col!
+    mov eax, [rbp - 64]
+    add eax, [rbp - 68]
+    add eax, [rbp - 76]
+    mov [rbp - 64], eax
+    mov dword [rbp - 68], 0
+.g_tc_set:
+    mov r15d, esi
+    mov [rbp - 72], r15d
+    jmp .g_place
+
+.g_auto_wrap:
+    ; Wrap to next grid row if cur_col > 0 and cur_col + span > cols
     test r15d, r15d
     jz .g_place
     lea eax, [r15d + r14d]
@@ -5863,6 +5954,8 @@ lay_walk_node:
 .chk_text:
     cmp dword [r13 + NODE_TYPE], NODE_TEXT
     jne .walk_doc_children
+    cmp dword [rbx + LCTX_FONT_PX], 0
+    jl .epilogue
     mov rdi, [r13 + NODE_TEXT_PTR]
     mov esi, [r13 + NODE_TEXT_LEN]
     mov edx, r12d
@@ -5947,7 +6040,7 @@ lay_walk_node:
     jz .ext_ctx_done
     mov ecx, [rax + CE_FONT_SIZE]
     test ecx, ecx
-    jle .ext_chk_lh
+    jz .ext_chk_lh
     mov [rbx + LCTX_FONT_PX], ecx
 .ext_chk_lh:
     mov ecx, [rax + CE_LINE_HEIGHT]
@@ -6419,6 +6512,8 @@ lay_walk_node:
     je .tag_svg
     cmp r14d, TAG_VIDEO
     je .tag_video
+    cmp r14d, TAG_AUDIO
+    je .tag_audio
     cmp r14d, TAG_CANVAS
     je .tag_canvas
     cmp r14d, TAG_INPUT
@@ -6446,7 +6541,7 @@ lay_walk_node:
     cmp r14d, TAG_DETAILS
     je .tag_details
     cmp r14d, TAG_SUMMARY
-    je .generic_block
+    je .tag_summary
     cmp r14d, TAG_PICTURE
     je .inline_walk
     cmp r14d, TAG_CENTER
@@ -6527,6 +6622,26 @@ lay_walk_node:
 
     ; --- CSS display: table (for ANY element, e.g. <ul> in Acid2!) ---
 .tag_css_table:
+    ; CSS2.1 §17.2.1: if display:table has NO table-row/table-cell children (e.g. <figure> with <a> + <figcaption>),
+    ; treat children as stacked anonymous rows via .generic_block (preserves shrink-to-fit float:right!)
+    mov edx, [r13 + NODE_FIRST_CHILD]
+.csst_chk_ch:
+    test edx, edx
+    js .generic_block
+    movsxd rax, edx
+    shl rax, 7
+    add rax, [rbx + LCTX_NODES]
+    cmp dword [rax + NODE_TYPE], NODE_ELEMENT
+    jne .csst_chk_n
+    movzx ecx, byte [rax + NODE_STYLE_DISPLAY]
+    cmp ecx, DISPLAY_TABLE_ROW
+    je .csst_real_tbl
+    cmp ecx, DISPLAY_TABLE_CELL
+    je .csst_real_tbl
+.csst_chk_n:
+    mov edx, [rax + NODE_NEXT_SIBLING]
+    jmp .csst_chk_ch
+.csst_real_tbl:
     xor edi, edi
     call lay_flush_line
     mov dword [rsp + 60], 1
@@ -6547,8 +6662,15 @@ lay_walk_node:
     mov eax, [rbx + LCTX_LEFT_X]
     mov [rbx + LCTX_CUR_X], eax
     mov [rbx + LCTX_LINE_MAX_X], eax
+    mov [rsp + 192], eax        ; box_x0
+    mov ecx, [rbx + LCTX_RIGHT_X]
+    sub ecx, eax
+    mov [rsp + 196], ecx        ; box_w
     mov eax, [rbx + LCTX_CUR_Y]
     mov [rsp + 56], eax
+    mov rcx, [rbx + LCTX_LAY]
+    mov eax, [rcx + LAY_ITEM_COUNT]
+    mov [rsp + 284], eax        ; children_istart
     ; Optional table bg (width patched to actual table width after cells!)
     test byte [r13 + NODE_STYLE_FLAGS], SFLAG_HAS_BG
     jz .csst_run
@@ -6969,8 +7091,13 @@ lay_walk_node:
     xor r9d, r9d
     call lay_get_attr
     test eax, eax
-    jnz .generic_block
+    jnz .tag_summary
     mov dword [rsp + 332], 1    ; is_details_closed = 1
+.tag_summary:
+    cmp byte [r13 + NODE_STYLE_DISPLAY], DISPLAY_INLINE
+    je .inline_walk
+    cmp byte [r13 + NODE_STYLE_DISPLAY], DISPLAY_INLINE_BLOCK
+    je .inline_block_walk
     jmp .generic_block
 
     ; --- CSS Flexbox Container (display: flex / inline-flex) ---
@@ -7463,6 +7590,102 @@ lay_walk_node:
     add dword [rbx + LCTX_CUR_X], 8
     jmp .walk_children
 
+    ; --- <audio> (compact horizontal audio player controls bar) ---
+.tag_audio:
+    mov r8d, 380
+    mov r9d, 40
+    mov ecx, [rbx + LCTX_RIGHT_X]
+    sub ecx, [rbx + LCTX_LEFT_X]
+    cmp r8d, ecx
+    jle .aud_emit
+    mov r8d, ecx
+.aud_emit:
+    ; Background pill bar
+    push r8
+    push r9
+    call lay_alloc_item
+    pop r9
+    pop r8
+    test rax, rax
+    jz .restore_ctx
+    mov dword [rax + LITEM_KIND], LKIND_RECT
+    mov esi, [rbx + LCTX_CUR_X]
+    mov edx, [rbx + LCTX_CUR_Y]
+    mov [rax + LITEM_X], esi
+    mov [rax + LITEM_Y], edx
+    mov [rax + LITEM_W], r8d
+    mov [rax + LITEM_H], r9d
+    mov dword [rax + LITEM_BG], 0xFF0D1117
+    mov [rax + LITEM_NODE_IDX], r12d
+
+    ; Progress bar track
+    push r8
+    push r9
+    call lay_alloc_item
+    pop r9
+    pop r8
+    test rax, rax
+    jz .aud_lbl
+    mov dword [rax + LITEM_KIND], LKIND_RECT
+    mov esi, [rbx + LCTX_CUR_X]
+    add esi, 12
+    mov edx, [rbx + LCTX_CUR_Y]
+    add edx, 29
+    mov [rax + LITEM_X], esi
+    mov [rax + LITEM_Y], edx
+    lea ecx, [r8d - 24]
+    mov [rax + LITEM_W], ecx
+    mov dword [rax + LITEM_H], 4
+    mov dword [rax + LITEM_BG], 0xFF1E293B
+    mov [rax + LITEM_NODE_IDX], r12d
+
+    ; Active blue progress indicator
+    push r8
+    push r9
+    call lay_alloc_item
+    pop r9
+    pop r8
+    test rax, rax
+    jz .aud_lbl
+    mov dword [rax + LITEM_KIND], LKIND_RECT
+    mov esi, [rbx + LCTX_CUR_X]
+    add esi, 12
+    mov edx, [rbx + LCTX_CUR_Y]
+    add edx, 29
+    mov [rax + LITEM_X], esi
+    mov [rax + LITEM_Y], edx
+    mov ecx, r8d
+    shr ecx, 2
+    mov [rax + LITEM_W], ecx
+    mov dword [rax + LITEM_H], 4
+    mov dword [rax + LITEM_BG], 0xFF38BDF8
+    mov [rax + LITEM_NODE_IDX], r12d
+.aud_lbl:
+    push r8
+    push r9
+    call lay_alloc_item
+    pop r9
+    pop r8
+    test rax, rax
+    jz .vid_adv
+    mov dword [rax + LITEM_KIND], LKIND_TEXT
+    mov esi, [rbx + LCTX_CUR_X]
+    add esi, 12
+    mov edx, [rbx + LCTX_CUR_Y]
+    add edx, 8
+    mov [rax + LITEM_X], esi
+    mov [rax + LITEM_Y], edx
+    lea ecx, [r8d - 24]
+    mov [rax + LITEM_W], ecx
+    mov dword [rax + LITEM_H], 16
+    mov dword [rax + LITEM_FG], COL_CHROME_GREEN
+    lea rcx, [rel str_audio_bar]
+    mov [rax + LITEM_PTR], rcx
+    mov dword [rax + LITEM_LEN], 33
+    mov dword [rax + LITEM_FLAGS], LFLAG_BOLD
+    mov [rax + LITEM_NODE_IDX], r12d
+    jmp .vid_adv
+
     ; --- <video> (VP8 WebM player with play-bar overlay!) ---
 .tag_video:
     mov r15d, [r13 + NODE_IMG_INDEX]
@@ -7613,6 +7836,118 @@ lay_walk_node:
     mov dword [rax + LITEM_BG], 0xFF0D1117
     mov [rax + LITEM_NODE_IDX], r12d
 
+    ; Register HKIND_VIDEO_PLAY hit region on bottom play bar
+    push r8
+    push r9
+    mov edi, HKIND_VIDEO_PLAY
+    mov esi, [rbx + LCTX_CUR_X]
+    mov edx, [rbx + LCTX_CUR_Y]
+    add edx, r9d
+    sub edx, 22
+    mov ecx, r8d
+    mov r8d, 22
+    mov r9d, r15d
+    test r9d, r9d
+    jns .vh_ok
+    xor r9d, r9d
+.vh_ok:
+    call lay_add_hit
+    pop r9
+    pop r8
+
+    ; Check if MP4 H.264 playback state is active for slot r15d
+    sub rsp, 64
+    mov edi, r15d
+    test edi, edi
+    jns .vm_call
+    xor edi, edi
+.vm_call:
+    mov rsi, rsp
+    call mp4_video_get_state
+    test eax, eax
+    jnz .vid_webm_lbl
+    ; Draw sleek scrubber progress bar along top 3px of play bar!
+    mov ecx, [rsp + 16]         ; dur_ms
+    mov eax, [rsp + 12]         ; cur_ms
+    push rax
+    push rcx
+    push r8
+    push r9
+    call lay_alloc_item
+    pop r9
+    pop r8
+    pop rcx
+    pop r10                     ; cur_ms
+    test rax, rax
+    jz .vid_mp4_txt
+    mov r11, rax                ; preserve LayoutItem* across div ecx!
+    mov dword [r11 + LITEM_KIND], LKIND_RECT
+    mov esi, [rbx + LCTX_CUR_X]
+    mov edx, [rbx + LCTX_CUR_Y]
+    add edx, r9d
+    sub edx, 22
+    mov [r11 + LITEM_X], esi
+    mov [r11 + LITEM_Y], edx
+    mov edi, r8d
+    test ecx, ecx
+    jle .vsc_w
+    mov eax, r10d
+    imul eax, r8d
+    xor edx, edx
+    div ecx
+    cmp eax, 8
+    jge .vsc_clamp
+    mov eax, 8
+.vsc_clamp:
+    cmp eax, r8d
+    jle .vsc_set
+    mov eax, r8d
+.vsc_set:
+    mov edi, eax
+.vsc_w:
+    mov [r11 + LITEM_W], edi
+    mov dword [r11 + LITEM_H], 3
+    mov dword [r11 + LITEM_BG], 0xFF58A6FF
+    mov [r11 + LITEM_NODE_IDX], r12d
+.vid_mp4_txt:
+    mov r10d, [rsp + 0]         ; playing
+    add rsp, 64
+    push r8
+    push r9
+    push r10
+    sub rsp, 8
+    call lay_alloc_item
+    add rsp, 8
+    pop r10
+    pop r9
+    pop r8
+    test rax, rax
+    jz .vid_adv
+    mov dword [rax + LITEM_KIND], LKIND_TEXT
+    mov esi, [rbx + LCTX_CUR_X]
+    add esi, 10
+    mov edx, [rbx + LCTX_CUR_Y]
+    add edx, r9d
+    sub edx, 18
+    mov [rax + LITEM_X], esi
+    mov [rax + LITEM_Y], edx
+    lea ecx, [r8d - 16]
+    mov [rax + LITEM_W], ecx
+    mov dword [rax + LITEM_H], 16
+    mov dword [rax + LITEM_FG], COL_CHROME_GREEN
+    lea rcx, [rel str_mp4_bar]
+    test r10d, r10d
+    jnz .vmp_lbl_ok
+    lea rcx, [rel str_mp4_paused]
+.vmp_lbl_ok:
+    mov [rax + LITEM_PTR], rcx
+    mov dword [rax + LITEM_LEN], 18
+    mov dword [rax + LITEM_FLAGS], LFLAG_BOLD
+    mov [rax + LITEM_NODE_IDX], r12d
+    jmp .vid_adv
+
+.vid_webm_lbl:
+    add rsp, 64
     ; Play-bar label "> VP8 WebM (ASM)" in bright emerald green
     push r8
     push r9
@@ -10227,6 +10562,8 @@ lay_walk_node:
 .pah_loop:
     cmp edx, eax
     jge .chk_overflow_clip
+    cmp edx, [rsp + 48]         ; NEVER clear our OWN deferred LFLAG_ABS_H100!
+    je .pah_next
     movsxd r8, edx
     shl r8, 6
     test dword [r11 + r8 + LITEM_FLAGS], LFLAG_ABS_H100
@@ -11258,6 +11595,19 @@ layout_paint:
     mov dword [rbx + BS_FIND_MATCH_IDX], 0
 
 .start_passes:
+    ; Native Built-In PDF Viewer Mode (renders PDF toolbar + page directly into viewport!)
+    cmp dword [rbx + BS_PDF_MODE], 0
+    je .start_html_passes
+    mov rdi, r12
+    mov esi, [rbp - 60]         ; vp_y0
+    mov edx, [rbp - 64]         ; vp_y1
+    sub edx, esi                ; vp_h
+    mov ecx, [rbx + BS_SCROLL_Y]
+    call pdf_view_render_page
+    mov [rbx + BS_LAYOUT + LAY_CONTENT_H], eax
+    jmp .after_items
+
+.start_html_passes:
     ; Iterate over all LayoutItems in 4 CSS2.1 Appendix E stacking passes:
     ;   pass 0 = blocks & positioned z <= 0 (including fixed/sticky in DOM order!)
     ;   pass 1 = floats (LFLAG_FLOAT_FG, z <= 0, not inline_fg)
@@ -12419,6 +12769,15 @@ layout_paint:
     add rsp, 16
 
 .after_crash_banner:
+    ; Chrome Box-Model DOM Picker Overlay (when BS_PICKER_ACTIVE != 0)
+    cmp dword [rbx + BS_PICKER_ACTIVE], 0
+    je .after_picker_ovl
+    mov rdi, rbx
+    mov esi, [rbp - 60]         ; vp_y0
+    mov edx, [rbp - 64]
+    sub edx, esi                ; vp_h
+    call devtools_paint_picker_overlay
+.after_picker_ovl:
     ; ------------------------------------------------------------------------
     ; Floating Ctrl+F Find Bar (top-right of viewport when BS_FIND_OPEN != 0)
     ; ------------------------------------------------------------------------
@@ -13106,8 +13465,46 @@ layout_paint:
     mov r9d, COL_CHROME_ACCENT
     call fb_fill_rect
 
-    ; [F12] DevTools toggle button at (FB_WIDTH - 62, 38, 52, 28)
+    ; [MV3: N] Active Manifest V3 Extension Shield Badge (left of F12 button when BS_EXT_LOADED > 0)
 .f12_btn:
+    cmp dword [rbx + BS_EXT_LOADED], 0
+    je .f12_btn_go
+    mov r13d, [r12 + FB_WIDTH]
+    sub r13d, 148               ; 80px wide badge right next to F12!
+    mov rdi, r12
+    mov esi, r13d
+    mov edx, 38
+    mov ecx, 78
+    mov r8d, 28
+    mov r9d, 0xFF1F6FEB
+    cmp dword [rbx + BS_EXT_BLOCKED], 0
+    je .mv3_bg_draw
+    mov r9d, 0xFF238636         ; emerald green when actively blocking trackers!
+.mv3_bg_draw:
+    sub rsp, 16
+    mov qword [rsp], 6
+    call fb_fill_rounded_rect_r
+    add rsp, 16
+    ; Format "MV3:<N>" into stack buffer
+    sub rsp, 32
+    mov dword [rsp], "MV3:"
+    mov eax, [rbx + BS_EXT_BLOCKED]
+    mov rdi, rax
+    lea rsi, [rsp + 4]
+    call u64_to_dec
+    lea r8d, [eax + 4]
+    mov rdi, r12
+    lea esi, [r13d + 10]
+    mov edx, 44
+    mov rcx, rsp
+    mov r9d, COL_WHITE
+    sub rsp, 16
+    mov qword [rsp], LFLAG_BOLD
+    call fb_draw_text
+    add rsp, 16
+    add rsp, 32
+
+.f12_btn_go:
     mov r13d, [r12 + FB_WIDTH]
     sub r13d, 62
     mov r9d, COL_CHROME_BTN_BG

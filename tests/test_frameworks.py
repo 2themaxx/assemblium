@@ -83,6 +83,7 @@ def run_html(html, timeout=20):
             [BIN, "--text", f"file://{path}"],
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=timeout,
         )
     finally:
@@ -348,14 +349,21 @@ def test_official_test262_subset():
     asrt = open(assert_path).read()
     passed = 0
     crashes = 0
+    cat_stats = {}
     for path in test_files:
+        rel = os.path.relpath(path, os.path.join(T262_DIR, "test"))
+        cat = "/".join(rel.split(os.sep)[:2])
+        if cat not in cat_stats:
+            cat_stats[cat] = [0, 0]
+        cat_stats[cat][1] += 1
         src = open(path).read()
         fm = ""
         m = re.search(r"/\*---(.*?)---\*/", src, re.DOTALL)
         if m:
             fm = m.group(1)
         is_neg = "negative:" in fm
-        safe_src = (sta + "\n" + asrt + "\n" + src).replace("</script", "<\\/script")
+        strict_hdr = '"use strict";\n' if "onlyStrict" in fm else ""
+        safe_src = (strict_hdr + sta + "\n" + asrt + "\n" + src).replace("</script", "<\\/script")
         html = f"""<!doctype html><html><body><div id="r">INIT</div><script>
 try {{
 {safe_src}
@@ -372,13 +380,18 @@ document.getElementById("r").textContent = "FAIL_ERR:" + (e && e.message ? e.mes
         ok = (out == "PASS_OK") if not is_neg else (out.startswith("FAIL_ERR:") or out != "PASS_OK")
         if ok:
             passed += 1
+            cat_stats[cat][0] += 1
 
     total = len(test_files)
     pct = 100.0 * passed / total
-    print(f"[INFO] Official Unmodified TC39 Test262 Honest Score: {passed}/{total} ({pct:.1f}%), crashes={crashes}")
+    print(f"[INFO] Official Unmodified TC39 Test262 Honest Score: {passed}/{total} ({pct:.1f}%), crashes={crashes} across {len(cat_stats)} categories")
+    for cat in sorted(cat_stats):
+        p, t = cat_stats[cat]
+        print(f"       {cat:28s}: {p:2d}/{t:2d} ({100.0*p/t:5.1f}%)")
     assert crashes == 0, f"Test262 caused {crashes} crashes!"
-    assert passed >= 20, f"Expected at least 20/{total} Test262 passes, got {passed}/{total}"
-    print(f"[PASS] Official TC39 Test262 subset verified cleanly ({passed}/{total} = {pct:.1f}%, zero crashes)")
+    min_req = int(total * 0.80) if total >= 200 else 20
+    assert passed >= min_req, f"Expected at least {min_req}/{total} (>=80%) Test262 passes, got {passed}/{total}"
+    print(f"[PASS] Official TC39 Test262 suite verified cleanly ({passed}/{total} = {pct:.1f}%, zero crashes)")
 
 
 if __name__ == "__main__":

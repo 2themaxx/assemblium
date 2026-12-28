@@ -73,6 +73,7 @@ tname_textarea:   db "textarea", 0
 tname_picture:    db "picture", 0
 tname_source:     db "source", 0
 tname_unknown:    db "unknown", 0
+tname_audio:      db "audio", 0
 
 ; Tag aliases
 tname_strong:     db "strong", 0
@@ -177,6 +178,7 @@ tag_name_table:
     dq tname_canvas, tname_svg, tname_video, tname_object
     dq tname_details, tname_summary, tname_dialog, tname_template
     dq tname_select, tname_textarea, tname_picture, tname_source, tname_unknown
+    dq tname_audio
 
 tag_name_lens:
     db 0, 4, 4, 5, 5, 6
@@ -189,6 +191,7 @@ tag_name_lens:
     db 6, 3, 5, 6
     db 7, 7, 6, 8
     db 6, 8, 7, 6, 7
+    db 5
 
 align 8
 void_extra_ptrs:
@@ -486,6 +489,18 @@ dom_tag_from_name:
     jmp .ret
 
 .check_aliases:
+    ; Check audio -> TAG_AUDIO
+    cmp r13, 5
+    jne .chk_strong
+    mov rdi, r12
+    lea rsi, [rel tname_audio]
+    mov edx, 5
+    call str_casecmp
+    test rax, rax
+    jnz .chk_strong
+    mov eax, TAG_AUDIO
+    jmp .ret
+.chk_strong:
     ; strong -> TAG_B
     cmp r13, 6
     jne .chk_em

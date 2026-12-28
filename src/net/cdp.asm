@@ -35,6 +35,7 @@ extern browser_navigate
 extern dom_query_selector, dom_query_selector_all, dom_get_outer_html
 extern js_eval
 extern css_apply_document, layout_build, layout_paint
+extern devtools_apply_style_edit
 extern png_encode
 
 section .rodata
@@ -75,9 +76,9 @@ http_404_resp:  db "HTTP/1.1 404 Not Found", 13, 10
 http_404_len    equ $ - http_404_resp
 
 ; /json/version fragments
-j_ver_pre:      db '{"Browser":"Assemblium/0.7.0","Protocol-Version":"1.3",'
-                db '"User-Agent":"Assemblium/0.7 (Linux x86_64; Pure ASM)",'
-                db '"V8-Version":"0.7.0-asm",'
+j_ver_pre:      db '{"Browser":"Assemblium/0.8.0","Protocol-Version":"1.3",'
+                db '"User-Agent":"Assemblium/0.8 (Linux x86_64; Pure ASM)",'
+                db '"V8-Version":"0.8.0-asm",'
                 db '"webSocketDebuggerUrl":"ws://127.0.0.1:', 0
 j_ver_ws_suf:   db '/devtools/browser/1"}', 0
 
@@ -106,6 +107,8 @@ k_expression:   db "expression"
 k_fn_decl:      db "functionDeclaration"
 k_ret_by_val:   db "returnByValue"
 k_world_name:   db "worldName"
+k_edits:        db "edits"
+k_text:         db "text"
 
 ; CDP method names
 m_browser_ver:  db "Browser.getVersion"
@@ -152,6 +155,8 @@ m_dom_qsa:      db "DOM.querySelectorAll"
 m_dom_qsa_l     equ $ - m_dom_qsa
 m_dom_outer:    db "DOM.getOuterHTML"
 m_dom_outer_l   equ $ - m_dom_outer
+m_css_set_txt:  db "CSS.setStyleTexts"
+m_css_set_txt_l equ $ - m_css_set_txt
 
 ; Playwright expression pattern detectors
 p_commonjs:     db "__commonJS"
@@ -182,9 +187,9 @@ p_undefined:    db "undefined"
 r_id_pre:       db '{"id":', 0
 r_sid_mid:      db ',"sessionId":"', 0
 r_quote:        db '"', 0
-r_browser_ver:  db ',"result":{"protocolVersion":"1.3","product":"Assemblium/0.7.0",'
-                db '"revision":"v0.7.0","userAgent":"Assemblium/0.7 (Linux x86_64; Pure ASM)",'
-                db '"jsVersion":"0.7.0-asm"}}', 0
+r_browser_ver:  db ',"result":{"protocolVersion":"1.3","product":"Assemblium/0.8.0",'
+                db '"revision":"v0.8.0","userAgent":"Assemblium/0.8 (Linux x86_64; Pure ASM)",'
+                db '"jsVersion":"0.8.0-asm"}}', 0
 r_browser_ctxs: db ',"result":{"browserContextIds":[]}}', 0
 r_targets_pre:  db ',"result":{"targetInfos":[{"targetId":"PAGE1","type":"page","title":"', 0
 r_tgt_info_pre: db ',"result":{"targetInfo":{"targetId":"PAGE1","type":"page","title":"', 0
@@ -215,6 +220,7 @@ r_qsa_pre:      db ',"result":{"nodeIds":[', 0
 r_qsa_suf:      db ']}}', 0
 r_outer_pre:    db ',"result":{"outerHTML":"', 0
 r_outer_suf:    db '"}}', 0
+r_css_styles:   db ',"result":{"styles":[]}}', 0
 
 ; Typed RemoteObject fragments
 r_res_wrap_pre: db ',"result":{"result":', 0
@@ -2966,6 +2972,15 @@ cdp_dispatch_json:
     test rax, rax
     jnz .h_dom_outer
 
+    ; 22b) CSS.setStyleTexts
+    lea rdi, [rsp + 160]
+    mov rsi, [rsp + 24]
+    lea rdx, [rel m_css_set_txt]
+    mov ecx, m_css_set_txt_l
+    call str_eq
+    test rax, rax
+    jnz .h_css_set_txt
+
     ; 23) Graceful fallback for Playwright setup/teardown commands -> {"result":{}}
 .h_empty_ok:
     mov rdi, [rsp + 72]
@@ -3990,6 +4005,150 @@ cdp_dispatch_json:
     mov rsi, rax
     mov edx, CDP_TX_CAP
     lea rcx, [rel r_outer_suf]
+    call buf_append_cstr
+    mov r15, rax
+    jmp .send_tx
+
+; --- Method 22b: CSS.setStyleTexts ---
+.h_css_set_txt:
+    mov qword [rsp + 32], -1    ; optional nodeId
+    ; Check top-level "nodeId" in params
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    lea rdx, [rel k_nodeId]
+    mov ecx, 6
+    call json_find_key_in_obj
+    test rax, rax
+    js .cst_find_edit
+    mov rdi, [rsp + 8]
+    add rdi, rax
+    mov rsi, [rsp + 16]
+    sub rsi, rax
+    lea rdx, [rsp + 32]
+    call dec_to_i64
+
+.cst_find_edit:
+    ; Look for "edits":[{...}] first, else fall back to top-level params
+    mov r13, [rsp + 8]          ; search_obj = params
+    mov r14, [rsp + 16]         ; search_len = params_len
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel k_edits]
+    mov ecx, 5
+    call json_find_key_in_obj
+    test rax, rax
+    js .cst_get_text
+    add r13, rax
+    sub r14, rax
+    test r14, r14
+    jz .cst_fb_params
+    cmp byte [r13], '['
+    jne .cst_fb_params
+    inc r13
+    dec r14
+    ; Skip whitespace until '{'
+.cst_ws:
+    test r14, r14
+    jz .cst_fb_params
+    movzx eax, byte [r13]
+    cmp al, '{'
+    je .cst_in_edit
+    cmp al, ' '
+    ja .cst_fb_params
+    inc r13
+    dec r14
+    jmp .cst_ws
+.cst_in_edit:
+    ; Also check "nodeId" inside edits[0] if not set at top level
+    cmp qword [rsp + 32], 0
+    jg .cst_get_text
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel k_nodeId]
+    mov ecx, 6
+    call json_find_key_in_obj
+    test rax, rax
+    js .cst_get_text
+    lea rdi, [r13 + rax]
+    mov rsi, r14
+    sub rsi, rax
+    lea rdx, [rsp + 32]
+    call dec_to_i64
+    jmp .cst_get_text
+.cst_fb_params:
+    mov r13, [rsp + 8]
+    mov r14, [rsp + 16]
+
+.cst_get_text:
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel k_text]
+    mov ecx, 4
+    call json_find_key_in_obj
+    test rax, rax
+    jns .cst_parse_txt
+    ; Fallback to top-level params if we searched edits[0] and missed
+    cmp r13, [rsp + 8]
+    je .cst_reply
+    mov r13, [rsp + 8]
+    mov r14, [rsp + 16]
+    mov rdi, r13
+    mov rsi, r14
+    lea rdx, [rel k_text]
+    mov ecx, 4
+    call json_find_key_in_obj
+    test rax, rax
+    js .cst_reply
+
+.cst_parse_txt:
+    lea rdi, [r13 + rax]
+    mov rsi, r14
+    sub rsi, rax
+    mov r13, [rbx + CDP_IO_BUF]
+    add r13, CDP_TMP_OFF
+    mov rdx, r13
+    mov ecx, 4096
+    call json_parse_string
+    test rax, rax
+    jle .cst_reply
+    mov r14, rax                ; text_len
+
+    ; Resolve target node into BS_SELECTED_NODE
+    mov rax, [rsp + 32]
+    cmp rax, 1
+    jl .cst_def_node
+    dec rax                     ; node_idx = nodeId - 1
+    cmp eax, [r12 + BS_DOC + DOC_NODE_COUNT]
+    jae .cst_def_node
+    mov [r12 + BS_SELECTED_NODE], eax
+    jmp .cst_apply
+.cst_def_node:
+    cmp dword [r12 + BS_SELECTED_NODE], 0
+    jge .cst_apply
+    mov eax, [r12 + BS_DOC + DOC_BODY_NODE]
+    test eax, eax
+    jns .cst_set_sel
+    xor eax, eax
+.cst_set_sel:
+    mov [r12 + BS_SELECTED_NODE], eax
+
+.cst_apply:
+    mov rdi, r12
+    mov rsi, r13
+    mov edx, r14d
+    call devtools_apply_style_edit
+    lea rdi, [r12 + BS_DOC]
+    call css_apply_document
+    mov rdi, r12
+    call layout_build
+    mov dword [r12 + BS_NEEDS_REPAINT], 1
+    mov dword [r12 + BS_DOC + DOC_DIRTY], 0
+
+.cst_reply:
+    mov rdi, [rsp + 72]
+    mov rsi, r15
+    mov edx, CDP_TX_CAP
+    lea rcx, [rel r_css_styles]
     call buf_append_cstr
     mov r15, rax
     jmp .send_tx

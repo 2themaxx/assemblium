@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "Assemblium Dark Mode",
+  "version": "1.0.0",
+  "description": "High-contrast dark mode stylesheet for every page",
+  "permissions": [
+    "storage"
+  ],
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "css": ["content.css"],
+      "js": ["content.js"],
+      "run_at": "document_end"
+    }
+  ]
+}

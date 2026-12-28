@@ -1,0 +1,6 @@
+/* Assemblium AdBlock MV3 cosmetic filter stylesheet */
+.ad-banner,
+.sponsored-ad,
+[data-ad-slot] {
+  display: none !important;
+}
