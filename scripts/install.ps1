@@ -1,10 +1,10 @@
 # Assemblium v0.9.1 Windows x86-64 Installer
-# Usage: irm https://raw.githubusercontent.com/assemblium/assemblium/main/scripts/install.ps1 | iex
+# Usage: irm https://raw.githubusercontent.com/abedelez/assemblium/main/scripts/install.ps1 | iex
 
 $ErrorActionPreference = "Stop"
 
 $Version = "v0.9.1"
-$Repo = if ($env:ASSEMBLIUM_REPO) { $env:ASSEMBLIUM_REPO } else { "assemblium/assemblium" }
+$Repo = if ($env:ASSEMBLIUM_REPO) { $env:ASSEMBLIUM_REPO } else { "abedelez/assemblium" }
 $Archive = "assemblium-$Version-windows-x86_64.zip"
 $BaseUrl = "https://github.com/$Repo/releases/download/$Version"
 $InstallDir = Join-Path $env:LOCALAPPDATA "Assemblium"

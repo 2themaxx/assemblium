@@ -1,5 +1,5 @@
 ; src/sys/win64/win32_gui.asm - Native Win32 GDI Window & 60 FPS StretchDIBits Blitter
-; Assemblium v0.9.0 - 100% Pure x86-64 NASM Assembly (zero C, zero libc)
+; Assemblium v0.9.1 - 100% Pure x86-64 NASM Assembly (zero C, zero libc)
 ;
 ; Links strictly against standard Windows OS DLLs: kernel32.lib, user32.lib, gdi32.lib.
 ; Exports x11_* (backed by native Win32 HWND + top-down 32-bit BGRA StretchDIBits)

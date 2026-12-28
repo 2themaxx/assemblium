@@ -1,5 +1,5 @@
 ; src/sys/win64/win64_threads.asm - Native Win32 CreateThread Worker Pool
-; Assemblium v0.9.0 - 100% Pure x86-64 NASM Assembly (zero C, zero libc)
+; Assemblium v0.9.1 - 100% Pure x86-64 NASM Assembly (zero C, zero libc)
 ;
 ; Links strictly against kernel32.lib (CreateThread, CreateEventA, SetEvent,
 ; WaitForSingleObject, CloseHandle).

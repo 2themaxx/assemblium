@@ -1,5 +1,5 @@
 ; src/sys/win64/win64_storage.asm - Native Windows Persistent HTTP Disk Cache & IndexedDB
-; Assemblium v0.9.0 - 100% Pure x86-64 NASM Assembly (zero C, zero libc)
+; Assemblium v0.9.1 - 100% Pure x86-64 NASM Assembly (zero C, zero libc)
 ;
 ; Directory layout under <data_dir>:
 ;   <data_dir>\http\<sha256_hex>.cache

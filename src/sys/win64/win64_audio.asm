@@ -1,5 +1,5 @@
 ; src/sys/win64/win64_audio.asm - Native Windows WinMM waveOut PCM Playback
-; Assemblium v0.9.0 - 100% Pure x86-64 NASM Assembly (zero C, zero libc)
+; Assemblium v0.9.1 - 100% Pure x86-64 NASM Assembly (zero C, zero libc)
 ;
 ; Links strictly against winmm.lib (waveOutOpen, waveOutPrepareHeader,
 ; waveOutWrite, waveOutUnprepareHeader, waveOutReset, waveOutClose).

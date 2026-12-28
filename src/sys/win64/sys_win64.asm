@@ -1,5 +1,5 @@
 ; src/sys/win64/sys_win64.asm - Native Windows x64 OS Syscall & Entry Layer
-; Assemblium v0.9.0 - 100% Pure x86-64 NASM Assembly (zero C, zero msvcrt/ucrt)
+; Assemblium v0.9.1 - 100% Pure x86-64 NASM Assembly (zero C, zero msvcrt/ucrt)
 ;
 ; Links strictly against standard Windows OS DLL import libraries:
 ;   kernel32.lib, ws2_32.lib, bcrypt.lib, crypt32.lib

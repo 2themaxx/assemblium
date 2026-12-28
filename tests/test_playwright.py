@@ -40,7 +40,7 @@ TEST_HTML = f"""<!doctype html>
 </head>
 <body>
   <div class="card">
-    <h1 id="headline">Assemblium v0.9.0 Stock Playwright</h1>
+    <h1 id="headline">Assemblium v0.9.1 Stock Playwright</h1>
     <p id="status">Pure x86-64 NASM Assembly Browser connected via CDP.</p>
   </div>
 </body>
