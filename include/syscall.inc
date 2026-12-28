@@ -16,6 +16,9 @@
 %define SYS_mmap            9
 %define SYS_mprotect        10
 %define SYS_munmap          11
+%define SYS_ioctl           16
+%define SYS_pread64         17
+%define SYS_pwrite64        18
 %define SYS_sched_yield     24
 %define SYS_nanosleep       35
 %define SYS_getpid          39
@@ -37,12 +40,17 @@
 %define SYS_wait4           61
 %define SYS_kill            62
 %define SYS_fcntl           72
+%define SYS_fsync           74
 %define SYS_ftruncate       77
 %define SYS_prctl           157
 %define SYS_futex           202
+%define SYS_getdents64      217
 %define SYS_clock_gettime   228
 %define SYS_exit_group      231
 %define SYS_openat          257
+%define SYS_mkdirat         258
+%define SYS_unlinkat        263
+%define SYS_renameat        264
 %define SYS_unshare         272
 %define SYS_seccomp         317
 %define SYS_getrandom       318
@@ -70,6 +78,7 @@
 %define F_SETFL             4
 
 ; mmap constants
+%define PROT_NONE           0
 %define PROT_READ           1
 %define PROT_WRITE          2
 %define PROT_RW             3

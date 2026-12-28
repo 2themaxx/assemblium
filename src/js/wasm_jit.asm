@@ -1,15 +1,16 @@
-; src/js/wasm_jit.asm - Pure x86-64 WebAssembly (wasm32) W^X Baseline JIT Compiler
+; src/js/wasm_jit.asm - Pure x86-64 WebAssembly (wasm32 + Bulk Memory + Sign-Ext + Sat-FP) W^X JIT
 ; Zero C, zero libc, zero external libraries.
 ;
 ; Strict W^X enforcement:
-;   1. Allocate 64 KB code buffer via mmap(PROT_READ | PROT_WRITE)
-;   2. Compile wasm32 bytecode functions directly to native x86-64 + SSE2 machine code
-;   3. Resolve internal call/branch/trap patches
-;   4. Flip buffer permissions via mprotect(PROT_READ | PROT_EXEC) (NEVER W+X!)
+;   1. Allocate demand-paged code buffer via mmap(PROT_READ | PROT_WRITE) (NEVER W+X!)
+;   2. Emit native x86-64 trampolines for imported WASI/DOOM host functions
+;   3. Compile all defined wasm32 functions directly to native x86-64 + SSE2 machine code
+;   4. Resolve all internal call/branch/br_table/trap patches
+;   5. Flip buffer permissions via mprotect(PROT_READ | PROT_EXEC) (strict RX!)
 ;
 ; Exports:
 ;   wasm_jit_compile_module(rdi=wasm_mod_ptr) -> rax=num_compiled
-;   wasm_jit_call(rdi=wasm_mod_ptr, esi=func_idx, rdx=args_qword_ptr, ecx=argc, r8=ret_out_ptr) -> rax (1=JIT, 0=fallback)
+;   wasm_jit_call(rdi=wasm_mod_ptr, esi=func_idx, rdx=args_qword_ptr, ecx=argc, r8=ret_out_ptr) -> rax
 ;   wasm_jit_free_module(rdi=wasm_mod_ptr)
 ;   wasm_jit_set_enabled(edi=flag)
 ;   wasm_jit_get_stats(rdi=compiled_cnt_out, rsi=total_bytes_out, rdx=last_us_out)
@@ -19,22 +20,27 @@
 %include "abi.inc"
 
 extern sys_mmap, sys_mprotect, sys_munmap, sys_now_us
-extern mem_zero
+extern mem_alloc_pages, mem_free_pages, mem_zero, mem_copy, mem_set
 extern js_jit_register_wasm
 extern threads_parallel_for
+extern wasi_dispatch_import, wasm_mem_grow_helper
 
 ; ============================================================================
-; WasmInstance Offsets (must match src/js/wasm.asm)
+; WasmInstance Offsets (must match src/js/wasm.asm & src/js/wasi.asm)
 ; ============================================================================
-%define WASM_MAX_TYPES      32
-%define WASM_MAX_FUNCS      64
-%define WASM_MAX_GLOBALS    32
-%define WASM_MAX_EXPORTS    32
+%define WASM_MAX_TYPES      256
+%define WASM_MAX_FUNCS      4096
+%define WASM_MAX_GLOBALS    256
+%define WASM_MAX_EXPORTS    256
+%define WASM_MAX_IMPORTS    128
+%define WASM_MAX_TABLE      2048
+%define WASM_MAX_DATASEGS   64
 
 %define WT_PARAM_CNT        0
 %define WT_RES_CNT          4
-%define WT_PARAMS           8
-%define WT_RESULTS          24
+%define WT_PARAMS_PTR       8
+%define WT_RESULTS_PTR      16
+%define WT_FIRST_RESULT     24
 %define WT_SIZE             32
 
 %define WF_TYPE_IDX         0
@@ -51,6 +57,12 @@ extern threads_parallel_for
 %define WE_IDX              16
 %define WE_SIZE             32
 
+%define WDS_PTR             0
+%define WDS_LEN             8
+%define WDS_DROPPED         12
+%define WDS_PASSIVE         16
+%define WDS_SIZE            24
+
 %define WI_MEM_PTR          24
 %define WI_MEM_LEN          32
 %define WI_MEM_PAGES        48
@@ -60,83 +72,88 @@ extern threads_parallel_for
 %define WI_FUNC_CNT         64
 %define WI_GLOBAL_CNT       68
 %define WI_EXPORT_CNT       72
-
-; JIT metadata stored in reserved header & gap inside WasmInstance
-%define WI_JIT_CODE_PTR     104     ; qword: mmap'd RX code buffer
-%define WI_JIT_CODE_CAP     112     ; qword: mmap size (131072)
-%define WI_JIT_CODE_LEN     120     ; dword: emitted bytes
-%define WI_JIT_COMPILED     124     ; dword: number of compiled funcs
-%define WI_TABLE_LEN        128     ; dword
-%define WI_TABLE_MAX        132     ; dword
-%define WI_HAS_TABLE        136     ; dword
+%define WI_JIT_CODE_PTR     104
+%define WI_JIT_CODE_CAP     112
+%define WI_JIT_CODE_LEN     120
+%define WI_JIT_COMPILED     124
+%define WI_TABLE_LEN        128
+%define WI_TABLE_MAX        132
+%define WI_HAS_TABLE        136
+%define WI_IMPORT_FUNC_CNT  140
+%define WI_DATASEG_CNT      148
+%define WI_EXIT_FLAG        152
+%define WI_EXIT_CODE        156
 
 %define WI_TYPES            256
-%define WI_FUNCS            1280
-%define WI_GLOBALS          3328
-%define WI_EXPORTS          3840
+%define WI_FUNCS            8448
+%define WI_GLOBALS          139520
+%define WI_EXPORTS          143616
+%define WI_JIT_FUNCS        151808
+%define WI_IMPORTS          282880
+%define WI_TABLE            286976
+%define WI_DATASEGS         295168
 
-; Per-function JIT table in WasmInstance gap (4864..6911, 64 * 32 = 2048 bytes)
-%define WI_JIT_FUNCS        4864
-%define WI_TABLE            6912    ; 256 * 4 = 1024 bytes (6912..7935)
-%define WJF_ENTRY_PTR       0       ; qword: native entry address (0 if uncompiled)
-%define WJF_CODE_SIZE       8       ; dword: emitted byte count
-%define WJF_FLAGS           12      ; dword: bit0 = compiled
-%define WJF_CALL_COUNT      16      ; qword: invocation counter
-%define WJF_LAST_US         24      ; qword: last execution duration in us
+%define WJF_ENTRY_PTR       0
+%define WJF_CODE_SIZE       8
+%define WJF_FLAGS           12
+%define WJF_CALL_COUNT      16
+%define WJF_LAST_US         24
 %define WJF_SIZE            32
 
-; Code buffer limits (128 KB for full DOOM + complex wasm32 modules)
-%define WJIT_BUF_CAP        131072
-%define WJIT_CODE_LIMIT     130048
+; Code buffer limits (16 MB demand-paged W^X RX buffer: handles DOOM + SQLite + large modules)
+%define WJIT_BUF_CAP        (16 * 1024 * 1024)
+%define WJIT_CODE_LIMIT     (WJIT_BUF_CAP - 65536)
 
-; Compile-time Control Frame (160 bytes, max 64 nested blocks)
-%define WCF_KIND            0       ; dword: 0=func, 1=block, 2=loop, 3=if
-%define WCF_RES_ARITY       4       ; dword: 0 or 1
-%define WCF_ENTRY_SP        8       ; dword: stack depth on entry
-%define WCF_START_OFF       12      ; dword: code offset of loop header
-%define WCF_ELSE_PATCH      16      ; dword: rel32 patch off for if-false jz
-%define WCF_END_PATCH       20      ; dword: rel32 patch off for else-skip jmp
-%define WCF_HAS_ELSE        24      ; dword: 0 or 1
-%define WCF_OUTER_UNREACH   28      ; dword: 1 if entered while unreachable
-%define WCF_BR_CNT          32      ; dword: pending br/br_if patches
-%define WCF_BR_ARR          36      ; 31 * 4 = 124 bytes
-%define WCF_BR_MAX          31
-%define WCF_SIZE            160
-%define WCF_MAX             64
+; Compile-time Control Frame (4132 bytes, max 128 nested blocks, 1024 pending brs each)
+%define WCF_KIND            0
+%define WCF_RES_ARITY       4
+%define WCF_ENTRY_SP        8
+%define WCF_START_OFF       12
+%define WCF_ELSE_PATCH      16
+%define WCF_END_PATCH       20
+%define WCF_HAS_ELSE        24
+%define WCF_OUTER_UNREACH   28
+%define WCF_BR_CNT          32
+%define WCF_BR_ARR          36
+%define WCF_BR_MAX          1024
+%define WCF_SIZE            4136
+%define WCF_MAX             512
 
-; Call patch entry (8 bytes, max 512 per module)
-%define WCP_PATCH_OFF       0       ; dword: offset of rel32 inside code buf
-%define WCP_CALLEE_IDX      4       ; dword: target func_idx
+; Call patch entry (8 bytes, max 65536 per module)
+%define WCP_PATCH_OFF       0
+%define WCP_CALLEE_IDX      4
 %define WCP_SIZE            8
-%define WCP_MAX             512
+%define WCP_MAX             65536
 
 ; Trap/Return patch limits per function
-%define WJIT_MAX_RET_P      128
-%define WJIT_MAX_TRAP_P     1024
+%define WJIT_MAX_RET_P      2048
+%define WJIT_MAX_TRAP_P     32768
+%define WJIT_MAX_BRT_TMP    1024
 
-; Compiler Context (stack-allocated during wasm_jit_compile_module)
-%define WC_MOD              0       ; qword: WasmInstance*
-%define WC_CODE             8       ; qword: RW code buffer base
-%define WC_LEN              16      ; dword: current write cursor
-%define WC_ERR              20      ; dword: 1 if current function failed
-%define WC_SP_DEPTH         24      ; dword: current compile-time value stack depth
-%define WC_CSP              28      ; dword: compile-time control stack depth
-%define WC_UNREACH          32      ; dword: 1 if current point is unreachable
-%define WC_FN_IDX           36      ; dword: current func_idx
-%define WC_FN_RES_ARITY     40      ; dword: 0 or 1
-%define WC_FN_TOTAL_LOC     44      ; dword: total locals in current func
-%define WC_FN_PARAM_CNT     48      ; dword: param count in current func
-%define WC_RET_CNT          52      ; dword: pending return jumps in current func
-%define WC_TRAP_CNT         56      ; dword: pending trap jumps in current func
-%define WC_CALL_CNT         60      ; dword: total call patches in module
-%define WC_FN_CALL_START    64      ; dword: WC_CALL_CNT at start of current func
-%define WC_FN_START_OFF     68      ; dword: WC_LEN at start of current func
-%define WC_RET_ARR          72      ; 128 * 4 = 512 bytes (72..583)
-%define WC_TRAP_ARR         584     ; 1024 * 4 = 4096 bytes (584..4679)
-%define WC_CSTACK           4680    ; 64 * 160 = 10240 bytes (4680..14919)
-%define WC_CALLS            14920   ; 512 * 8 = 4096 bytes (14920..19015)
-%define WC_FN_CALLER        19016   ; 512 * 4 = 2048 bytes (19016..21063)
-%define WC_SIZE             21072
+; Heap-allocated Compiler Context (allocated via mem_alloc_pages, freed right after compile)
+%define WC_MOD              0
+%define WC_CODE             8
+%define WC_LEN              16
+%define WC_ERR              20
+%define WC_SP_DEPTH         24
+%define WC_CSP              28
+%define WC_UNREACH          32
+%define WC_FN_IDX           36
+%define WC_FN_RES_ARITY     40
+%define WC_FN_TOTAL_LOC     44
+%define WC_FN_PARAM_CNT     48
+%define WC_RET_CNT          52
+%define WC_TRAP_CNT         56
+%define WC_CALL_CNT         60
+%define WC_FN_CALL_START    64
+%define WC_FN_START_OFF     68
+%define WC_RET_ARR          72                          ; 2048 * 4 = 8192        (72..8263)
+%define WC_TRAP_ARR         8264                        ; 32768 * 4 = 131072     (8264..139335)
+%define WC_BRT_ARR          139336                      ; 1024 * 4 = 4096        (139336..143431)
+%define WC_CSTACK           143432                      ; 512 * 4136 = 2117632   (143432..2261063)
+%define WC_CALLS            2261064                     ; 65536 * 8 = 524288     (2261064..2785351)
+%define WC_FN_CALLER        2785352                     ; 65536 * 4 = 262144     (2785352..3047495)
+%define WC_SIZE             3047424 + 4096              ; rounded up to 4096
 
 section .data
 global g_wasm_jit_enabled
@@ -149,6 +166,28 @@ g_wasm_jit_total_bytes:  resq 1
 g_wasm_jit_last_us:      resq 1
 
 section .rodata
+align 8
+wj_c_f32_i32_min:   dd 0xCF000000
+wj_c_f32_i32_max:   dd 0x4F000000
+wj_c_f32_u32_max:   dd 0x4F800000
+wj_c_f32_i64_min:   dd 0xDF000000
+wj_c_f32_i64_max:   dd 0x5F000000
+wj_c_f32_u64_max:   dd 0x5F800000
+wj_c_f32_zero:      dd 0x00000000
+wj_c_f32_neg1:      dd 0xBF800000
+
+align 8
+wj_c_f64_i32_min:   dq 0xC1E0000000000000
+wj_c_f64_i32_minm:  dq 0xC1E0000000200000
+wj_c_f64_i32_max:   dq 0x41E0000000000000
+wj_c_f64_u32_max:   dq 0x41F0000000000000
+wj_c_f64_i64_min:   dq 0xC3E0000000000000
+wj_c_f64_i64_max:   dq 0x43E0000000000000
+wj_c_f64_u64_max:   dq 0x43F0000000000000
+wj_c_f64_zero:      dq 0x0000000000000000
+wj_c_f64_neg1:      dq 0xBFF0000000000000
+wj_c_f64_2p52:      dq 0x4330000000000000
+
 ; Compact x86-64 instruction templates
 wj_i32_add:     db 0x59, 0x8B, 0x04, 0x24, 0x01, 0xC8, 0x48, 0x89, 0x04, 0x24
 wj_i32_sub:     db 0x59, 0x8B, 0x04, 0x24, 0x29, 0xC8, 0x48, 0x89, 0x04, 0x24
@@ -200,13 +239,10 @@ wj_f32_copysign: db 0x5A, 0x8B, 0x04, 0x24, 0x25, 0xFF, 0xFF, 0xFF, 0x7F
 wj_cvtsi32_f32: db 0xF3, 0x0F, 0x2A, 0x04, 0x24, 0xF3, 0x0F, 0x11, 0x04, 0x24
 wj_cvtu32_f32:  db 0x8B, 0x04, 0x24, 0xF3, 0x48, 0x0F, 0x2A, 0xC0, 0xF3, 0x0F, 0x11, 0x04, 0x24
 wj_cvtsi64_f32: db 0xF3, 0x48, 0x0F, 0x2A, 0x04, 0x24, 0xF3, 0x0F, 0x11, 0x04, 0x24
-wj_trunc_f32_s32: db 0xF3, 0x0F, 0x2C, 0x04, 0x24, 0x48, 0x89, 0x04, 0x24
-wj_trunc_f32_u32: db 0xF3, 0x48, 0x0F, 0x2C, 0x04, 0x24, 0x89, 0xC0, 0x48, 0x89, 0x04, 0x24
-wj_trunc_f32_s64: db 0xF3, 0x48, 0x0F, 0x2C, 0x04, 0x24, 0x48, 0x89, 0x04, 0x24
 wj_demote_f64:  db 0xF2, 0x0F, 0x5A, 0x04, 0x24, 0xF3, 0x0F, 0x11, 0x04, 0x24
 wj_promote_f32: db 0xF3, 0x0F, 0x5A, 0x04, 0x24, 0xF2, 0x0F, 0x11, 0x04, 0x24
-wj_i32_ext8_s:  db 0x0F, 0xBE, 0x04, 0x24, 0x48, 0x89, 0x04, 0x24
-wj_i32_ext16_s: db 0x0F, 0xBF, 0x04, 0x24, 0x48, 0x89, 0x04, 0x24
+wj_i32_ext8_s:  db 0x0F, 0xBE, 0x04, 0x24, 0x89, 0xC0, 0x48, 0x89, 0x04, 0x24
+wj_i32_ext16_s: db 0x0F, 0xBF, 0x04, 0x24, 0x89, 0xC0, 0x48, 0x89, 0x04, 0x24
 wj_i64_ext8_s:  db 0x48, 0x0F, 0xBE, 0x04, 0x24, 0x48, 0x89, 0x04, 0x24
 wj_i64_ext16_s: db 0x48, 0x0F, 0xBF, 0x04, 0x24, 0x48, 0x89, 0x04, 0x24
 
@@ -232,13 +268,41 @@ wj_f64_ge:      db 0xF2, 0x0F, 0x10, 0x44, 0x24, 0x08, 0x66, 0x0F, 0x2E, 0x04, 0
 wj_cvtsi32_f64: db 0xF2, 0x0F, 0x2A, 0x04, 0x24, 0xF2, 0x0F, 0x11, 0x04, 0x24
 wj_cvtu32_f64:  db 0x8B, 0x04, 0x24, 0xF2, 0x48, 0x0F, 0x2A, 0xC0, 0xF2, 0x0F, 0x11, 0x04, 0x24
 wj_cvtsi64_f64: db 0xF2, 0x48, 0x0F, 0x2A, 0x04, 0x24, 0xF2, 0x0F, 0x11, 0x04, 0x24
-wj_trunc_s32:   db 0xF2, 0x0F, 0x2C, 0x04, 0x24, 0x48, 0x89, 0x04, 0x24
-wj_trunc_u32:   db 0xF2, 0x48, 0x0F, 0x2C, 0x04, 0x24, 0x89, 0xC0, 0x48, 0x89, 0x04, 0x24
-wj_trunc_s64:   db 0xF2, 0x48, 0x0F, 0x2C, 0x04, 0x24, 0x48, 0x89, 0x04, 0x24
 wj_wrap32:      db 0x8B, 0x04, 0x24, 0x48, 0x89, 0x04, 0x24
 wj_sext32:      db 0x48, 0x63, 0x04, 0x24, 0x48, 0x89, 0x04, 0x24
 wj_select:      db 0x58, 0x5A, 0x85, 0xC0, 0x75, 0x04, 0x48, 0x89, 0x14, 0x24
 wj_drop:        db 0x48, 0x83, 0xC4, 0x08
+
+; Minimum operand stack depth required by each 1-byte wasm32 opcode (0x00..0xFF)
+wj_op_min_sp:
+    ; 0x00..0x0F: unreach, nop, block, loop, if(1), else, 6..A, end, br, br_if(1), br_table(1), return
+    db 0,0,0,0,1,0,0,0, 0,0,0,0,0,1,1,0
+    ; 0x10..0x1F: call, call_indirect(1), 12..19, drop(1), select(3), select_t(3), 1D..1F
+    db 0,1,0,0,0,0,0,0, 0,0,1,3,3,0,0,0
+    ; 0x20..0x2F: local.get, local.set(1), local.tee(1), global.get, global.set(1), 25..27, loads(1)
+    db 0,1,1,0,1,0,0,0, 1,1,1,1,1,1,1,1
+    ; 0x30..0x3F: loads(1), stores(2), memory.size(0)
+    db 1,1,1,1,1,1,2,2, 2,2,2,2,2,2,2,0
+    ; 0x40..0x4F: memory.grow(1), consts(0), i32.eqz(1), i32.cmp(2)
+    db 1,0,0,0,0,1,2,2, 2,2,2,2,2,2,2,2
+    ; 0x50..0x5F: i64.eqz(1), i64.cmp(2), f32.cmp(2)
+    db 1,2,2,2,2,2,2,2, 2,2,2,2,2,2,2,2
+    ; 0x60..0x6F: f32.ge(2), f64.cmp(2), i32.un(1), i32.bin(2)
+    db 2,2,2,2,2,2,2,1, 1,1,2,2,2,2,2,2
+    ; 0x70..0x7F: i32.bin(2), i64.un(1), i64.bin(2)
+    db 2,2,2,2,2,2,2,2, 2,1,1,1,2,2,2,2
+    ; 0x80..0x8F: i64.bin(2), f32.un(1)
+    db 2,2,2,2,2,2,2,2, 2,2,2,1,1,1,1,1
+    ; 0x90..0x9F: f32.un(1), f32.bin(2), f64.un(1)
+    db 1,1,2,2,2,2,2,2, 2,1,1,1,1,1,1,1
+    ; 0xA0..0xAF: f64.bin(2), conv(1)
+    db 2,2,2,2,2,2,2,1, 1,1,1,1,1,1,1,1
+    ; 0xB0..0xBF: conv(1)
+    db 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1
+    ; 0xC0..0xCF: sign-ext(1), C5..CF(0)
+    db 1,1,1,1,1,0,0,0, 0,0,0,0,0,0,0,0
+    ; 0xD0..0xFF: ref/misc/0xFC (checked per sub-op)
+    times 48 db 0
 
 section .text
 
@@ -270,10 +334,6 @@ wasm_jit_get_stats:
 .done:
     ret
 
-; ============================================================================
-; wasm_jit_free_module(rdi=wasm_mod_ptr)
-; Unmaps RX code buffer owned by WasmInstance.
-; ============================================================================
 wasm_jit_free_module:
     test rdi, rdi
     jz .done
@@ -299,7 +359,980 @@ wasm_jit_free_module:
     ret
 
 ; ============================================================================
-; Local LEB128 Decoders (rdi=ptr, rsi=end -> rax=val, rdx=new_ptr or 0)
+; Runtime Helpers Invoked Directly by Native JIT Code
+; All preserve rbx, rbp, r12, r13, r14, r15 (System V ABI)!
+; ============================================================================
+
+; wj_rt_import_call(rdi=inst, esi=imp_idx, rdx=args_ptr, ecx=argc) -> rax=ret_val, edx=trap_flag
+wj_rt_import_call:
+    push rbp
+    mov rbp, rsp
+    and rsp, -16                ; guarantee 16-byte stack alignment for host calls
+    sub rsp, 32
+    mov [rsp + 16], rdi         ; save inst
+    mov qword [rsp + 0], 0      ; ret_val
+
+    mov eax, esi
+    shl eax, 5
+    lea rsi, [rdi + WI_IMPORTS + rax]
+    lea r8, [rsp + 0]
+    call wasi_dispatch_import
+
+    ; Refresh r12/r13 in case memory grew during host import
+    mov rcx, [rsp + 16]
+    mov r12, [rcx + WI_MEM_PTR]
+    mov r13, [rcx + WI_MEM_LEN]
+
+    mov rcx, [rsp + 0]          ; ret_val
+    xor edx, edx                ; trap = 0
+    test rax, rax
+    jz .ok
+    mov edx, 1                  ; unwind stack on proc_exit (WI_EXIT_FLAG=1) or trap
+.ok:
+    mov rax, rcx
+    mov rsp, rbp
+    pop rbp
+    ret
+
+; wj_rt_mem_grow(rdi=inst, esi=delta) -> rax=old_pages_or_neg1 (also updates r13!)
+wj_rt_mem_grow:
+    push rbp
+    mov rbp, rsp
+    and rsp, -16
+    push rdi
+    sub rsp, 8
+    call wasm_mem_grow_helper
+    mov rcx, [rsp + 8]
+    mov r12, [rcx + WI_MEM_PTR]
+    mov r13, [rcx + WI_MEM_LEN]
+    mov rsp, rbp
+    pop rbp
+    ret
+
+; wj_rt_mem_copy(rdi=inst, esi=dst, edx=src, ecx=n) -> eax (0=ok, 1=trap)
+wj_rt_mem_copy:
+    mov esi, esi
+    mov edx, edx
+    mov ecx, ecx
+    lea r8, [rsi + rcx]
+    cmp r8, [rdi + WI_MEM_LEN]
+    ja .trap
+    lea r8, [rdx + rcx]
+    cmp r8, [rdi + WI_MEM_LEN]
+    ja .trap
+    test rcx, rcx
+    jz .ok
+    mov r8, [rdi + WI_MEM_PTR]
+    lea rdi, [r8 + rsi]
+    lea rsi, [r8 + rdx]
+    cmp rdi, rsi
+    jbe .fwd
+    lea rdi, [rdi + rcx - 1]
+    lea rsi, [rsi + rcx - 1]
+    std
+    rep movsb
+    cld
+    jmp .ok
+.fwd:
+    cld
+    rep movsb
+.ok:
+    xor eax, eax
+    ret
+.trap:
+    mov eax, 1
+    ret
+
+; wj_rt_mem_fill(rdi=inst, esi=dst, edx=val, ecx=n) -> eax (0=ok, 1=trap)
+wj_rt_mem_fill:
+    mov esi, esi
+    mov ecx, ecx
+    lea r8, [rsi + rcx]
+    cmp r8, [rdi + WI_MEM_LEN]
+    ja .trap
+    test rcx, rcx
+    jz .ok
+    mov r8, [rdi + WI_MEM_PTR]
+    lea rdi, [r8 + rsi]
+    mov eax, edx
+    cld
+    rep stosb
+.ok:
+    xor eax, eax
+    ret
+.trap:
+    mov eax, 1
+    ret
+
+; wj_rt_mem_init(rdi=inst, esi=data_idx, edx=dst, ecx=src, r8d=n) -> eax (0=ok, 1=trap)
+wj_rt_mem_init:
+    mov edx, edx
+    mov ecx, ecx
+    mov r8d, r8d
+    cmp esi, [rdi + WI_DATASEG_CNT]
+    jae .trap
+    imul eax, esi, WDS_SIZE
+    lea r9, [rdi + WI_DATASEGS + rax]
+    cmp dword [r9 + WDS_DROPPED], 0
+    jne .dropped
+    mov eax, [r9 + WDS_LEN]
+    lea r10, [rcx + r8]
+    cmp r10, rax
+    ja .trap
+    lea r10, [rdx + r8]
+    cmp r10, [rdi + WI_MEM_LEN]
+    ja .trap
+    test r8, r8
+    jz .ok
+    mov r10, [rdi + WI_MEM_PTR]
+    lea rdi, [r10 + rdx]
+    mov rsi, [r9 + WDS_PTR]
+    add rsi, rcx
+    mov rcx, r8
+    cld
+    rep movsb
+.ok:
+    xor eax, eax
+    ret
+.dropped:
+    test r8, r8
+    jnz .trap
+    test rcx, rcx
+    jnz .trap
+    cmp rdx, [rdi + WI_MEM_LEN]
+    ja .trap
+    xor eax, eax
+    ret
+.trap:
+    mov eax, 1
+    ret
+
+; wj_rt_data_drop(rdi=inst, esi=data_idx) -> eax (0=ok, 1=trap)
+wj_rt_data_drop:
+    cmp esi, [rdi + WI_DATASEG_CNT]
+    jae .trap
+    imul eax, esi, WDS_SIZE
+    mov dword [rdi + WI_DATASEGS + rax + WDS_DROPPED], 1
+    xor eax, eax
+    ret
+.trap:
+    mov eax, 1
+    ret
+
+; wj_rt_check_indirect(rdi=inst, esi=elem_idx, edx=expected_type_idx) -> rax=entry_ptr (0=trap)
+wj_rt_check_indirect:
+    mov esi, esi
+    cmp esi, [rdi + WI_TABLE_LEN]
+    jae .fail
+    mov eax, [rdi + WI_TABLE + rsi * 4] ; callee func_idx
+    cmp eax, [rdi + WI_FUNC_CNT]
+    jae .fail
+    mov ecx, eax
+    shl ecx, 5
+    mov r8d, [rdi + WI_FUNCS + rcx + WF_TYPE_IDX]
+    cmp r8d, edx
+    je .type_ok
+    ; Structural signature comparison
+    shl r8d, 5
+    lea r9, [rdi + WI_TYPES + r8]
+    mov r8d, edx
+    shl r8d, 5
+    lea r10, [rdi + WI_TYPES + r8]
+    mov r8d, [r9 + WT_PARAM_CNT]
+    cmp r8d, [r10 + WT_PARAM_CNT]
+    jne .fail
+    mov r11d, [r9 + WT_RES_CNT]
+    cmp r11d, [r10 + WT_RES_CNT]
+    jne .fail
+    push rcx
+    mov rcx, [r9 + WT_PARAMS_PTR]
+    mov rsi, [r10 + WT_PARAMS_PTR]
+    xor edx, edx
+.p_l:
+    cmp edx, r8d
+    jae .r_c
+    mov al, [rcx + rdx]
+    cmp al, [rsi + rdx]
+    jne .fail_pop
+    inc edx
+    jmp .p_l
+.r_c:
+    mov rcx, [r9 + WT_RESULTS_PTR]
+    mov rsi, [r10 + WT_RESULTS_PTR]
+    xor edx, edx
+.r_l:
+    cmp edx, r11d
+    jae .type_ok_pop
+    mov al, [rcx + rdx]
+    cmp al, [rsi + rdx]
+    jne .fail_pop
+    inc edx
+    jmp .r_l
+.type_ok_pop:
+    pop rcx
+    jmp .type_ok
+.fail_pop:
+    pop rcx
+    jmp .fail
+.type_ok:
+    mov rax, [rdi + WI_JIT_FUNCS + rcx + WJF_ENTRY_PTR]
+    ret
+.fail:
+    xor eax, eax
+    ret
+
+; Bit-count helpers (rdi=val -> rax=res)
+wj_rt_i32_clz:
+    test edi, edi
+    jz .z32
+    bsr ecx, edi
+    mov eax, 31
+    sub eax, ecx
+    ret
+.z32:
+    mov eax, 32
+    ret
+
+wj_rt_i32_ctz:
+    test edi, edi
+    jz .z32
+    bsf eax, edi
+    ret
+.z32:
+    mov eax, 32
+    ret
+
+wj_rt_i32_popcnt:
+    xor eax, eax
+.l:
+    test edi, edi
+    jz .d
+    lea ecx, [edi - 1]
+    and edi, ecx
+    inc eax
+    jmp .l
+.d:
+    ret
+
+wj_rt_i64_clz:
+    test rdi, rdi
+    jz .z64
+    bsr rcx, rdi
+    mov eax, 63
+    sub eax, ecx
+    ret
+.z64:
+    mov eax, 64
+    ret
+
+wj_rt_i64_ctz:
+    test rdi, rdi
+    jz .z64
+    bsf rax, rdi
+    ret
+.z64:
+    mov eax, 64
+    ret
+
+wj_rt_i64_popcnt:
+    xor eax, eax
+.l:
+    test rdi, rdi
+    jz .d
+    lea rcx, [rdi - 1]
+    and rdi, rcx
+    inc eax
+    jmp .l
+.d:
+    ret
+
+; i64 div/rem helpers (rdi=a, rsi=b -> rax=res, edx=trap)
+wj_rt_i64_div_s:
+    test rsi, rsi
+    jz .trap
+    mov rax, 0x8000000000000000
+    cmp rdi, rax
+    jne .go
+    cmp rsi, -1
+    je .trap
+.go:
+    mov rax, rdi
+    cqo
+    idiv rsi
+    xor edx, edx
+    ret
+.trap:
+    xor eax, eax
+    mov edx, 1
+    ret
+
+wj_rt_i64_div_u:
+    test rsi, rsi
+    jz .trap
+    mov rax, rdi
+    xor edx, edx
+    div rsi
+    xor edx, edx
+    ret
+.trap:
+    xor eax, eax
+    mov edx, 1
+    ret
+
+wj_rt_i64_rem_s:
+    test rsi, rsi
+    jz .trap
+    mov rax, 0x8000000000000000
+    cmp rdi, rax
+    jne .go
+    cmp rsi, -1
+    jne .go
+    xor eax, eax
+    xor edx, edx
+    ret
+.go:
+    mov rax, rdi
+    cqo
+    idiv rsi
+    mov rax, rdx
+    xor edx, edx
+    ret
+.trap:
+    xor eax, eax
+    mov edx, 1
+    ret
+
+wj_rt_i64_rem_u:
+    test rsi, rsi
+    jz .trap
+    mov rax, rdi
+    xor edx, edx
+    div rsi
+    mov rax, rdx
+    xor edx, edx
+    ret
+.trap:
+    xor eax, eax
+    mov edx, 1
+    ret
+
+; f32/f64 rounding, min/max, copysign, unsigned-i64 conversions, trunc, trunc_sat helpers
+wj_rt_f32_trunc:
+    mov eax, edi
+    mov edx, eax
+    and edx, 0x7FFFFFFF
+    cmp edx, 0x4B000000
+    jae .done
+    movd xmm0, eax
+    cvttss2si ecx, xmm0
+    cvtsi2ss xmm0, ecx
+    movd ecx, xmm0
+    and eax, 0x80000000
+    or ecx, eax
+    mov eax, ecx
+.done:
+    ret
+
+wj_rt_f32_floor:
+    mov eax, edi
+    mov edx, eax
+    and edx, 0x7FFFFFFF
+    cmp edx, 0x4B000000
+    jae .done
+    movd xmm0, eax
+    cvttss2si ecx, xmm0
+    cvtsi2ss xmm1, ecx
+    ucomiss xmm1, xmm0
+    jbe .ok
+    dec ecx
+    cvtsi2ss xmm1, ecx
+.ok:
+    movd ecx, xmm1
+    test ecx, 0x7FFFFFFF
+    jnz .st
+    and eax, 0x80000000
+    or ecx, eax
+.st:
+    mov eax, ecx
+.done:
+    ret
+
+wj_rt_f32_ceil:
+    mov eax, edi
+    mov edx, eax
+    and edx, 0x7FFFFFFF
+    cmp edx, 0x4B000000
+    jae .done
+    movd xmm0, eax
+    cvttss2si ecx, xmm0
+    cvtsi2ss xmm1, ecx
+    ucomiss xmm0, xmm1
+    jbe .ok
+    inc ecx
+    cvtsi2ss xmm1, ecx
+.ok:
+    movd ecx, xmm1
+    test ecx, 0x7FFFFFFF
+    jnz .st
+    and eax, 0x80000000
+    or ecx, eax
+.st:
+    mov eax, ecx
+.done:
+    ret
+
+wj_rt_f32_nearest:
+    mov eax, edi
+    mov edx, eax
+    and edx, 0x7FFFFFFF
+    cmp edx, 0x4B000000
+    jae .done
+    movd xmm0, eax
+    cvtss2si ecx, xmm0
+    cvtsi2ss xmm1, ecx
+    movd ecx, xmm1
+    test ecx, 0x7FFFFFFF
+    jnz .st
+    and eax, 0x80000000
+    or ecx, eax
+.st:
+    mov eax, ecx
+.done:
+    ret
+
+wj_rt_f64_trunc:
+    mov rax, rdi
+    mov rdx, rax
+    mov rcx, 0x7FFFFFFFFFFFFFFF
+    and rdx, rcx
+    cmp rdx, [rel wj_c_f64_2p52]
+    jae .done
+    movq xmm0, rax
+    cvttsd2si rcx, xmm0
+    cvtsi2sd xmm0, rcx
+    movq rcx, xmm0
+    mov rdx, 0x8000000000000000
+    and rax, rdx
+    or rcx, rax
+    mov rax, rcx
+.done:
+    ret
+
+wj_rt_f64_floor:
+    mov rax, rdi
+    mov rdx, rax
+    mov rcx, 0x7FFFFFFFFFFFFFFF
+    and rdx, rcx
+    cmp rdx, [rel wj_c_f64_2p52]
+    jae .done
+    movq xmm0, rax
+    cvttsd2si rcx, xmm0
+    cvtsi2sd xmm1, rcx
+    ucomisd xmm1, xmm0
+    jbe .ok
+    dec rcx
+    cvtsi2sd xmm1, rcx
+.ok:
+    movq rcx, xmm1
+    mov rdx, 0x7FFFFFFFFFFFFFFF
+    test rcx, rdx
+    jnz .st
+    not rdx
+    and rax, rdx
+    or rcx, rax
+.st:
+    mov rax, rcx
+.done:
+    ret
+
+wj_rt_f64_ceil:
+    mov rax, rdi
+    mov rdx, rax
+    mov rcx, 0x7FFFFFFFFFFFFFFF
+    and rdx, rcx
+    cmp rdx, [rel wj_c_f64_2p52]
+    jae .done
+    movq xmm0, rax
+    cvttsd2si rcx, xmm0
+    cvtsi2sd xmm1, rcx
+    ucomisd xmm0, xmm1
+    jbe .ok
+    inc rcx
+    cvtsi2sd xmm1, rcx
+.ok:
+    movq rcx, xmm1
+    mov rdx, 0x7FFFFFFFFFFFFFFF
+    test rcx, rdx
+    jnz .st
+    not rdx
+    and rax, rdx
+    or rcx, rax
+.st:
+    mov rax, rcx
+.done:
+    ret
+
+wj_rt_f64_nearest:
+    mov rax, rdi
+    mov rdx, rax
+    mov rcx, 0x7FFFFFFFFFFFFFFF
+    and rdx, rcx
+    cmp rdx, [rel wj_c_f64_2p52]
+    jae .done
+    movq xmm0, rax
+    cvtsd2si rcx, xmm0
+    cvtsi2sd xmm1, rcx
+    movq rcx, xmm1
+    mov rdx, 0x7FFFFFFFFFFFFFFF
+    test rcx, rdx
+    jnz .st
+    not rdx
+    and rax, rdx
+    or rcx, rax
+.st:
+    mov rax, rcx
+.done:
+    ret
+
+wj_rt_f32_min:
+    mov eax, edi
+    mov edx, esi
+    movd xmm0, eax
+    movd xmm1, edx
+    ucomiss xmm0, xmm1
+    jp .nan
+    jb .ret_a
+    ja .ret_b
+    or eax, edx
+    ret
+.nan:
+    mov eax, 0x7FC00000
+    ret
+.ret_b:
+    mov eax, edx
+.ret_a:
+    ret
+
+wj_rt_f32_max:
+    mov eax, edi
+    mov edx, esi
+    movd xmm0, eax
+    movd xmm1, edx
+    ucomiss xmm0, xmm1
+    jp .nan
+    ja .ret_a
+    jb .ret_b
+    and eax, edx
+    ret
+.nan:
+    mov eax, 0x7FC00000
+    ret
+.ret_b:
+    mov eax, edx
+.ret_a:
+    ret
+
+wj_rt_f64_min:
+    mov rax, rdi
+    mov rdx, rsi
+    movq xmm0, rax
+    movq xmm1, rdx
+    ucomisd xmm0, xmm1
+    jp .nan
+    jb .ret_a
+    ja .ret_b
+    or rax, rdx
+    ret
+.nan:
+    mov rax, 0x7FF8000000000000
+    ret
+.ret_b:
+    mov rax, rdx
+.ret_a:
+    ret
+
+wj_rt_f64_max:
+    mov rax, rdi
+    mov rdx, rsi
+    movq xmm0, rax
+    movq xmm1, rdx
+    ucomisd xmm0, xmm1
+    jp .nan
+    ja .ret_a
+    jb .ret_b
+    and rax, rdx
+    ret
+.nan:
+    mov rax, 0x7FF8000000000000
+    ret
+.ret_b:
+    mov rax, rdx
+.ret_a:
+    ret
+
+wj_rt_f64_copysign:
+    mov rax, 0x7FFFFFFFFFFFFFFF
+    and rdi, rax
+    not rax
+    and rsi, rax
+    or rdi, rsi
+    mov rax, rdi
+    ret
+
+wj_rt_f32_cvt_u64:
+    test rdi, rdi
+    js .hi
+    cvtsi2ss xmm0, rdi
+    movd eax, xmm0
+    ret
+.hi:
+    mov rdx, rdi
+    shr rdi, 1
+    and edx, 1
+    or rdi, rdx
+    cvtsi2ss xmm0, rdi
+    addss xmm0, xmm0
+    movd eax, xmm0
+    ret
+
+wj_rt_f64_cvt_u64:
+    test rdi, rdi
+    js .hi
+    cvtsi2sd xmm0, rdi
+    movq rax, xmm0
+    ret
+.hi:
+    mov rdx, rdi
+    shr rdi, 1
+    and edx, 1
+    or rdi, rdx
+    cvtsi2sd xmm0, rdi
+    addsd xmm0, xmm0
+    movq rax, xmm0
+    ret
+
+; Trapping truncations (rdi=val -> rax=res, edx=trap)
+wj_rt_trunc_f32_s32:
+    movd xmm0, edi
+    ucomiss xmm0, xmm0
+    jp .trap
+    ucomiss xmm0, [rel wj_c_f32_i32_max]
+    jae .trap
+    ucomiss xmm0, [rel wj_c_f32_i32_min]
+    jb .trap
+    cvttss2si eax, xmm0
+    mov eax, eax
+    xor edx, edx
+    ret
+.trap:
+    xor eax, eax
+    mov edx, 1
+    ret
+
+wj_rt_trunc_f32_u32:
+    movd xmm0, edi
+    ucomiss xmm0, xmm0
+    jp .trap
+    ucomiss xmm0, [rel wj_c_f32_neg1]
+    jbe .trap
+    ucomiss xmm0, [rel wj_c_f32_u32_max]
+    jae .trap
+    cvttss2si rax, xmm0
+    mov eax, eax
+    xor edx, edx
+    ret
+.trap:
+    xor eax, eax
+    mov edx, 1
+    ret
+
+wj_rt_trunc_f64_s32:
+    movq xmm0, rdi
+    ucomisd xmm0, xmm0
+    jp .trap
+    ucomisd xmm0, [rel wj_c_f64_i32_max]
+    jae .trap
+    ucomisd xmm0, [rel wj_c_f64_i32_minm]
+    jbe .trap
+    cvttsd2si eax, xmm0
+    mov eax, eax
+    xor edx, edx
+    ret
+.trap:
+    xor eax, eax
+    mov edx, 1
+    ret
+
+wj_rt_trunc_f64_u32:
+    movq xmm0, rdi
+    ucomisd xmm0, xmm0
+    jp .trap
+    ucomisd xmm0, [rel wj_c_f64_neg1]
+    jbe .trap
+    ucomisd xmm0, [rel wj_c_f64_u32_max]
+    jae .trap
+    cvttsd2si rax, xmm0
+    mov eax, eax
+    xor edx, edx
+    ret
+.trap:
+    xor eax, eax
+    mov edx, 1
+    ret
+
+wj_rt_trunc_f32_s64:
+    movd xmm0, edi
+    ucomiss xmm0, xmm0
+    jp .trap
+    ucomiss xmm0, [rel wj_c_f32_i64_max]
+    jae .trap
+    ucomiss xmm0, [rel wj_c_f32_i64_min]
+    jb .trap
+    cvttss2si rax, xmm0
+    xor edx, edx
+    ret
+.trap:
+    xor eax, eax
+    mov edx, 1
+    ret
+
+wj_rt_trunc_f32_u64:
+    movd xmm0, edi
+    ucomiss xmm0, xmm0
+    jp .trap
+    ucomiss xmm0, [rel wj_c_f32_neg1]
+    jbe .trap
+    ucomiss xmm0, [rel wj_c_f32_u64_max]
+    jae .trap
+    ucomiss xmm0, [rel wj_c_f32_i64_max]
+    jae .hi
+    cvttss2si rax, xmm0
+    xor edx, edx
+    ret
+.hi:
+    subss xmm0, [rel wj_c_f32_i64_max]
+    cvttss2si rax, xmm0
+    mov rcx, 0x8000000000000000
+    or rax, rcx
+    xor edx, edx
+    ret
+.trap:
+    xor eax, eax
+    mov edx, 1
+    ret
+
+wj_rt_trunc_f64_s64:
+    movq xmm0, rdi
+    ucomisd xmm0, xmm0
+    jp .trap
+    ucomisd xmm0, [rel wj_c_f64_i64_max]
+    jae .trap
+    ucomisd xmm0, [rel wj_c_f64_i64_min]
+    jb .trap
+    cvttsd2si rax, xmm0
+    xor edx, edx
+    ret
+.trap:
+    xor eax, eax
+    mov edx, 1
+    ret
+
+wj_rt_trunc_f64_u64:
+    movq xmm0, rdi
+    ucomisd xmm0, xmm0
+    jp .trap
+    ucomisd xmm0, [rel wj_c_f64_neg1]
+    jbe .trap
+    ucomisd xmm0, [rel wj_c_f64_u64_max]
+    jae .trap
+    ucomisd xmm0, [rel wj_c_f64_i64_max]
+    jae .hi
+    cvttsd2si rax, xmm0
+    xor edx, edx
+    ret
+.hi:
+    subsd xmm0, [rel wj_c_f64_i64_max]
+    cvttsd2si rax, xmm0
+    mov rcx, 0x8000000000000000
+    or rax, rcx
+    xor edx, edx
+    ret
+.trap:
+    xor eax, eax
+    mov edx, 1
+    ret
+
+; Saturating truncations (0xFC 0..7, never trap: rdi=val -> rax=res)
+wj_rt_tsat_f32_s32:
+    movd xmm0, edi
+    ucomiss xmm0, xmm0
+    jp .z
+    ucomiss xmm0, [rel wj_c_f32_i32_max]
+    jae .hi
+    ucomiss xmm0, [rel wj_c_f32_i32_min]
+    jbe .lo
+    cvttss2si eax, xmm0
+    mov eax, eax
+    ret
+.hi:
+    mov eax, 0x7FFFFFFF
+    ret
+.lo:
+    mov eax, 0x80000000
+    ret
+.z:
+    xor eax, eax
+    ret
+
+wj_rt_tsat_f32_u32:
+    movd xmm0, edi
+    ucomiss xmm0, xmm0
+    jp .z
+    ucomiss xmm0, [rel wj_c_f32_zero]
+    jbe .z
+    ucomiss xmm0, [rel wj_c_f32_u32_max]
+    jae .hi
+    cvttss2si rax, xmm0
+    mov eax, eax
+    ret
+.hi:
+    mov eax, 0xFFFFFFFF
+    ret
+.z:
+    xor eax, eax
+    ret
+
+wj_rt_tsat_f64_s32:
+    movq xmm0, rdi
+    ucomisd xmm0, xmm0
+    jp .z
+    ucomisd xmm0, [rel wj_c_f64_i32_max]
+    jae .hi
+    ucomisd xmm0, [rel wj_c_f64_i32_min]
+    jbe .lo
+    cvttsd2si eax, xmm0
+    mov eax, eax
+    ret
+.hi:
+    mov eax, 0x7FFFFFFF
+    ret
+.lo:
+    mov eax, 0x80000000
+    ret
+.z:
+    xor eax, eax
+    ret
+
+wj_rt_tsat_f64_u32:
+    movq xmm0, rdi
+    ucomisd xmm0, xmm0
+    jp .z
+    ucomisd xmm0, [rel wj_c_f64_zero]
+    jbe .z
+    ucomisd xmm0, [rel wj_c_f64_u32_max]
+    jae .hi
+    cvttsd2si rax, xmm0
+    mov eax, eax
+    ret
+.hi:
+    mov eax, 0xFFFFFFFF
+    ret
+.z:
+    xor eax, eax
+    ret
+
+wj_rt_tsat_f32_s64:
+    movd xmm0, edi
+    ucomiss xmm0, xmm0
+    jp .z
+    ucomiss xmm0, [rel wj_c_f32_i64_max]
+    jae .hi
+    ucomiss xmm0, [rel wj_c_f32_i64_min]
+    jbe .lo
+    cvttss2si rax, xmm0
+    ret
+.hi:
+    mov rax, 0x7FFFFFFFFFFFFFFF
+    ret
+.lo:
+    mov rax, 0x8000000000000000
+    ret
+.z:
+    xor eax, eax
+    ret
+
+wj_rt_tsat_f32_u64:
+    movd xmm0, edi
+    ucomiss xmm0, xmm0
+    jp .z
+    ucomiss xmm0, [rel wj_c_f32_zero]
+    jbe .z
+    ucomiss xmm0, [rel wj_c_f32_u64_max]
+    jae .hi
+    ucomiss xmm0, [rel wj_c_f32_i64_max]
+    jae .mid
+    cvttss2si rax, xmm0
+    ret
+.mid:
+    subss xmm0, [rel wj_c_f32_i64_max]
+    cvttss2si rax, xmm0
+    mov rcx, 0x8000000000000000
+    or rax, rcx
+    ret
+.hi:
+    mov rax, -1
+    ret
+.z:
+    xor eax, eax
+    ret
+
+wj_rt_tsat_f64_s64:
+    movq xmm0, rdi
+    ucomisd xmm0, xmm0
+    jp .z
+    ucomisd xmm0, [rel wj_c_f64_i64_max]
+    jae .hi
+    ucomisd xmm0, [rel wj_c_f64_i64_min]
+    jbe .lo
+    cvttsd2si rax, xmm0
+    ret
+.hi:
+    mov rax, 0x7FFFFFFFFFFFFFFF
+    ret
+.lo:
+    mov rax, 0x8000000000000000
+    ret
+.z:
+    xor eax, eax
+    ret
+
+wj_rt_tsat_f64_u64:
+    movq xmm0, rdi
+    ucomisd xmm0, xmm0
+    jp .z
+    ucomisd xmm0, [rel wj_c_f64_zero]
+    jbe .z
+    ucomisd xmm0, [rel wj_c_f64_u64_max]
+    jae .hi
+    ucomisd xmm0, [rel wj_c_f64_i64_max]
+    jae .mid
+    cvttsd2si rax, xmm0
+    ret
+.mid:
+    subsd xmm0, [rel wj_c_f64_i64_max]
+    cvttsd2si rax, xmm0
+    mov rcx, 0x8000000000000000
+    or rax, rcx
+    ret
+.hi:
+    mov rax, -1
+    ret
+.z:
+    xor eax, eax
+    ret
+
+; ============================================================================
+; Local LEB128 Decoders
 ; ============================================================================
 wj_read_u32:
     xor eax, eax
@@ -435,7 +1468,6 @@ wj_emit8:
     mov dword [rbx + WC_ERR], 1
     ret
 
-; wj_emit_bytes(rsi=src, ecx=count)
 wj_emit_bytes:
     mov edx, [rbx + WC_LEN]
     lea eax, [edx + ecx]
@@ -459,7 +1491,6 @@ wj_emit_bytes:
     mov dword [rbx + WC_ERR], 1
     ret
 
-; wj_patch32(eax=patch_off, edx=target_off)
 wj_patch32:
     lea ecx, [eax + 4]
     sub edx, ecx
@@ -467,7 +1498,6 @@ wj_patch32:
     mov [r8 + rax], edx
     ret
 
-; wj_add_trap_patch(eax=patch_off)
 wj_add_trap_patch:
     mov ecx, [rbx + WC_TRAP_CNT]
     cmp ecx, WJIT_MAX_TRAP_P
@@ -480,7 +1510,6 @@ wj_add_trap_patch:
     mov dword [rbx + WC_ERR], 1
     ret
 
-; wj_add_ret_patch(eax=patch_off)
 wj_add_ret_patch:
     mov ecx, [rbx + WC_RET_CNT]
     cmp ecx, WJIT_MAX_RET_P
@@ -493,7 +1522,84 @@ wj_add_ret_patch:
     mov dword [rbx + WC_ERR], 1
     ret
 
-; wj_emit_add_rsp(eax=delta_bytes)
+; wj_emit_call_abs(rax=target_fn_addr): emits mov rax, imm64; call rax
+wj_emit_call_abs:
+    push rax
+    mov al, 0x48
+    call wj_emit1
+    mov al, 0xB8
+    call wj_emit1
+    pop rax
+    call wj_emit8
+    mov al, 0xFF
+    call wj_emit1
+    mov al, 0xD0
+    call wj_emit1
+    ret
+
+; wj_emit_unary_helper(rax=helper_addr): mov rdi, [rsp]; call helper; mov [rsp], rax
+wj_emit_unary_helper:
+    push rax
+    ; mov rdi, [rsp] = 48 8B 3C 24
+    mov eax, 0x243C8B48
+    call wj_emit4
+    pop rax
+    call wj_emit_call_abs
+    ; mov [rsp], rax = 48 89 04 24
+    mov eax, 0x24048948
+    call wj_emit4
+    ret
+
+; wj_emit_unary_trap_helper(rax=helper_addr): mov rdi, [rsp]; call helper; test edx, edx; jnz trap; mov [rsp], rax
+wj_emit_unary_trap_helper:
+    push rax
+    mov eax, 0x243C8B48
+    call wj_emit4
+    pop rax
+    call wj_emit_call_abs
+    ; test edx, edx; jnz trap = 85 D2 0F 85 <rel32>
+    mov eax, 0x850FD285
+    call wj_emit4
+    mov eax, [rbx + WC_LEN]
+    call wj_add_trap_patch
+    xor eax, eax
+    call wj_emit4
+    mov eax, 0x24048948
+    call wj_emit4
+    ret
+
+; wj_emit_bin_helper(rax=helper_addr): pop rsi; mov rdi, [rsp]; call helper; mov [rsp], rax
+wj_emit_bin_helper:
+    push rax
+    mov al, 0x5E                ; pop rsi
+    call wj_emit1
+    mov eax, 0x243C8B48         ; mov rdi, [rsp]
+    call wj_emit4
+    pop rax
+    call wj_emit_call_abs
+    mov eax, 0x24048948         ; mov [rsp], rax
+    call wj_emit4
+    ret
+
+; wj_emit_bin_trap_helper(rax=helper_addr): pop rsi; mov rdi, [rsp]; call helper; test edx, edx; jnz trap; mov [rsp], rax
+wj_emit_bin_trap_helper:
+    push rax
+    mov al, 0x5E
+    call wj_emit1
+    mov eax, 0x243C8B48
+    call wj_emit4
+    pop rax
+    call wj_emit_call_abs
+    mov eax, 0x850FD285
+    call wj_emit4
+    mov eax, [rbx + WC_LEN]
+    call wj_add_trap_patch
+    xor eax, eax
+    call wj_emit4
+    mov eax, 0x24048948
+    call wj_emit4
+    ret
+
 wj_emit_add_rsp:
     test eax, eax
     jz .done
@@ -522,8 +1628,6 @@ wj_emit_add_rsp:
 .done:
     ret
 
-; wj_emit_local_disp(eax=local_idx) -> edx = -8*(local_idx + 1)
-; Emits push qword [rbp + disp] (local.get)
 wj_emit_local_get:
     inc eax
     imul eax, -8
@@ -547,7 +1651,6 @@ wj_emit_local_get:
     call wj_emit4
     ret
 
-; Emits pop qword [rbp + disp] (local.set)
 wj_emit_local_set:
     inc eax
     imul eax, -8
@@ -571,12 +1674,10 @@ wj_emit_local_set:
     call wj_emit4
     ret
 
-; Emits mov rax, [rsp]; mov [rbp + disp], rax (local.tee)
 wj_emit_local_tee:
     inc eax
     imul eax, -8
     push rax
-    ; mov rax, [rsp] = 48 8B 04 24
     mov eax, 0x24048B48
     call wj_emit4
     mov al, 0x48
@@ -600,13 +1701,11 @@ wj_emit_local_tee:
     call wj_emit4
     ret
 
-; wj_emit_i32_cmp(al=setcc_opcode_byte)
-; pop rcx; mov edx, [rsp]; xor eax, eax; cmp edx, ecx; setCC al; mov [rsp], rax
 wj_emit_i32_cmp:
     push rax
-    mov eax, 0x24148B59         ; 59 8B 14 24
+    mov eax, 0x24148B59
     call wj_emit4
-    mov eax, 0xCA39C031         ; 31 C0 39 CA
+    mov eax, 0xCA39C031
     call wj_emit4
     mov al, 0x0F
     call wj_emit1
@@ -614,17 +1713,15 @@ wj_emit_i32_cmp:
     call wj_emit1
     mov al, 0xC0
     call wj_emit1
-    mov eax, 0x24048948         ; 48 89 04 24
+    mov eax, 0x24048948
     call wj_emit4
     ret
 
-; wj_emit_i64_cmp(al=setcc_opcode_byte)
-; pop rcx; mov rdx, [rsp]; xor eax, eax; cmp rdx, rcx; setCC al; mov [rsp], rax
 wj_emit_i64_cmp:
     push rax
     mov al, 0x59
     call wj_emit1
-    mov eax, 0x24148B48         ; 48 8B 14 24
+    mov eax, 0x24148B48
     call wj_emit4
     mov al, 0x31
     call wj_emit1
@@ -642,21 +1739,18 @@ wj_emit_i64_cmp:
     call wj_emit1
     mov al, 0xC0
     call wj_emit1
-    mov eax, 0x24048948         ; 48 89 04 24
+    mov eax, 0x24048948
     call wj_emit4
     ret
 
-; wj_emit_f32_bin(al=sse_op: 0x58=add, 0x5C=sub, 0x59=mul, 0x5E=div, 0x5D=min, 0x5F=max)
 wj_emit_f32_bin:
     push rax
-    ; movss xmm0, [rsp + 8] = F3 0F 10 44 24 08
     mov eax, 0x44100FF3
     call wj_emit4
     mov al, 0x24
     call wj_emit1
     mov al, 0x08
     call wj_emit1
-    ; <op>ss xmm0, [rsp] = F3 0F <op> 04 24
     mov al, 0xF3
     call wj_emit1
     mov al, 0x0F
@@ -667,27 +1761,22 @@ wj_emit_f32_bin:
     call wj_emit1
     mov al, 0x24
     call wj_emit1
-    ; add rsp, 8 = 48 83 C4 08
     mov eax, 0x08C48348
     call wj_emit4
-    ; movd eax, xmm0; mov [rsp], rax = 66 0F 7E C0 48 89 04 24
     mov eax, 0xC07E0F66
     call wj_emit4
     mov eax, 0x24048948
     call wj_emit4
     ret
 
-; wj_emit_f64_bin(al=sse2_op: 0x58=add, 0x5C=sub, 0x59=mul, 0x5E=div)
 wj_emit_f64_bin:
     push rax
-    ; movsd xmm0, [rsp + 8] = F2 0F 10 44 24 08
     mov eax, 0x44100FF2
     call wj_emit4
     mov al, 0x24
     call wj_emit1
     mov al, 0x08
     call wj_emit1
-    ; <op>sd xmm0, [rsp] = F2 0F <op> 04 24
     mov al, 0xF2
     call wj_emit1
     mov al, 0x0F
@@ -698,30 +1787,23 @@ wj_emit_f64_bin:
     call wj_emit1
     mov al, 0x24
     call wj_emit1
-    ; add rsp, 8 = 48 83 C4 08
     mov eax, 0x08C48348
     call wj_emit4
-    ; movsd [rsp], xmm0 = F2 0F 11 04 24
     mov eax, 0x04110FF2
     call wj_emit4
     mov al, 0x24
     call wj_emit1
     ret
 
-; wj_emit_mem_ea(eax=offset, ecx=access_size)
-; Assumes base_addr (u32 zero-extended in rax) is already in rax!
-; Emits offset add + bounds check against r13 (mem_len) -> ja trap_epilogue.
 wj_emit_mem_bounds:
     push rcx
     test eax, eax
     jz .no_off
-    ; mov ecx, offset; add rax, rcx
     push rax
     mov al, 0xB9
     call wj_emit1
     pop rax
     call wj_emit4
-    ; add rax, rcx = 48 01 C8
     mov al, 0x48
     call wj_emit1
     mov al, 0x01
@@ -729,7 +1811,6 @@ wj_emit_mem_bounds:
     mov al, 0xC8
     call wj_emit1
 .no_off:
-    ; lea rcx, [rax + access_size] = 48 8D 48 <size>
     mov al, 0x48
     call wj_emit1
     mov al, 0x8D
@@ -739,14 +1820,12 @@ wj_emit_mem_bounds:
     pop rcx
     mov al, cl
     call wj_emit1
-    ; cmp rcx, r13 = 4C 39 E9
     mov al, 0x4C
     call wj_emit1
     mov al, 0x39
     call wj_emit1
     mov al, 0xE9
     call wj_emit1
-    ; ja trap_epilogue = 0F 87 <rel32>
     mov al, 0x0F
     call wj_emit1
     mov al, 0x87
@@ -755,6 +1834,167 @@ wj_emit_mem_bounds:
     call wj_add_trap_patch
     xor eax, eax
     call wj_emit4
+    ret
+
+; ============================================================================
+; Internal: wj_emit_import_trampoline(rbx=CompilerCtx*, edi=func_idx) -> eax (1=ok)
+; Emits a native x86-64 trampoline for imported function `func_idx` so JIT code
+; calls WASI / DOOM host imports at full native speed without interpreter fallback!
+; ============================================================================
+wj_emit_import_trampoline:
+    push r12
+    push r13
+    push r14
+    push r15
+
+    mov r14, [rbx + WC_MOD]
+    mov r15d, edi               ; func_idx (== imp_idx for function imports)
+
+    ; Align to 16 bytes
+    mov eax, [rbx + WC_LEN]
+    add eax, 15
+    and eax, ~15
+    cmp eax, WJIT_CODE_LIMIT
+    jae .fail
+    mov rdx, [rbx + WC_CODE]
+    mov ecx, [rbx + WC_LEN]
+.pad:
+    cmp ecx, eax
+    jae .pad_ok
+    mov byte [rdx + rcx], 0x90
+    inc ecx
+    jmp .pad
+.pad_ok:
+    mov [rbx + WC_LEN], eax
+    mov r12d, eax               ; start_off
+
+    ; param_cnt
+    mov eax, r15d
+    shl eax, 5
+    mov ecx, [r14 + WI_FUNCS + rax + WF_TYPE_IDX]
+    shl ecx, 5
+    mov r13d, [r14 + WI_TYPES + rcx + WT_PARAM_CNT]
+
+    ; push rbp; mov rbp, rsp
+    mov al, 0x55
+    call wj_emit1
+    mov al, 0x48
+    call wj_emit1
+    mov al, 0x89
+    call wj_emit1
+    mov al, 0xE5
+    call wj_emit1
+
+    ; Reserve stack space for args[param_cnt] (16-byte aligned, min 16 bytes)
+    mov eax, r13d
+    shl eax, 3
+    add eax, 15
+    and eax, ~15
+    test eax, eax
+    jnz .sub_ok
+    mov eax, 16
+.sub_ok:
+    push rax
+    mov al, 0x48
+    call wj_emit1
+    mov al, 0x81
+    call wj_emit1
+    mov al, 0xEC                ; sub rsp, imm32
+    call wj_emit1
+    pop rax
+    call wj_emit4
+
+    ; Copy params from [rbp + 16 + 8*(param_cnt - 1 - i)] -> [rsp + i*8]
+    xor ecx, ecx
+.cp_p:
+    cmp ecx, r13d
+    jae .call_rt
+    push rcx
+    mov eax, r13d
+    dec eax
+    sub eax, ecx
+    shl eax, 3
+    add eax, 16
+    push rax
+    mov al, 0x48
+    call wj_emit1
+    mov al, 0x8B
+    call wj_emit1
+    mov al, 0x85                ; mov rax, [rbp + disp32]
+    call wj_emit1
+    pop rax
+    call wj_emit4
+    pop rcx
+    push rcx
+    mov eax, ecx
+    shl eax, 3
+    push rax
+    ; mov [rsp + disp32], rax = 48 89 84 24 <disp32>
+    mov eax, 0x24848948
+    call wj_emit4
+    pop rax
+    call wj_emit4
+    pop rcx
+    inc ecx
+    jmp .cp_p
+
+.call_rt:
+    ; mov rdi, r14 = 4C 89 F7
+    mov al, 0x4C
+    call wj_emit1
+    mov al, 0x89
+    call wj_emit1
+    mov al, 0xF7
+    call wj_emit1
+    ; mov esi, imp_idx = BE <imm32>
+    mov al, 0xBE
+    call wj_emit1
+    mov eax, r15d
+    call wj_emit4
+    ; mov rdx, rsp = 48 89 E2
+    mov al, 0x48
+    call wj_emit1
+    mov al, 0x89
+    call wj_emit1
+    mov al, 0xE2
+    call wj_emit1
+    ; mov ecx, param_cnt = B9 <imm32>
+    mov al, 0xB9
+    call wj_emit1
+    mov eax, r13d
+    call wj_emit4
+    ; call wj_rt_import_call
+    lea rax, [rel wj_rt_import_call]
+    call wj_emit_call_abs
+    ; mov rsp, rbp; pop rbp; ret = 48 89 EC 5D C3
+    mov eax, 0x5DEC8948
+    call wj_emit4
+    mov al, 0xC3
+    call wj_emit1
+
+    cmp dword [rbx + WC_ERR], 0
+    jne .fail
+
+    ; Record WJF entry for imported func
+    mov eax, r15d
+    shl eax, 5
+    lea rdx, [r14 + WI_JIT_FUNCS + rax]
+    mov rcx, [rbx + WC_CODE]
+    lea r8, [rcx + r12]
+    mov [rdx + WJF_ENTRY_PTR], r8
+    mov eax, [rbx + WC_LEN]
+    sub eax, r12d
+    mov [rdx + WJF_CODE_SIZE], eax
+    mov dword [rdx + WJF_FLAGS], 1
+    mov eax, 1
+    jmp .ret
+.fail:
+    xor eax, eax
+.ret:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
     ret
 
 ; ============================================================================
@@ -767,7 +2007,7 @@ wj_compile_func:
     push r15
     push rbp
 
-    mov r14, [rbx + WC_MOD]     ; WasmInstance*
+    mov r14, [rbx + WC_MOD]
     mov [rbx + WC_FN_IDX], edi
     mov dword [rbx + WC_ERR], 0
     mov dword [rbx + WC_SP_DEPTH], 0
@@ -777,7 +2017,6 @@ wj_compile_func:
     mov dword [rbx + WC_TRAP_CNT], 0
 
     mov eax, [rbx + WC_LEN]
-    ; Align function start to 16 bytes with NOPs (0x90)
     add eax, 15
     and eax, ~15
     cmp eax, WJIT_CODE_LIMIT
@@ -796,45 +2035,38 @@ wj_compile_func:
     mov eax, [rbx + WC_CALL_CNT]
     mov [rbx + WC_FN_CALL_START], eax
 
-    ; Fetch WasmFunc* & WasmType*
     mov eax, edi
     shl eax, 5
-    lea r15, [r14 + WI_FUNCS + rax] ; WasmFunc*
+    lea r15, [r14 + WI_FUNCS + rax]
     mov ecx, [r15 + WF_TYPE_IDX]
     shl ecx, 5
-    lea rbp, [r14 + WI_TYPES + rcx] ; WasmType*
+    lea rbp, [r14 + WI_TYPES + rcx]
 
     mov eax, [r15 + WF_TOTAL_LOCALS]
-    cmp eax, 256
+    cmp eax, 1024
     ja .fail
     mov [rbx + WC_FN_TOTAL_LOC], eax
     mov eax, [rbp + WT_PARAM_CNT]
     mov [rbx + WC_FN_PARAM_CNT], eax
     mov eax, [r15 + WF_RES_ARITY]
     cmp eax, 1
-    ja .fail
+    ja .fail                    ; multi-value funcs handled by interpreter fallback cleanly
     mov [rbx + WC_FN_RES_ARITY], eax
 
-    ; --------------------------------------------------------------------
-    ; Emit Function Prologue
-    ;   push rbp; mov rbp, rsp
-    ;   sub rsp, locals_bytes (16-byte aligned)
-    ;   copy params from [rbp + 16 + 8*(param_cnt-1-i)] -> [rbp - 8*(i+1)]
-    ;   zero extra locals [rbp - 8*(param_cnt+1) .. -8*total_locals]
-    ; --------------------------------------------------------------------
-    mov al, 0x55                ; push rbp
+    ; Function Prologue
+    mov al, 0x55
     call wj_emit1
     mov al, 0x48
     call wj_emit1
     mov al, 0x89
     call wj_emit1
-    mov al, 0xE5                ; mov rbp, rsp
+    mov al, 0xE5
     call wj_emit1
 
     mov eax, [rbx + WC_FN_TOTAL_LOC]
-    shl eax, 3                  ; * 8
+    shl eax, 3
     add eax, 15
-    and eax, ~15                ; 16-byte aligned frame
+    and eax, ~15
     test eax, eax
     jz .no_sub_rsp
     push rax
@@ -842,15 +2074,13 @@ wj_compile_func:
     call wj_emit1
     mov al, 0x81
     call wj_emit1
-    mov al, 0xEC                ; sub rsp, imm32
+    mov al, 0xEC
     call wj_emit1
     pop rax
     call wj_emit4
 .no_sub_rsp:
 
-    ; Copy params: for i = 0 .. param_cnt - 1:
-    ;   src = [rbp + 16 + 8*(param_cnt - 1 - i)]
-    ;   dst = [rbp - 8*(i + 1)]
+    ; Copy params
     xor r12d, r12d
     mov r13d, [rbx + WC_FN_PARAM_CNT]
 .cp_param:
@@ -860,17 +2090,16 @@ wj_compile_func:
     dec eax
     sub eax, r12d
     shl eax, 3
-    add eax, 16                 ; src disp (>0)
+    add eax, 16
     push rax
     mov al, 0x48
     call wj_emit1
     mov al, 0x8B
     call wj_emit1
-    mov al, 0x85                ; mov rax, [rbp + disp32]
+    mov al, 0x85
     call wj_emit1
     pop rax
     call wj_emit4
-    ; Store to [rbp - 8*(i+1)]
     mov eax, r12d
     inc eax
     imul eax, -8
@@ -879,7 +2108,7 @@ wj_compile_func:
     call wj_emit1
     mov al, 0x89
     call wj_emit1
-    mov al, 0x85                ; mov [rbp + disp32], rax
+    mov al, 0x85
     call wj_emit1
     pop rax
     call wj_emit4
@@ -890,7 +2119,6 @@ wj_compile_func:
     mov r13d, [rbx + WC_FN_TOTAL_LOC]
     cmp r12d, r13d
     jae .push_fn_ctrl
-    ; xor eax, eax
     mov al, 0x31
     call wj_emit1
     mov al, 0xC0
@@ -914,9 +2142,8 @@ wj_compile_func:
     jmp .z_loop
 
 .push_fn_ctrl:
-    ; Push function control frame (kind = 0)
     lea rdi, [rbx + WC_CSTACK]
-    mov esi, WCF_SIZE
+    mov esi, 40                 ; zero header fields of frame 0
     call mem_zero
     mov dword [rbx + WC_CSTACK + WCF_KIND], 0
     mov eax, [rbx + WC_FN_RES_ARITY]
@@ -924,10 +2151,6 @@ wj_compile_func:
     mov dword [rbx + WC_CSTACK + WCF_ENTRY_SP], 0
     mov dword [rbx + WC_CSP], 1
 
-    ; --------------------------------------------------------------------
-    ; Main Bytecode Compilation Loop
-    ;   r12 = pc, r13 = code_end
-    ; --------------------------------------------------------------------
     mov r12, [r15 + WF_CODE_PTR]
     mov r13, [r15 + WF_CODE_END]
 
@@ -942,7 +2165,26 @@ wj_compile_func:
     movzx eax, byte [r12]
     inc r12
 
-    ; Control delimiters always handled even when unreachable!
+    ; Strict compile-time operand stack bounds validation (prevents x86-64 RSP underflow/overflow!)
+    cmp dword [rbx + WC_UNREACH], 0
+    jne .bc_sp_ok
+    mov edx, [rbx + WC_SP_DEPTH]
+    test edx, edx
+    js .fail
+    cmp edx, 512
+    ja .fail
+    ; Compute stack depth relative to current enclosing control block
+    mov ecx, [rbx + WC_CSP]
+    dec ecx
+    imul rcx, WCF_SIZE
+    sub edx, [rbx + WC_CSTACK + rcx + WCF_ENTRY_SP]
+    js .fail
+    lea rcx, [rel wj_op_min_sp]
+    movzx ecx, byte [rcx + rax]
+    cmp edx, ecx
+    jl .fail
+.bc_sp_ok:
+
     cmp al, 0x02
     je .op_block
     cmp al, 0x03
@@ -954,19 +2196,19 @@ wj_compile_func:
     cmp al, 0x0B
     je .op_end
 
-    ; If unreachable, skip instruction immediates without emitting code
     cmp dword [rbx + WC_UNREACH], 0
     jne .skip_unreach
 
-    ; Dispatch reachable opcodes
     cmp al, 0x00
     je .op_unreachable
     cmp al, 0x01
-    je .bc_loop                 ; nop
+    je .bc_loop
     cmp al, 0x0C
     je .op_br
     cmp al, 0x0D
     je .op_br_if
+    cmp al, 0x0E
+    je .op_br_table
     cmp al, 0x0F
     je .op_return
     cmp al, 0x10
@@ -977,6 +2219,8 @@ wj_compile_func:
     je .op_drop
     cmp al, 0x1B
     je .op_select
+    cmp al, 0x1C
+    je .op_select_t
 
     cmp al, 0x20
     je .op_local_get
@@ -989,15 +2233,15 @@ wj_compile_func:
     cmp al, 0x24
     je .op_global_set
 
-    ; Memory loads/stores (0x28..0x3E)
+    ; Memory loads/stores (0x28..0x40)
     cmp al, 0x28
     je .op_i32_load
     cmp al, 0x29
     je .op_i64_load
     cmp al, 0x2A
-    je .op_i32_load             ; f32.load
+    je .op_i32_load
     cmp al, 0x2B
-    je .op_i64_load             ; f64.load
+    je .op_i64_load
     cmp al, 0x2C
     je .op_i32_load8_s
     cmp al, 0x2D
@@ -1023,19 +2267,19 @@ wj_compile_func:
     cmp al, 0x37
     je .op_i64_store
     cmp al, 0x38
-    je .op_i32_store            ; f32.store
+    je .op_i32_store
     cmp al, 0x39
-    je .op_i64_store            ; f64.store
+    je .op_i64_store
     cmp al, 0x3A
     je .op_i32_store8
     cmp al, 0x3B
     je .op_i32_store16
     cmp al, 0x3C
-    je .op_i32_store8           ; i64.store8
+    je .op_i32_store8
     cmp al, 0x3D
-    je .op_i32_store16          ; i64.store16
+    je .op_i32_store16
     cmp al, 0x3E
-    je .op_i32_store            ; i64.store32
+    je .op_i32_store
     cmp al, 0x3F
     je .op_mem_size
     cmp al, 0x40
@@ -1051,7 +2295,7 @@ wj_compile_func:
     cmp al, 0x44
     je .op_f64_const
 
-    ; i32 comparisons (0x45..0x4F)
+    ; Comparisons
     cmp al, 0x45
     je .op_i32_eqz
     cmp al, 0x46
@@ -1059,7 +2303,6 @@ wj_compile_func:
     cmp al, 0x4F
     jbe .op_i32_cmp_range
 
-    ; i64 comparisons (0x50..0x5A)
     cmp al, 0x50
     je .op_i64_eqz
     cmp al, 0x51
@@ -1067,7 +2310,6 @@ wj_compile_func:
     cmp al, 0x5A
     jbe .op_i64_cmp_range
 
-    ; f32 comparisons (0x5B..0x60)
     cmp al, 0x5B
     je .op_f32_eq
     cmp al, 0x5C
@@ -1081,7 +2323,6 @@ wj_compile_func:
     cmp al, 0x60
     je .op_f32_ge
 
-    ; f64 comparisons (0x61..0x66)
     cmp al, 0x61
     je .op_f64_eq
     cmp al, 0x62
@@ -1095,7 +2336,13 @@ wj_compile_func:
     cmp al, 0x66
     je .op_f64_ge
 
-    ; i32 arithmetic (0x6A..0x78)
+    ; i32 arithmetic (0x67..0x78)
+    cmp al, 0x67
+    je .op_i32_clz
+    cmp al, 0x68
+    je .op_i32_ctz
+    cmp al, 0x69
+    je .op_i32_popcnt
     cmp al, 0x6A
     je .op_i32_add
     cmp al, 0x6B
@@ -1127,13 +2374,27 @@ wj_compile_func:
     cmp al, 0x78
     je .op_i32_rotr
 
-    ; i64 arithmetic (0x7C..0x88)
+    ; i64 arithmetic (0x79..0x8A)
+    cmp al, 0x79
+    je .op_i64_clz
+    cmp al, 0x7A
+    je .op_i64_ctz
+    cmp al, 0x7B
+    je .op_i64_popcnt
     cmp al, 0x7C
     je .op_i64_add
     cmp al, 0x7D
     je .op_i64_sub
     cmp al, 0x7E
     je .op_i64_mul
+    cmp al, 0x7F
+    je .op_i64_div_s
+    cmp al, 0x80
+    je .op_i64_div_u
+    cmp al, 0x81
+    je .op_i64_rem_s
+    cmp al, 0x82
+    je .op_i64_rem_u
     cmp al, 0x83
     je .op_i64_and
     cmp al, 0x84
@@ -1156,6 +2417,14 @@ wj_compile_func:
     je .op_f32_abs
     cmp al, 0x8C
     je .op_f32_neg
+    cmp al, 0x8D
+    je .op_f32_ceil
+    cmp al, 0x8E
+    je .op_f32_floor
+    cmp al, 0x8F
+    je .op_f32_trunc
+    cmp al, 0x90
+    je .op_f32_nearest
     cmp al, 0x91
     je .op_f32_sqrt
     cmp al, 0x92
@@ -1173,11 +2442,19 @@ wj_compile_func:
     cmp al, 0x98
     je .op_f32_copysign
 
-    ; f64 ops (0x99..0xA5)
+    ; f64 ops (0x99..0xA6)
     cmp al, 0x99
     je .op_f64_abs
     cmp al, 0x9A
     je .op_f64_neg
+    cmp al, 0x9B
+    je .op_f64_ceil
+    cmp al, 0x9C
+    je .op_f64_floor
+    cmp al, 0x9D
+    je .op_f64_trunc
+    cmp al, 0x9E
+    je .op_f64_nearest
     cmp al, 0x9F
     je .op_f64_sqrt
     cmp al, 0xA0
@@ -1192,8 +2469,10 @@ wj_compile_func:
     je .op_f64_min
     cmp al, 0xA5
     je .op_f64_max
+    cmp al, 0xA6
+    je .op_f64_copysign
 
-    ; Conversions
+    ; Conversions (0xA7..0xC4)
     cmp al, 0xA7
     je .op_wrap32
     cmp al, 0xA8
@@ -1207,17 +2486,23 @@ wj_compile_func:
     cmp al, 0xAC
     je .op_sext32
     cmp al, 0xAD
-    je .op_wrap32               ; i64.extend_i32_u
+    je .op_wrap32
     cmp al, 0xAE
     je .op_trunc_f32_s64
+    cmp al, 0xAF
+    je .op_trunc_f32_u64
     cmp al, 0xB0
     je .op_trunc_s64
+    cmp al, 0xB1
+    je .op_trunc_u64
     cmp al, 0xB2
     je .op_cvtsi32_f32
     cmp al, 0xB3
     je .op_cvtu32_f32
     cmp al, 0xB4
     je .op_cvtsi64_f32
+    cmp al, 0xB5
+    je .op_cvtu64_f32
     cmp al, 0xB6
     je .op_demote_f64
     cmp al, 0xB7
@@ -1226,12 +2511,14 @@ wj_compile_func:
     je .op_cvtu32_f64
     cmp al, 0xB9
     je .op_cvtsi64_f64
+    cmp al, 0xBA
+    je .op_cvtu64_f64
     cmp al, 0xBB
     je .op_promote_f32
     cmp al, 0xBC
     jb .fail
     cmp al, 0xBF
-    jbe .bc_loop                ; reinterpret_* = no-op on untyped 64-bit slots
+    jbe .bc_loop
     cmp al, 0xC0
     je .op_i32_ext8_s
     cmp al, 0xC1
@@ -1241,9 +2528,13 @@ wj_compile_func:
     cmp al, 0xC3
     je .op_i64_ext16_s
     cmp al, 0xC4
-    je .op_sext32               ; i64.extend32_s
+    je .op_sext32
 
-    jmp .fail                   ; unsupported opcode -> fallback cleanly to interpreter!
+    ; 0xFC prefix (saturating trunc + bulk memory)
+    cmp al, 0xFC
+    je .op_fc_prefix
+
+    jmp .fail
 
 ; ---- Skip immediates while in unreachable code ----
 .skip_unreach:
@@ -1252,11 +2543,13 @@ wj_compile_func:
     cmp al, 0x0D
     je .su_u32
     cmp al, 0x0E
-    je .fail                    ; br_table unsupported in JIT
+    je .su_br_table
     cmp al, 0x10
     je .su_u32
     cmp al, 0x11
     je .su_2u32
+    cmp al, 0x1C
+    je .su_select_t
     cmp al, 0x20
     jb .bc_loop
     cmp al, 0x24
@@ -1275,9 +2568,57 @@ wj_compile_func:
     je .su_4b
     cmp al, 0x44
     je .su_8b
+    cmp al, 0xFC
+    je .su_fc
     jmp .bc_loop
+.su_fc:
+    mov rdi, r12
+    mov rsi, r13
+    call wj_read_u32
+    test rdx, rdx
+    jz .fail
+    mov r12, rdx
+    cmp eax, 8
+    je .su_2u32
+    cmp eax, 9
+    je .su_u32
+    cmp eax, 10
+    je .su_2b
+    cmp eax, 11
+    je .su_1b
+    jmp .bc_loop
+.su_select_t:
+    mov rdi, r12
+    mov rsi, r13
+    call wj_read_u32
+    test rdx, rdx
+    jz .fail
+    lea r12, [rdx + rax]
+    jmp .bc_loop
+.su_br_table:
+    mov rdi, r12
+    mov rsi, r13
+    call wj_read_u32
+    test rdx, rdx
+    jz .fail
+    mov r12, rdx
+    lea r10, [rax + 1]
+.su_brt_l:
+    test r10, r10
+    jz .bc_loop
+    mov rdi, r12
+    mov rsi, r13
+    call wj_read_u32
+    test rdx, rdx
+    jz .fail
+    mov r12, rdx
+    dec r10
+    jmp .su_brt_l
 .su_1b:
     inc r12
+    jmp .bc_loop
+.su_2b:
+    add r12, 2
     jmp .bc_loop
 .su_4b:
     add r12, 4
@@ -1324,10 +2665,9 @@ wj_compile_func:
     jmp .bc_loop
 
 ; ---- Structured Control Flow ----
-; Parse blocktype -> r11d = res_arity (0 or 1), advances r12
 .parse_blocktype:
     cmp r12, r13
-    jae .fail
+    jae .pbt_err
     movzx eax, byte [r12]
     cmp al, 0x40
     je .pbt_0
@@ -1340,14 +2680,16 @@ wj_compile_func:
     mov rsi, r13
     call wj_read_i32
     test rdx, rdx
-    jz .fail
+    jz .pbt_err
     mov r12, rdx
     cmp eax, [r14 + WI_TYPE_CNT]
-    jae .fail
+    jae .pbt_err
     shl eax, 5
+    cmp dword [r14 + WI_TYPES + rax + WT_PARAM_CNT], 0
+    jne .pbt_err
     mov r11d, [r14 + WI_TYPES + rax + WT_RES_CNT]
     cmp r11d, 1
-    ja .fail
+    ja .pbt_err
     ret
 .pbt_0:
     inc r12
@@ -1356,6 +2698,10 @@ wj_compile_func:
 .pbt_1:
     inc r12
     mov r11d, 1
+    ret
+.pbt_err:
+    mov dword [rbx + WC_ERR], 1
+    xor r11d, r11d
     ret
 
 .op_block:
@@ -1367,7 +2713,9 @@ wj_compile_func:
 .op_if:
     mov r10d, 3
 .open_ctrl:
-    call .parse_blocktype       ; r11d = res_arity
+    call .parse_blocktype
+    cmp dword [rbx + WC_ERR], 0
+    jne .fail
     mov eax, [rbx + WC_CSP]
     cmp eax, WCF_MAX
     jae .fail
@@ -1376,7 +2724,7 @@ wj_compile_func:
     push r10
     push r11
     mov rdi, rbp
-    mov esi, WCF_SIZE
+    mov esi, 40                 ; zero header + WCF_BR_CNT
     call mem_zero
     pop r11
     pop r10
@@ -1386,13 +2734,11 @@ wj_compile_func:
     mov eax, [rbx + WC_UNREACH]
     mov [rbp + WCF_OUTER_UNREACH], eax
 
-    ; For reachable `if`, pop condition and emit jz rel32
     cmp r10d, 3
     jne .oc_not_if
     cmp dword [rbx + WC_UNREACH], 0
     jne .oc_not_if
     dec dword [rbx + WC_SP_DEPTH]
-    ; pop rax; test eax, eax; jz rel32 = 58 85 C0 0F 84 <rel32>
     mov al, 0x58
     call wj_emit1
     mov al, 0x85
@@ -1431,9 +2777,13 @@ wj_compile_func:
     cmp dword [rbp + WCF_OUTER_UNREACH], 0
     jne .bc_loop
 
-    ; Emit jmp rel32 over else-body (only if end of then-branch was reachable)
     cmp dword [rbx + WC_UNREACH], 0
     jne .else_no_jmp
+    ; Verify then-branch left exact expected result count on operand stack
+    mov eax, [rbp + WCF_ENTRY_SP]
+    add eax, [rbp + WCF_RES_ARITY]
+    cmp [rbx + WC_SP_DEPTH], eax
+    jne .fail
     mov al, 0xE9
     call wj_emit1
     mov eax, [rbx + WC_LEN]
@@ -1447,7 +2797,6 @@ wj_compile_func:
     mov eax, [rbp + WCF_ELSE_PATCH]
     mov edx, [rbx + WC_LEN]
     call wj_patch32
-    ; Reset stack height & reachability for else branch
     mov eax, [rbp + WCF_ENTRY_SP]
     mov [rbx + WC_SP_DEPTH], eax
     mov dword [rbx + WC_UNREACH], 0
@@ -1465,11 +2814,21 @@ wj_compile_func:
     cmp dword [rbp + WCF_OUTER_UNREACH], 0
     jne .end_chk_fn
 
-    ; Patch if-false / else-end jumps
+    ; Verify reachable block end leaves exact expected operand stack depth
+    cmp dword [rbx + WC_UNREACH], 0
+    jne .end_sp_ok
+    mov eax, [rbp + WCF_ENTRY_SP]
+    add eax, [rbp + WCF_RES_ARITY]
+    cmp [rbx + WC_SP_DEPTH], eax
+    jne .fail
+.end_sp_ok:
+
     cmp dword [rbp + WCF_KIND], 3
     jne .end_patch_brs
     cmp dword [rbp + WCF_HAS_ELSE], 0
     jne .end_has_else
+    cmp dword [rbp + WCF_RES_ARITY], 0
+    jne .fail                   ; if-without-else cannot have non-void result
     mov eax, [rbp + WCF_ELSE_PATCH]
     mov edx, [rbx + WC_LEN]
     call wj_patch32
@@ -1482,7 +2841,6 @@ wj_compile_func:
     call wj_patch32
 
 .end_patch_brs:
-    ; Patch all forward br/br_if targeting this frame
     xor r10d, r10d
 .epb_l:
     cmp r10d, [rbp + WCF_BR_CNT]
@@ -1493,7 +2851,6 @@ wj_compile_func:
     inc r10d
     jmp .epb_l
 .epb_done:
-    ; Restore post-block stack depth & reachability
     mov eax, [rbp + WCF_ENTRY_SP]
     add eax, [rbp + WCF_RES_ARITY]
     mov [rbx + WC_SP_DEPTH], eax
@@ -1504,7 +2861,6 @@ wj_compile_func:
     je .fn_done
     jmp .bc_loop
 
-; ---- unreachable (0x00) ----
 .op_unreachable:
     mov al, 0xE9
     call wj_emit1
@@ -1515,24 +2871,26 @@ wj_compile_func:
     mov dword [rbx + WC_UNREACH], 1
     jmp .bc_loop
 
-; ---- return (0x0F) ----
 .op_return:
-    cmp dword [rbx + WC_FN_RES_ARITY], 0
+    mov eax, [rbx + WC_FN_RES_ARITY]
+    cmp [rbx + WC_SP_DEPTH], eax
+    jl .fail
+    test eax, eax
     je .ret_void
-    mov al, 0x58                ; pop rax
+    mov al, 0x58
     call wj_emit1
     jmp .ret_ep
 .ret_void:
     mov al, 0x31
     call wj_emit1
-    mov al, 0xC0                ; xor eax, eax
+    mov al, 0xC0
     call wj_emit1
 .ret_ep:
     mov al, 0x31
     call wj_emit1
-    mov al, 0xD2                ; xor edx, edx (trap = 0)
+    mov al, 0xD2
     call wj_emit1
-    mov al, 0xE9                ; jmp func_epilogue
+    mov al, 0xE9
     call wj_emit1
     mov eax, [rbx + WC_LEN]
     call wj_add_ret_patch
@@ -1549,7 +2907,7 @@ wj_compile_func:
     test rdx, rdx
     jz .fail
     mov r12, rdx
-    mov r10d, 0                 ; is_cond = 0
+    mov r10d, 0
     jmp .emit_branch
 
 .op_br_if:
@@ -1560,10 +2918,9 @@ wj_compile_func:
     jz .fail
     mov r12, rdx
     dec dword [rbx + WC_SP_DEPTH]
-    mov r10d, 1                 ; is_cond = 1
+    mov r10d, 1
 
 .emit_branch:
-    ; Target frame = csp - 1 - depth
     mov ecx, [rbx + WC_CSP]
     dec ecx
     sub ecx, eax
@@ -1571,12 +2928,13 @@ wj_compile_func:
     imul rcx, WCF_SIZE
     lea rbp, [rbx + WC_CSTACK + rcx]
 
-    ; Branch to function frame (kind == 0)?
     cmp dword [rbp + WCF_KIND], 0
     jne .br_not_fn
     test r10d, r10d
-    jz .op_return               ; unconditional br to func = return!
-    ; Conditional br_if to func: pop rax; test eax, eax; jz .skip; ...ret...; .skip:
+    jz .op_return
+    mov eax, [rbx + WC_FN_RES_ARITY]
+    cmp [rbx + WC_SP_DEPTH], eax
+    jl .fail
     mov al, 0x58
     call wj_emit1
     mov al, 0x85
@@ -1585,14 +2943,14 @@ wj_compile_func:
     call wj_emit1
     mov al, 0x0F
     call wj_emit1
-    mov al, 0x84                ; jz .skip
+    mov al, 0x84
     call wj_emit1
     mov r11d, [rbx + WC_LEN]
     xor eax, eax
     call wj_emit4
     cmp dword [rbx + WC_FN_RES_ARITY], 0
     je .brf_void
-    mov al, 0x58                ; pop rax
+    mov al, 0x58
     call wj_emit1
     jmp .brf_go
 .brf_void:
@@ -1617,31 +2975,26 @@ wj_compile_func:
     jmp .bc_loop
 
 .br_not_fn:
-    ; Determine target arity (0 for loop, res_arity for block/if)
     xor r8d, r8d
     cmp dword [rbp + WCF_KIND], 2
     je .br_arity_ok
     mov r8d, [rbp + WCF_RES_ARITY]
 .br_arity_ok:
-    ; Compute unwind count: extra = cur_sp - (entry_sp + arity)
     mov r9d, [rbx + WC_SP_DEPTH]
     sub r9d, [rbp + WCF_ENTRY_SP]
     sub r9d, r8d
     js .fail
 
-    ; Fast path when extra == 0 (no stack unwind needed!)
     test r9d, r9d
     jnz .br_unwind
 
     test r10d, r10d
     jnz .br_fast_cond
-    ; Unconditional jmp
     mov al, 0xE9
     call wj_emit1
     jmp .br_emit_target
 
 .br_fast_cond:
-    ; pop rax; test eax, eax; jnz rel32
     mov al, 0x58
     call wj_emit1
     mov al, 0x85
@@ -1655,7 +3008,6 @@ wj_compile_func:
     jmp .br_emit_target
 
 .br_unwind:
-    ; Unwind extra slots: if cond, jump over unwind when cond==0
     mov r11d, -1
     test r10d, r10d
     jz .bru_do
@@ -1667,7 +3019,7 @@ wj_compile_func:
     call wj_emit1
     mov al, 0x0F
     call wj_emit1
-    mov al, 0x84                ; jz .skip
+    mov al, 0x84
     call wj_emit1
     mov r11d, [rbx + WC_LEN]
     xor eax, eax
@@ -1675,7 +3027,7 @@ wj_compile_func:
 .bru_do:
     test r8d, r8d
     jz .bru_nores
-    mov al, 0x58                ; pop rax (preserve result)
+    mov al, 0x58
     call wj_emit1
 .bru_nores:
     mov eax, r9d
@@ -1683,7 +3035,7 @@ wj_compile_func:
     call wj_emit_add_rsp
     test r8d, r8d
     jz .bru_jmp
-    mov al, 0x50                ; push rax
+    mov al, 0x50
     call wj_emit1
 .bru_jmp:
     mov al, 0xE9
@@ -1706,11 +3058,9 @@ wj_compile_func:
     mov dword [rbx + WC_UNREACH], 1
     jmp .bc_loop
 
-; Helper: writes rel32 for loop backward jump OR registers forward patch in rbp
 .br_write_rel32:
     cmp dword [rbp + WCF_KIND], 2
     je .bwr_loop
-    ; Forward jump to block/if end
     mov ecx, [rbp + WCF_BR_CNT]
     cmp ecx, WCF_BR_MAX
     jae .bwr_err
@@ -1732,6 +3082,180 @@ wj_compile_func:
     mov dword [rbx + WC_ERR], 1
     ret
 
+; ---- br_table (0x0E) — O(1) Native Relative Jump Table! ----
+.op_br_table:
+    mov rdi, r12
+    mov rsi, r13
+    call wj_read_u32            ; count
+    test rdx, rdx
+    jz .fail
+    mov r12, rdx
+    cmp eax, (WJIT_MAX_BRT_TMP - 1)
+    jae .fail
+    mov r10d, eax               ; count (table has count + 1 entries)
+    dec dword [rbx + WC_SP_DEPTH]
+
+    ; Read all (count + 1) target depths into WC_BRT_ARR
+    xor r11d, r11d
+.brt_rd:
+    cmp r11d, r10d
+    ja .brt_emit
+    mov rdi, r12
+    mov rsi, r13
+    call wj_read_u32
+    test rdx, rdx
+    jz .fail
+    mov r12, rdx
+    mov [rbx + WC_BRT_ARR + r11 * 4], eax
+    inc r11d
+    jmp .brt_rd
+
+.brt_emit:
+    ; pop rax (index in eax)
+    mov al, 0x58
+    call wj_emit1
+    ; cmp eax, count = 3D <imm32>
+    mov al, 0x3D
+    call wj_emit1
+    mov eax, r10d
+    call wj_emit4
+    ; jb +5 = 72 05
+    mov al, 0x72
+    call wj_emit1
+    mov al, 0x05
+    call wj_emit1
+    ; mov eax, count = B8 <imm32>
+    mov al, 0xB8
+    call wj_emit1
+    mov eax, r10d
+    call wj_emit4
+    ; lea rcx, [rip + 9] = 48 8D 0D 09 00 00 00
+    mov eax, 0x090D8D48
+    call wj_emit4
+    xor eax, eax
+    call wj_emit1
+    xor eax, eax
+    call wj_emit1
+    xor eax, eax
+    call wj_emit1
+    ; movsxd rax, dword [rcx + rax*4] = 48 63 04 81 (4B)
+    mov eax, 0x81046348
+    call wj_emit4
+    ; add rax, rcx = 48 01 C8 (3B)
+    mov al, 0x48
+    call wj_emit1
+    mov al, 0x01
+    call wj_emit1
+    mov al, 0xC8
+    call wj_emit1
+    ; jmp rax = FF E0 (2B)  --> 4 + 3 + 2 = 9 bytes after lea!
+    mov al, 0xFF
+    call wj_emit1
+    mov al, 0xE0
+    call wj_emit1
+
+    ; Reserve (count + 1) * 4 bytes for relative offset table
+    mov r8d, [rbx + WC_LEN]     ; table_base
+    xor r11d, r11d
+.brt_res:
+    cmp r11d, r10d
+    ja .brt_stubs
+    xor eax, eax
+    call wj_emit4
+    inc r11d
+    jmp .brt_res
+
+.brt_stubs:
+    xor r11d, r11d
+.brt_st_l:
+    cmp r11d, r10d
+    ja .brt_done
+    ; Patch table[r11] = cur_len - table_base
+    mov eax, [rbx + WC_LEN]
+    sub eax, r8d
+    mov rdx, [rbx + WC_CODE]
+    lea ecx, [r8d + r11d * 4]
+    mov [rdx + rcx], eax
+
+    ; Emit branch stub for depth = WC_BRT_ARR[r11]
+    mov eax, [rbx + WC_BRT_ARR + r11 * 4]
+    mov ecx, [rbx + WC_CSP]
+    dec ecx
+    sub ecx, eax
+    js .fail
+    imul rcx, WCF_SIZE
+    lea rbp, [rbx + WC_CSTACK + rcx]
+
+    cmp dword [rbp + WCF_KIND], 0
+    jne .brt_not_fn
+    ; Branch to function -> return epilogue
+    cmp dword [rbx + WC_FN_RES_ARITY], 0
+    je .brt_rf_void
+    mov al, 0x58
+    call wj_emit1
+    jmp .brt_rf_ep
+.brt_rf_void:
+    mov al, 0x31
+    call wj_emit1
+    mov al, 0xC0
+    call wj_emit1
+.brt_rf_ep:
+    mov al, 0x31
+    call wj_emit1
+    mov al, 0xD2
+    call wj_emit1
+    mov al, 0xE9
+    call wj_emit1
+    mov eax, [rbx + WC_LEN]
+    call wj_add_ret_patch
+    xor eax, eax
+    call wj_emit4
+    jmp .brt_st_next
+
+.brt_not_fn:
+    xor edx, edx                ; target arity
+    cmp dword [rbp + WCF_KIND], 2
+    je .brt_ar_ok
+    mov edx, [rbp + WCF_RES_ARITY]
+.brt_ar_ok:
+    mov r9d, [rbx + WC_SP_DEPTH]
+    sub r9d, [rbp + WCF_ENTRY_SP]
+    sub r9d, edx
+    js .fail
+    test r9d, r9d
+    jz .brt_jmp_only
+    test edx, edx
+    jz .brt_u_nores
+    mov al, 0x58
+    call wj_emit1
+.brt_u_nores:
+    push rdx
+    mov eax, r9d
+    shl eax, 3
+    call wj_emit_add_rsp
+    pop rdx
+    test edx, edx
+    jz .brt_jmp_only
+    mov al, 0x50
+    call wj_emit1
+.brt_jmp_only:
+    mov al, 0xE9
+    call wj_emit1
+    push r8
+    push r10
+    push r11
+    call .br_write_rel32
+    pop r11
+    pop r10
+    pop r8
+.brt_st_next:
+    inc r11d
+    jmp .brt_st_l
+
+.brt_done:
+    mov dword [rbx + WC_UNREACH], 1
+    jmp .bc_loop
+
 ; ---- call (0x10) ----
 .op_call:
     mov rdi, r12
@@ -1742,17 +3266,19 @@ wj_compile_func:
     mov r12, rdx
     cmp eax, [r14 + WI_FUNC_CNT]
     jae .fail
-    mov r10d, eax               ; callee_idx
+    mov r10d, eax
 
-    ; Lookup callee param_cnt and res_arity
     shl eax, 5
     lea r8, [r14 + WI_FUNCS + rax]
     mov ecx, [r8 + WF_TYPE_IDX]
     shl ecx, 5
-    mov r9d, [r14 + WI_TYPES + rcx + WT_PARAM_CNT] ; param_cnt
-    mov r11d, [r8 + WF_RES_ARITY]                  ; res_arity
+    mov r9d, [r14 + WI_TYPES + rcx + WT_PARAM_CNT]
+    mov r11d, [r8 + WF_RES_ARITY]
+    cmp r11d, 1
+    ja .fail
+    cmp [rbx + WC_SP_DEPTH], r9d
+    jl .fail
 
-    ; Emit call rel32 (patched after all functions compile)
     mov ecx, [rbx + WC_CALL_CNT]
     cmp ecx, WCP_MAX
     jae .fail
@@ -1768,7 +3294,6 @@ wj_compile_func:
     xor eax, eax
     call wj_emit4
 
-    ; Clean caller args off stack
     test r9d, r9d
     jz .call_chk_trap
     mov eax, r9d
@@ -1776,41 +3301,33 @@ wj_compile_func:
     call wj_emit_add_rsp
 
 .call_chk_trap:
-    ; test edx, edx; jnz trap_epilogue = 85 D2 0F 85 <rel32>
-    mov al, 0x85
-    call wj_emit1
-    mov al, 0xD2
-    call wj_emit1
-    mov al, 0x0F
-    call wj_emit1
-    mov al, 0x85
-    call wj_emit1
+    mov eax, 0x850FD285         ; test edx, edx; jnz trap
+    call wj_emit4
     mov eax, [rbx + WC_LEN]
     call wj_add_trap_patch
     xor eax, eax
     call wj_emit4
 
-    ; Push return value if res_arity == 1
     test r11d, r11d
     jz .call_sp
-    mov al, 0x50                ; push rax
+    mov al, 0x50
     call wj_emit1
 .call_sp:
     sub [rbx + WC_SP_DEPTH], r9d
     add [rbx + WC_SP_DEPTH], r11d
     jmp .bc_loop
 
-; ---- call_indirect (0x11) ----
+; ---- call_indirect (0x11) — Structural Type Check via wj_rt_check_indirect ----
 .op_call_indirect:
     mov rdi, r12
     mov rsi, r13
     call wj_read_u32            ; expected type_idx
     test rdx, rdx
     jz .fail
-    mov r10d, eax               ; expected type_idx
+    mov r10d, eax
     mov rdi, rdx
     mov rsi, r13
-    call wj_read_u32            ; table_idx (must be 0)
+    call wj_read_u32            ; table_idx
     test rdx, rdx
     jz .fail
     test eax, eax
@@ -1827,80 +3344,25 @@ wj_compile_func:
     mov r11d, [r14 + WI_TYPES + rax + WT_RES_CNT]
     cmp r11d, 1
     ja .fail
+    lea edx, [r9d + 1]
+    cmp [rbx + WC_SP_DEPTH], edx
+    jl .fail
 
-    ; pop rax; mov eax, eax (elem_idx) = 58 89 C0
-    mov al, 0x58
+    ; pop rsi (elem_idx); mov rdi, r14; mov edx, type_idx; call wj_rt_check_indirect
+    mov al, 0x5E                ; pop rsi
+    call wj_emit1
+    mov al, 0x4C
     call wj_emit1
     mov al, 0x89
     call wj_emit1
-    mov al, 0xC0
+    mov al, 0xF7                ; mov rdi, r14
     call wj_emit1
-    ; cmp eax, [r14 + WI_TABLE_LEN] = 41 3B 86 <128>
-    mov al, 0x41
+    mov al, 0xBA                ; mov edx, expected_type_idx
     call wj_emit1
-    mov al, 0x3B
-    call wj_emit1
-    mov al, 0x86
-    call wj_emit1
-    mov eax, WI_TABLE_LEN
-    call wj_emit4
-    ; jae trap = 0F 83 <rel32>
-    mov al, 0x0F
-    call wj_emit1
-    mov al, 0x83
-    call wj_emit1
-    mov eax, [rbx + WC_LEN]
-    call wj_add_trap_patch
-    xor eax, eax
-    call wj_emit4
-
-    ; mov eax, [r14 + rax*4 + WI_TABLE] = 41 8B 84 86 <6912>
-    mov eax, 0x86848B41
-    call wj_emit4
-    mov eax, WI_TABLE
-    call wj_emit4
-    ; cmp eax, [r14 + WI_FUNC_CNT] = 41 3B 46 40
-    mov eax, 0x40463B41
-    call wj_emit4
-    ; jae trap = 0F 83 <rel32>
-    mov al, 0x0F
-    call wj_emit1
-    mov al, 0x83
-    call wj_emit1
-    mov eax, [rbx + WC_LEN]
-    call wj_add_trap_patch
-    xor eax, eax
-    call wj_emit4
-
-    ; shl eax, 5 = C1 E0 05
-    mov al, 0xC1
-    call wj_emit1
-    mov al, 0xE0
-    call wj_emit1
-    mov al, 0x05
-    call wj_emit1
-    ; cmp dword [r14 + rax + WI_FUNCS + WF_TYPE_IDX], type_idx = 41 81 BC 06 <1280> <type_idx>
-    mov eax, 0x06BC8141
-    call wj_emit4
-    mov eax, WI_FUNCS + WF_TYPE_IDX
-    call wj_emit4
     mov eax, r10d
     call wj_emit4
-    ; jne trap = 0F 85 <rel32>
-    mov al, 0x0F
-    call wj_emit1
-    mov al, 0x85
-    call wj_emit1
-    mov eax, [rbx + WC_LEN]
-    call wj_add_trap_patch
-    xor eax, eax
-    call wj_emit4
-
-    ; mov rax, [r14 + rax + WI_JIT_FUNCS + WJF_ENTRY_PTR] = 49 8B 84 06 <4864>
-    mov eax, 0x06848B49
-    call wj_emit4
-    mov eax, WI_JIT_FUNCS + WJF_ENTRY_PTR
-    call wj_emit4
+    lea rax, [rel wj_rt_check_indirect]
+    call wj_emit_call_abs
     ; test rax, rax; jz trap = 48 85 C0 0F 84 <rel32>
     mov al, 0x48
     call wj_emit1
@@ -1916,28 +3378,20 @@ wj_compile_func:
     call wj_add_trap_patch
     xor eax, eax
     call wj_emit4
-
     ; call rax = FF D0
     mov al, 0xFF
     call wj_emit1
     mov al, 0xD0
     call wj_emit1
 
-    ; Clean param_cnt * 8 off stack
     test r9d, r9d
     jz .ci_chk_trap
     mov eax, r9d
     shl eax, 3
     call wj_emit_add_rsp
 .ci_chk_trap:
-    mov al, 0x85
-    call wj_emit1
-    mov al, 0xD2
-    call wj_emit1
-    mov al, 0x0F
-    call wj_emit1
-    mov al, 0x85
-    call wj_emit1
+    mov eax, 0x850FD285
+    call wj_emit4
     mov eax, [rbx + WC_LEN]
     call wj_add_trap_patch
     xor eax, eax
@@ -1953,7 +3407,7 @@ wj_compile_func:
     add [rbx + WC_SP_DEPTH], r11d
     jmp .bc_loop
 
-; ---- drop / select ----
+; ---- drop / select / typed select ----
 .op_drop:
     lea rsi, [rel wj_drop]
     mov ecx, 4
@@ -1961,6 +3415,13 @@ wj_compile_func:
     dec dword [rbx + WC_SP_DEPTH]
     jmp .bc_loop
 
+.op_select_t:
+    mov rdi, r12
+    mov rsi, r13
+    call wj_read_u32
+    test rdx, rdx
+    jz .fail
+    lea r12, [rdx + rax]
 .op_select:
     lea rsi, [rel wj_select]
     mov ecx, 10
@@ -2019,7 +3480,6 @@ wj_compile_func:
     shl eax, 4
     add eax, WI_GLOBALS
     push rax
-    ; mov rax, [r14 + disp32] = 49 8B 86 <disp32>
     mov al, 0x49
     call wj_emit1
     mov al, 0x8B
@@ -2028,7 +3488,7 @@ wj_compile_func:
     call wj_emit1
     pop rax
     call wj_emit4
-    mov al, 0x50                ; push rax
+    mov al, 0x50
     call wj_emit1
     inc dword [rbx + WC_SP_DEPTH]
     jmp .bc_loop
@@ -2045,9 +3505,8 @@ wj_compile_func:
     shl eax, 4
     add eax, WI_GLOBALS
     push rax
-    mov al, 0x58                ; pop rax
+    mov al, 0x58
     call wj_emit1
-    ; mov [r14 + disp32], rax = 49 89 86 <disp32>
     mov al, 0x49
     call wj_emit1
     mov al, 0x89
@@ -2059,25 +3518,28 @@ wj_compile_func:
     dec dword [rbx + WC_SP_DEPTH]
     jmp .bc_loop
 
-; ---- Memory Loads (Bounds-Checked!) ----
+; ---- Memory Loads & Stores ----
 .parse_memarg:
     mov rdi, r12
     mov rsi, r13
-    call wj_read_u32            ; align
+    call wj_read_u32
     test rdx, rdx
-    jz .fail
+    jz .pm_err
     mov rdi, rdx
     mov rsi, r13
-    call wj_read_u32            ; offset -> eax
+    call wj_read_u32
     test rdx, rdx
-    jz .fail
+    jz .pm_err
     mov r12, rdx
+    ret
+.pm_err:
+    mov dword [rbx + WC_ERR], 1
+    xor eax, eax
     ret
 
 .op_i32_load:
     call .parse_memarg
     push rax
-    ; mov eax, [rsp] = 8B 04 24
     mov al, 0x8B
     call wj_emit1
     mov al, 0x04
@@ -2087,10 +3549,9 @@ wj_compile_func:
     pop rax
     mov ecx, 4
     call wj_emit_mem_bounds
-    ; mov eax, [r12 + rax] = 41 8B 04 04
     mov eax, 0x04048B41
     call wj_emit4
-    mov eax, 0x24048948         ; mov [rsp], rax
+    mov eax, 0x24048948
     call wj_emit4
     jmp .bc_loop
 
@@ -2106,7 +3567,6 @@ wj_compile_func:
     pop rax
     mov ecx, 8
     call wj_emit_mem_bounds
-    ; mov rax, [r12 + rax] = 49 8B 04 04
     mov eax, 0x04048B49
     call wj_emit4
     mov eax, 0x24048948
@@ -2125,7 +3585,6 @@ wj_compile_func:
     pop rax
     mov ecx, 1
     call wj_emit_mem_bounds
-    ; movzx eax, byte [r12 + rax] = 41 0F B6 04 04
     mov eax, 0x04B60F41
     call wj_emit4
     mov al, 0x04
@@ -2146,7 +3605,6 @@ wj_compile_func:
     pop rax
     mov ecx, 1
     call wj_emit_mem_bounds
-    ; movsx eax, byte [r12 + rax] = 41 0F BE 04 04
     mov eax, 0x04BE0F41
     call wj_emit4
     mov al, 0x04
@@ -2167,7 +3625,6 @@ wj_compile_func:
     pop rax
     mov ecx, 2
     call wj_emit_mem_bounds
-    ; movzx eax, word [r12 + rax] = 41 0F B7 04 04
     mov eax, 0x04B70F41
     call wj_emit4
     mov al, 0x04
@@ -2188,7 +3645,6 @@ wj_compile_func:
     pop rax
     mov ecx, 2
     call wj_emit_mem_bounds
-    ; movsx eax, word [r12 + rax] = 41 0F BF 04 04
     mov eax, 0x04BF0F41
     call wj_emit4
     mov al, 0x04
@@ -2209,7 +3665,6 @@ wj_compile_func:
     pop rax
     mov ecx, 1
     call wj_emit_mem_bounds
-    ; movsx rax, byte [r12 + rax] = 49 0F BE 04 04
     mov eax, 0x04BE0F49
     call wj_emit4
     mov al, 0x04
@@ -2230,7 +3685,6 @@ wj_compile_func:
     pop rax
     mov ecx, 2
     call wj_emit_mem_bounds
-    ; movsx rax, word [r12 + rax] = 49 0F BF 04 04
     mov eax, 0x04BF0F49
     call wj_emit4
     mov al, 0x04
@@ -2251,17 +3705,14 @@ wj_compile_func:
     pop rax
     mov ecx, 4
     call wj_emit_mem_bounds
-    ; movsxd rax, dword [r12 + rax] = 49 63 04 04
     mov eax, 0x04046349
     call wj_emit4
     mov eax, 0x24048948
     call wj_emit4
     jmp .bc_loop
 
-; ---- Memory Stores (Bounds-Checked!) ----
 .emit_store_head:
-    ; pop rdx (val); pop rax (addr); mov eax, eax (zero-ext u32)
-    mov eax, 0xC089585A         ; 5A 58 89 C0
+    mov eax, 0xC089585A
     call wj_emit4
     sub dword [rbx + WC_SP_DEPTH], 2
     ret
@@ -2273,7 +3724,6 @@ wj_compile_func:
     pop rax
     mov ecx, 4
     call wj_emit_mem_bounds
-    ; mov [r12 + rax], edx = 41 89 14 04
     mov eax, 0x04148941
     call wj_emit4
     jmp .bc_loop
@@ -2285,7 +3735,6 @@ wj_compile_func:
     pop rax
     mov ecx, 8
     call wj_emit_mem_bounds
-    ; mov [r12 + rax], rdx = 49 89 14 04
     mov eax, 0x04148949
     call wj_emit4
     jmp .bc_loop
@@ -2297,7 +3746,6 @@ wj_compile_func:
     pop rax
     mov ecx, 1
     call wj_emit_mem_bounds
-    ; mov [r12 + rax], dl = 41 88 14 04
     mov eax, 0x04148841
     call wj_emit4
     jmp .bc_loop
@@ -2309,20 +3757,17 @@ wj_compile_func:
     pop rax
     mov ecx, 2
     call wj_emit_mem_bounds
-    ; mov [r12 + rax], dx = 66 41 89 14 04
     mov al, 0x66
     call wj_emit1
     mov eax, 0x04148941
     call wj_emit4
     jmp .bc_loop
 
-; ---- memory.size (0x3F) & memory.grow (0x40) ----
 .op_mem_size:
     cmp r12, r13
     jae .fail
-    inc r12                     ; skip memidx 0x00
-    ; mov eax, [r14 + WI_MEM_PAGES]; push rax = 41 8B 46 30 50
-    mov eax, 0x30468B41
+    inc r12
+    mov eax, 0x30468B41         ; mov eax, [r14 + WI_MEM_PAGES]
     call wj_emit4
     mov al, 0x50
     call wj_emit1
@@ -2332,56 +3777,225 @@ wj_compile_func:
 .op_mem_grow:
     cmp r12, r13
     jae .fail
-    inc r12                     ; skip memidx 0x00
-    ; mov ecx, [rsp] = 8B 0C 24
+    inc r12
+    ; mov esi, [rsp]; mov rdi, r14; call wj_rt_mem_grow; mov [rsp], rax
     mov al, 0x8B
     call wj_emit1
-    mov al, 0x0C
+    mov al, 0x34
     call wj_emit1
     mov al, 0x24
     call wj_emit1
-    ; mov eax, [r14 + WI_MEM_PAGES] = 41 8B 46 30
-    mov eax, 0x30468B41
-    call wj_emit4
-    ; lea rdx, [rax + rcx] = 48 8D 14 08
-    mov eax, 0x08148D48
-    call wj_emit4
-    ; mov r8d, [r14 + WI_MEM_MAX_PAGES] = 45 8B 46 34
-    mov eax, 0x34468B45
-    call wj_emit4
-    ; cmp rdx, r8; ja +21 = 4C 39 C2 77 15
-    mov eax, 0x77C2394C
-    call wj_emit4
-    mov al, 0x15
-    call wj_emit1
-    ; mov [r14 + WI_MEM_PAGES], edx (4B) = 41 89 56 30
-    mov eax, 0x30568941
-    call wj_emit4
-    ; shl rdx, 16 (4B) = 48 C1 E2 10
-    mov eax, 0x10E2C148
-    call wj_emit4
-    ; mov [r14 + WI_MEM_LEN], rdx (4B) = 49 89 56 20
-    mov eax, 0x20568949
-    call wj_emit4
-    ; mov r13, rdx (3B) = 49 89 D5
-    mov al, 0x49
+    mov al, 0x4C
     call wj_emit1
     mov al, 0x89
     call wj_emit1
-    mov al, 0xD5
+    mov al, 0xF7
     call wj_emit1
-    ; mov [rsp], rax (4B) = 48 89 04 24
+    lea rax, [rel wj_rt_mem_grow]
+    call wj_emit_call_abs
     mov eax, 0x24048948
     call wj_emit4
-    ; jmp +8 (2B) = EB 08
-    mov al, 0xEB
+    jmp .bc_loop
+
+; ---- 0xFC Prefix (Saturating Truncations 0..7 + Bulk Memory 8..11) ----
+.op_fc_prefix:
+    mov rdi, r12
+    mov rsi, r13
+    call wj_read_u32
+    test rdx, rdx
+    jz .fail
+    mov r12, rdx
+    cmp eax, 8
+    jb .fc_chk_un
+    cmp eax, 9
+    je .fc_data_drop
+    cmp eax, 11
+    ja .fail
+    cmp dword [rbx + WC_SP_DEPTH], 3
+    jl .fail
+    cmp eax, 8
+    je .fc_mem_init
+    cmp eax, 10
+    je .fc_mem_copy
+    jmp .fc_mem_fill
+.fc_chk_un:
+    cmp dword [rbx + WC_SP_DEPTH], 1
+    jl .fail
+    cmp eax, 0
+    je .fc_tsat_f32_s32
+    cmp eax, 1
+    je .fc_tsat_f32_u32
+    cmp eax, 2
+    je .fc_tsat_f64_s32
+    cmp eax, 3
+    je .fc_tsat_f64_u32
+    cmp eax, 4
+    je .fc_tsat_f32_s64
+    cmp eax, 5
+    je .fc_tsat_f32_u64
+    cmp eax, 6
+    je .fc_tsat_f64_s64
+    jmp .fc_tsat_f64_u64
+
+.fc_tsat_f32_s32:
+    lea rax, [rel wj_rt_tsat_f32_s32]
+    call wj_emit_unary_helper
+    jmp .bc_loop
+.fc_tsat_f32_u32:
+    lea rax, [rel wj_rt_tsat_f32_u32]
+    call wj_emit_unary_helper
+    jmp .bc_loop
+.fc_tsat_f64_s32:
+    lea rax, [rel wj_rt_tsat_f64_s32]
+    call wj_emit_unary_helper
+    jmp .bc_loop
+.fc_tsat_f64_u32:
+    lea rax, [rel wj_rt_tsat_f64_u32]
+    call wj_emit_unary_helper
+    jmp .bc_loop
+.fc_tsat_f32_s64:
+    lea rax, [rel wj_rt_tsat_f32_s64]
+    call wj_emit_unary_helper
+    jmp .bc_loop
+.fc_tsat_f32_u64:
+    lea rax, [rel wj_rt_tsat_f32_u64]
+    call wj_emit_unary_helper
+    jmp .bc_loop
+.fc_tsat_f64_s64:
+    lea rax, [rel wj_rt_tsat_f64_s64]
+    call wj_emit_unary_helper
+    jmp .bc_loop
+.fc_tsat_f64_u64:
+    lea rax, [rel wj_rt_tsat_f64_u64]
+    call wj_emit_unary_helper
+    jmp .bc_loop
+
+.fc_mem_copy:
+    lea rcx, [r12 + 2]
+    cmp rcx, r13
+    ja .fail
+    add r12, 2
+    ; pop rcx (n); pop rdx (src); pop rsi (dst); mov rdi, r14; call wj_rt_mem_copy
+    mov al, 0x59
     call wj_emit1
-    mov al, 0x08
+    mov al, 0x5A
     call wj_emit1
-    ; mov qword [rsp], -1 (8B) = 48 C7 04 24 FF FF FF FF
-    mov eax, 0x2404C748
+    mov al, 0x5E
+    call wj_emit1
+    mov al, 0x4C
+    call wj_emit1
+    mov al, 0x89
+    call wj_emit1
+    mov al, 0xF7
+    call wj_emit1
+    lea rax, [rel wj_rt_mem_copy]
+    call wj_emit_call_abs
+    ; test eax, eax; jnz trap = 85 C0 0F 85 <rel32>
+    mov eax, 0x850FC085
     call wj_emit4
-    mov eax, 0xFFFFFFFF
+    mov eax, [rbx + WC_LEN]
+    call wj_add_trap_patch
+    xor eax, eax
+    call wj_emit4
+    sub dword [rbx + WC_SP_DEPTH], 3
+    jmp .bc_loop
+
+.fc_mem_fill:
+    cmp r12, r13
+    jae .fail
+    inc r12
+    ; pop rcx (n); pop rdx (val); pop rsi (dst); mov rdi, r14; call wj_rt_mem_fill
+    mov al, 0x59
+    call wj_emit1
+    mov al, 0x5A
+    call wj_emit1
+    mov al, 0x5E
+    call wj_emit1
+    mov al, 0x4C
+    call wj_emit1
+    mov al, 0x89
+    call wj_emit1
+    mov al, 0xF7
+    call wj_emit1
+    lea rax, [rel wj_rt_mem_fill]
+    call wj_emit_call_abs
+    mov eax, 0x850FC085
+    call wj_emit4
+    mov eax, [rbx + WC_LEN]
+    call wj_add_trap_patch
+    xor eax, eax
+    call wj_emit4
+    sub dword [rbx + WC_SP_DEPTH], 3
+    jmp .bc_loop
+
+.fc_mem_init:
+    mov rdi, r12
+    mov rsi, r13
+    call wj_read_u32            ; data_idx
+    test rdx, rdx
+    jz .fail
+    mov r10d, eax
+    mov rdi, rdx
+    mov rsi, r13
+    call wj_read_u32            ; mem_idx
+    test rdx, rdx
+    jz .fail
+    mov r12, rdx
+    ; pop r8 (n); pop rcx (src); pop rdx (dst); mov rdi, r14; mov esi, data_idx; call wj_rt_mem_init
+    mov al, 0x41
+    call wj_emit1
+    mov al, 0x58                ; pop r8
+    call wj_emit1
+    mov al, 0x59                ; pop rcx
+    call wj_emit1
+    mov al, 0x5A                ; pop rdx
+    call wj_emit1
+    mov al, 0x4C
+    call wj_emit1
+    mov al, 0x89
+    call wj_emit1
+    mov al, 0xF7                ; mov rdi, r14
+    call wj_emit1
+    mov al, 0xBE                ; mov esi, data_idx
+    call wj_emit1
+    mov eax, r10d
+    call wj_emit4
+    lea rax, [rel wj_rt_mem_init]
+    call wj_emit_call_abs
+    mov eax, 0x850FC085
+    call wj_emit4
+    mov eax, [rbx + WC_LEN]
+    call wj_add_trap_patch
+    xor eax, eax
+    call wj_emit4
+    sub dword [rbx + WC_SP_DEPTH], 3
+    jmp .bc_loop
+
+.fc_data_drop:
+    mov rdi, r12
+    mov rsi, r13
+    call wj_read_u32
+    test rdx, rdx
+    jz .fail
+    mov r12, rdx
+    mov r10d, eax
+    mov al, 0x4C
+    call wj_emit1
+    mov al, 0x89
+    call wj_emit1
+    mov al, 0xF7
+    call wj_emit1
+    mov al, 0xBE
+    call wj_emit1
+    mov eax, r10d
+    call wj_emit4
+    lea rax, [rel wj_rt_data_drop]
+    call wj_emit_call_abs
+    mov eax, 0x850FC085
+    call wj_emit4
+    mov eax, [rbx + WC_LEN]
+    call wj_add_trap_patch
+    xor eax, eax
     call wj_emit4
     jmp .bc_loop
 
@@ -2396,20 +4010,18 @@ wj_compile_func:
     test eax, eax
     jz .c_zero
     push rax
-    mov al, 0xB8                ; mov eax, imm32 (zero-extends to rax)
+    mov al, 0xB8
     call wj_emit1
     pop rax
     call wj_emit4
-    mov al, 0x50                ; push rax
+    mov al, 0x50
     call wj_emit1
     inc dword [rbx + WC_SP_DEPTH]
     jmp .bc_loop
 .c_zero:
-    mov al, 0x31
+    mov al, 0x6A
     call wj_emit1
-    mov al, 0xC0
-    call wj_emit1
-    mov al, 0x50
+    xor eax, eax
     call wj_emit1
     inc dword [rbx + WC_SP_DEPTH]
     jmp .bc_loop
@@ -2421,17 +4033,14 @@ wj_compile_func:
     test rdx, rdx
     jz .fail
     mov r12, rdx
-.emit_push_imm64:
-    test rax, rax
-    jz .c_zero
     push rax
     mov al, 0x48
     call wj_emit1
-    mov al, 0xB8                ; movabs rax, imm64
+    mov al, 0xB8
     call wj_emit1
     pop rax
     call wj_emit8
-    mov al, 0x50                ; push rax
+    mov al, 0x50
     call wj_emit1
     inc dword [rbx + WC_SP_DEPTH]
     jmp .bc_loop
@@ -2458,7 +4067,17 @@ wj_compile_func:
     ja .fail
     mov rax, [r12]
     mov r12, rcx
-    jmp .emit_push_imm64
+    push rax
+    mov al, 0x48
+    call wj_emit1
+    mov al, 0xB8
+    call wj_emit1
+    pop rax
+    call wj_emit8
+    mov al, 0x50
+    call wj_emit1
+    inc dword [rbx + WC_SP_DEPTH]
+    jmp .bc_loop
 
 ; ---- Comparisons ----
 .op_i32_eqz:
@@ -2468,10 +4087,9 @@ wj_compile_func:
     jmp .bc_loop
 
 .op_i32_cmp_range:
-    ; Map 0x46..0x4F -> setcc byte
-    sub eax, 0x46
-    lea rcx, [rel .cmp_cc_tbl]
-    mov al, [rcx + rax]
+    sub al, 0x46
+    lea rsi, [rel .setcc_tbl]
+    movzx eax, byte [rsi + rax]
     call wj_emit_i32_cmp
     dec dword [rbx + WC_SP_DEPTH]
     jmp .bc_loop
@@ -2483,14 +4101,14 @@ wj_compile_func:
     jmp .bc_loop
 
 .op_i64_cmp_range:
-    sub eax, 0x51
-    lea rcx, [rel .cmp_cc_tbl]
-    mov al, [rcx + rax]
+    sub al, 0x51
+    lea rsi, [rel .setcc_tbl]
+    movzx eax, byte [rsi + rax]
     call wj_emit_i64_cmp
     dec dword [rbx + WC_SP_DEPTH]
     jmp .bc_loop
 
-.cmp_cc_tbl:
+.setcc_tbl:
     db 0x94, 0x95, 0x9C, 0x92, 0x9F, 0x97, 0x9E, 0x96, 0x9D, 0x93
 
 .op_f32_eq:
@@ -2568,6 +4186,19 @@ wj_compile_func:
     jmp .bc_loop
 
 ; ---- i32 Arithmetic ----
+.op_i32_clz:
+    lea rax, [rel wj_rt_i32_clz]
+    call wj_emit_unary_helper
+    jmp .bc_loop
+.op_i32_ctz:
+    lea rax, [rel wj_rt_i32_ctz]
+    call wj_emit_unary_helper
+    jmp .bc_loop
+.op_i32_popcnt:
+    lea rax, [rel wj_rt_i32_popcnt]
+    call wj_emit_unary_helper
+    jmp .bc_loop
+
 .op_i32_add:
     lea rsi, [rel wj_i32_add]
     mov ecx, 10
@@ -2636,41 +4267,22 @@ wj_compile_func:
     jmp .bc_loop
 
 .op_i32_div_s:
-    ; pop rcx; mov eax, [rsp]; test ecx, ecx; jz trap;
-    ; cmp eax, 0x80000000; jne +9; cmp ecx, -1; je trap;
-    ; cdq; idiv ecx; mov [rsp], rax
-    mov eax, 0x24048B59         ; 59 8B 04 24
+    mov eax, 0x24048B59
     call wj_emit4
-    mov al, 0x85
-    call wj_emit1
-    mov al, 0xC9                ; test ecx, ecx
-    call wj_emit1
-    mov al, 0x0F
-    call wj_emit1
-    mov al, 0x84                ; jz trap
-    call wj_emit1
+    mov eax, 0x840FC985
+    call wj_emit4
     mov eax, [rbx + WC_LEN]
     call wj_add_trap_patch
     xor eax, eax
     call wj_emit4
-    ; cmp eax, 0x80000000 = 3D 00 00 00 80
     mov al, 0x3D
     call wj_emit1
     mov eax, 0x80000000
     call wj_emit4
-    ; jne +9 (3 + 6 bytes) = 75 09
-    mov al, 0x75
+    mov eax, 0xF9830975
+    call wj_emit4
+    mov eax, 0x840FFF
     call wj_emit1
-    mov al, 0x09
-    call wj_emit1
-    ; cmp ecx, -1 = 83 F9 FF
-    mov al, 0x83
-    call wj_emit1
-    mov al, 0xF9
-    call wj_emit1
-    mov al, 0xFF
-    call wj_emit1
-    ; je trap = 0F 84 <rel32>
     mov al, 0x0F
     call wj_emit1
     mov al, 0x84
@@ -2679,12 +4291,9 @@ wj_compile_func:
     call wj_add_trap_patch
     xor eax, eax
     call wj_emit4
-    ; cdq; idiv ecx; mov [rsp], rax = 99 F7 F9 48 89 04 24
-    mov al, 0x99
-    call wj_emit1
-    mov al, 0xF7
-    call wj_emit1
-    mov al, 0xF9
+    mov eax, 0x89F9F799
+    call wj_emit4
+    mov al, 0xC0
     call wj_emit1
     mov eax, 0x24048948
     call wj_emit4
@@ -2694,21 +4303,18 @@ wj_compile_func:
 .op_i32_div_u:
     mov eax, 0x24048B59
     call wj_emit4
-    mov al, 0x85
-    call wj_emit1
-    mov al, 0xC9
-    call wj_emit1
-    mov al, 0x0F
-    call wj_emit1
-    mov al, 0x84
-    call wj_emit1
+    mov eax, 0x840FC985
+    call wj_emit4
     mov eax, [rbx + WC_LEN]
     call wj_add_trap_patch
     xor eax, eax
     call wj_emit4
-    ; xor edx, edx; div ecx; mov [rsp], rax = 31 D2 F7 F1 48 89 04 24
     mov eax, 0xF1F7D231
     call wj_emit4
+    mov al, 0x89
+    call wj_emit1
+    mov al, 0xC0
+    call wj_emit1
     mov eax, 0x24048948
     call wj_emit4
     dec dword [rbx + WC_SP_DEPTH]
@@ -2717,56 +4323,31 @@ wj_compile_func:
 .op_i32_rem_s:
     mov eax, 0x24048B59
     call wj_emit4
-    mov al, 0x85
-    call wj_emit1
-    mov al, 0xC9
-    call wj_emit1
-    mov al, 0x0F
-    call wj_emit1
-    mov al, 0x84
-    call wj_emit1
+    mov eax, 0x840FC985
+    call wj_emit4
     mov eax, [rbx + WC_LEN]
     call wj_add_trap_patch
     xor eax, eax
     call wj_emit4
-    ; cmp eax, 0x80000000; jne +9; cmp ecx, -1; jne +4; xor eax, eax; jmp +5; cdq; idiv ecx; mov eax, edx
     mov al, 0x3D
     call wj_emit1
     mov eax, 0x80000000
     call wj_emit4
-    mov al, 0x75
-    call wj_emit1
-    mov al, 0x09                ; skip 3(cmp)+2(jne)+2(xor)+2(jmp) = 9
-    call wj_emit1
-    mov al, 0x83
-    call wj_emit1
-    mov al, 0xF9
-    call wj_emit1
-    mov al, 0xFF
-    call wj_emit1
-    mov al, 0x75
-    call wj_emit1
-    mov al, 0x04                ; skip 2(xor)+2(jmp) = 4
-    call wj_emit1
-    mov al, 0x31
-    call wj_emit1
-    mov al, 0xC0
+    mov eax, 0xF9830975
+    call wj_emit4
+    mov eax, 0x310475FF
+    call wj_emit4
+    mov eax, 0x05EBD2
     call wj_emit1
     mov al, 0xEB
     call wj_emit1
-    mov al, 0x05                ; skip 1(cdq)+2(idiv)+2(mov eax,edx) = 5
+    mov al, 0x05
     call wj_emit1
-    mov al, 0x99
+    mov eax, 0x89F9F799
+    call wj_emit4
+    mov al, 0xD2
     call wj_emit1
-    mov al, 0xF7
-    call wj_emit1
-    mov al, 0xF9
-    call wj_emit1
-    mov al, 0x89
-    call wj_emit1
-    mov al, 0xD0                ; mov eax, edx
-    call wj_emit1
-    mov eax, 0x24048948
+    mov eax, 0x24148948
     call wj_emit4
     dec dword [rbx + WC_SP_DEPTH]
     jmp .bc_loop
@@ -2774,30 +4355,37 @@ wj_compile_func:
 .op_i32_rem_u:
     mov eax, 0x24048B59
     call wj_emit4
-    mov al, 0x85
-    call wj_emit1
-    mov al, 0xC9
-    call wj_emit1
-    mov al, 0x0F
-    call wj_emit1
-    mov al, 0x84
-    call wj_emit1
+    mov eax, 0x840FC985
+    call wj_emit4
     mov eax, [rbx + WC_LEN]
     call wj_add_trap_patch
     xor eax, eax
     call wj_emit4
-    mov eax, 0xF1F7D231         ; xor edx, edx; div ecx
+    mov eax, 0xF1F7D231
     call wj_emit4
     mov al, 0x89
     call wj_emit1
-    mov al, 0xD0                ; mov eax, edx
+    mov al, 0xD2
     call wj_emit1
-    mov eax, 0x24048948
+    mov eax, 0x24148948
     call wj_emit4
     dec dword [rbx + WC_SP_DEPTH]
     jmp .bc_loop
 
 ; ---- i64 Arithmetic ----
+.op_i64_clz:
+    lea rax, [rel wj_rt_i64_clz]
+    call wj_emit_unary_helper
+    jmp .bc_loop
+.op_i64_ctz:
+    lea rax, [rel wj_rt_i64_ctz]
+    call wj_emit_unary_helper
+    jmp .bc_loop
+.op_i64_popcnt:
+    lea rax, [rel wj_rt_i64_popcnt]
+    call wj_emit_unary_helper
+    jmp .bc_loop
+
 .op_i64_add:
     lea rsi, [rel wj_i64_add]
     mov ecx, 5
@@ -2814,6 +4402,26 @@ wj_compile_func:
     lea rsi, [rel wj_i64_mul]
     mov ecx, 13
     call wj_emit_bytes
+    dec dword [rbx + WC_SP_DEPTH]
+    jmp .bc_loop
+.op_i64_div_s:
+    lea rax, [rel wj_rt_i64_div_s]
+    call wj_emit_bin_trap_helper
+    dec dword [rbx + WC_SP_DEPTH]
+    jmp .bc_loop
+.op_i64_div_u:
+    lea rax, [rel wj_rt_i64_div_u]
+    call wj_emit_bin_trap_helper
+    dec dword [rbx + WC_SP_DEPTH]
+    jmp .bc_loop
+.op_i64_rem_s:
+    lea rax, [rel wj_rt_i64_rem_s]
+    call wj_emit_bin_trap_helper
+    dec dword [rbx + WC_SP_DEPTH]
+    jmp .bc_loop
+.op_i64_rem_u:
+    lea rax, [rel wj_rt_i64_rem_u]
+    call wj_emit_bin_trap_helper
     dec dword [rbx + WC_SP_DEPTH]
     jmp .bc_loop
 .op_i64_and:
@@ -2876,6 +4484,22 @@ wj_compile_func:
     mov ecx, 14
     call wj_emit_bytes
     jmp .bc_loop
+.op_f32_ceil:
+    lea rax, [rel wj_rt_f32_ceil]
+    call wj_emit_unary_helper
+    jmp .bc_loop
+.op_f32_floor:
+    lea rax, [rel wj_rt_f32_floor]
+    call wj_emit_unary_helper
+    jmp .bc_loop
+.op_f32_trunc:
+    lea rax, [rel wj_rt_f32_trunc]
+    call wj_emit_unary_helper
+    jmp .bc_loop
+.op_f32_nearest:
+    lea rax, [rel wj_rt_f32_nearest]
+    call wj_emit_unary_helper
+    jmp .bc_loop
 .op_f32_sqrt:
     lea rsi, [rel wj_f32_sqrt]
     mov ecx, 10
@@ -2902,13 +4526,13 @@ wj_compile_func:
     dec dword [rbx + WC_SP_DEPTH]
     jmp .bc_loop
 .op_f32_min:
-    mov al, 0x5D
-    call wj_emit_f32_bin
+    lea rax, [rel wj_rt_f32_min]
+    call wj_emit_bin_helper
     dec dword [rbx + WC_SP_DEPTH]
     jmp .bc_loop
 .op_f32_max:
-    mov al, 0x5F
-    call wj_emit_f32_bin
+    lea rax, [rel wj_rt_f32_max]
+    call wj_emit_bin_helper
     dec dword [rbx + WC_SP_DEPTH]
     jmp .bc_loop
 .op_f32_copysign:
@@ -2928,6 +4552,22 @@ wj_compile_func:
     lea rsi, [rel wj_f64_neg]
     mov ecx, 14
     call wj_emit_bytes
+    jmp .bc_loop
+.op_f64_ceil:
+    lea rax, [rel wj_rt_f64_ceil]
+    call wj_emit_unary_helper
+    jmp .bc_loop
+.op_f64_floor:
+    lea rax, [rel wj_rt_f64_floor]
+    call wj_emit_unary_helper
+    jmp .bc_loop
+.op_f64_trunc:
+    lea rax, [rel wj_rt_f64_trunc]
+    call wj_emit_unary_helper
+    jmp .bc_loop
+.op_f64_nearest:
+    lea rax, [rel wj_rt_f64_nearest]
+    call wj_emit_unary_helper
     jmp .bc_loop
 .op_f64_sqrt:
     lea rsi, [rel wj_f64_sqrt]
@@ -2955,13 +4595,18 @@ wj_compile_func:
     dec dword [rbx + WC_SP_DEPTH]
     jmp .bc_loop
 .op_f64_min:
-    mov al, 0x5D
-    call wj_emit_f64_bin
+    lea rax, [rel wj_rt_f64_min]
+    call wj_emit_bin_helper
     dec dword [rbx + WC_SP_DEPTH]
     jmp .bc_loop
 .op_f64_max:
-    mov al, 0x5F
-    call wj_emit_f64_bin
+    lea rax, [rel wj_rt_f64_max]
+    call wj_emit_bin_helper
+    dec dword [rbx + WC_SP_DEPTH]
+    jmp .bc_loop
+.op_f64_copysign:
+    lea rax, [rel wj_rt_f64_copysign]
+    call wj_emit_bin_helper
     dec dword [rbx + WC_SP_DEPTH]
     jmp .bc_loop
 
@@ -2976,34 +4621,36 @@ wj_compile_func:
     call wj_emit_bytes
     jmp .bc_loop
 .op_trunc_f32_s32:
-    lea rsi, [rel wj_trunc_f32_s32]
-    mov ecx, 9
-    call wj_emit_bytes
+    lea rax, [rel wj_rt_trunc_f32_s32]
+    call wj_emit_unary_trap_helper
     jmp .bc_loop
 .op_trunc_f32_u32:
-    lea rsi, [rel wj_trunc_f32_u32]
-    mov ecx, 12
-    call wj_emit_bytes
-    jmp .bc_loop
-.op_trunc_f32_s64:
-    lea rsi, [rel wj_trunc_f32_s64]
-    mov ecx, 10
-    call wj_emit_bytes
+    lea rax, [rel wj_rt_trunc_f32_u32]
+    call wj_emit_unary_trap_helper
     jmp .bc_loop
 .op_trunc_s32:
-    lea rsi, [rel wj_trunc_s32]
-    mov ecx, 9
-    call wj_emit_bytes
+    lea rax, [rel wj_rt_trunc_f64_s32]
+    call wj_emit_unary_trap_helper
     jmp .bc_loop
 .op_trunc_u32:
-    lea rsi, [rel wj_trunc_u32]
-    mov ecx, 12
-    call wj_emit_bytes
+    lea rax, [rel wj_rt_trunc_f64_u32]
+    call wj_emit_unary_trap_helper
+    jmp .bc_loop
+.op_trunc_f32_s64:
+    lea rax, [rel wj_rt_trunc_f32_s64]
+    call wj_emit_unary_trap_helper
+    jmp .bc_loop
+.op_trunc_f32_u64:
+    lea rax, [rel wj_rt_trunc_f32_u64]
+    call wj_emit_unary_trap_helper
     jmp .bc_loop
 .op_trunc_s64:
-    lea rsi, [rel wj_trunc_s64]
-    mov ecx, 10
-    call wj_emit_bytes
+    lea rax, [rel wj_rt_trunc_f64_s64]
+    call wj_emit_unary_trap_helper
+    jmp .bc_loop
+.op_trunc_u64:
+    lea rax, [rel wj_rt_trunc_f64_u64]
+    call wj_emit_unary_trap_helper
     jmp .bc_loop
 .op_cvtsi32_f32:
     lea rsi, [rel wj_cvtsi32_f32]
@@ -3020,6 +4667,10 @@ wj_compile_func:
     mov ecx, 11
     call wj_emit_bytes
     jmp .bc_loop
+.op_cvtu64_f32:
+    lea rax, [rel wj_rt_f32_cvt_u64]
+    call wj_emit_unary_helper
+    jmp .bc_loop
 .op_demote_f64:
     lea rsi, [rel wj_demote_f64]
     mov ecx, 10
@@ -3032,12 +4683,12 @@ wj_compile_func:
     jmp .bc_loop
 .op_i32_ext8_s:
     lea rsi, [rel wj_i32_ext8_s]
-    mov ecx, 8
+    mov ecx, 10
     call wj_emit_bytes
     jmp .bc_loop
 .op_i32_ext16_s:
     lea rsi, [rel wj_i32_ext16_s]
-    mov ecx, 8
+    mov ecx, 10
     call wj_emit_bytes
     jmp .bc_loop
 .op_i64_ext8_s:
@@ -3065,6 +4716,10 @@ wj_compile_func:
     mov ecx, 11
     call wj_emit_bytes
     jmp .bc_loop
+.op_cvtu64_f64:
+    lea rax, [rel wj_rt_f64_cvt_u64]
+    call wj_emit_unary_helper
+    jmp .bc_loop
 
 ; --------------------------------------------------------------------
 ; Function Epilogue & Trap Epilogue
@@ -3072,12 +4727,11 @@ wj_compile_func:
 .fn_done:
     cmp dword [rbx + WC_ERR], 0
     jne .fail
-    ; Fallthrough return value
     cmp dword [rbx + WC_UNREACH], 0
     jne .emit_epilogue
     cmp dword [rbx + WC_FN_RES_ARITY], 0
     je .ft_void
-    mov al, 0x58                ; pop rax
+    mov al, 0x58
     call wj_emit1
     jmp .ft_ok
 .ft_void:
@@ -3088,12 +4742,11 @@ wj_compile_func:
 .ft_ok:
     mov al, 0x31
     call wj_emit1
-    mov al, 0xD2                ; xor edx, edx (trap = 0)
+    mov al, 0xD2
     call wj_emit1
 
 .emit_epilogue:
-    mov r10d, [rbx + WC_LEN]    ; epilogue offset
-    ; Patch all explicit `return` jumps to here
+    mov r10d, [rbx + WC_LEN]
     xor r11d, r11d
 .pr_l:
     cmp r11d, [rbx + WC_RET_CNT]
@@ -3104,13 +4757,11 @@ wj_compile_func:
     inc r11d
     jmp .pr_l
 .pr_done:
-    ; mov rsp, rbp; pop rbp; ret = 48 89 EC 5D C3
     mov eax, 0x5DEC8948
     call wj_emit4
     mov al, 0xC3
     call wj_emit1
 
-    ; Emit trap epilogue if any trap patches exist
     cmp dword [rbx + WC_TRAP_CNT], 0
     je .fin_ok
     mov r10d, [rbx + WC_LEN]
@@ -3124,7 +4775,6 @@ wj_compile_func:
     inc r11d
     jmp .pt_l
 .pt_done:
-    ; mov edx, 1; xor eax, eax; mov rsp, rbp; pop rbp; ret
     mov al, 0xBA
     call wj_emit1
     mov eax, 1
@@ -3141,7 +4791,6 @@ wj_compile_func:
 .fin_ok:
     cmp dword [rbx + WC_ERR], 0
     jne .fail
-    ; Record WJF entry in WasmInstance
     mov eax, [rbx + WC_FN_IDX]
     shl eax, 5
     lea rdx, [r14 + WI_JIT_FUNCS + rax]
@@ -3157,7 +4806,6 @@ wj_compile_func:
     jmp .ret
 
 .fail:
-    ; Roll back code cursor and call patches for this function
     mov eax, [rbx + WC_FN_START_OFF]
     mov [rbx + WC_LEN], eax
     mov eax, [rbx + WC_FN_CALL_START]
@@ -3173,8 +4821,7 @@ wj_compile_func:
 
 ; ============================================================================
 ; wasm_jit_compile_module(rdi=wasm_mod_ptr) -> rax = num_compiled
-; Strict W^X: maps RW -> emits x86-64+SSE2 -> patches calls -> mprotect RX.
-; Registers every compiled exported function with DevTools via js_jit_register_wasm.
+; Strict W^X: maps RW -> emits trampolines + x86-64+SSE2 -> patches calls -> mprotect RX.
 ; ============================================================================
 wasm_jit_compile_module:
     test rdi, rdi
@@ -3186,10 +4833,15 @@ wasm_jit_compile_module:
     push r13
     push r14
     push r15
-    sub rsp, WC_SIZE
 
-    mov r14, rdi                ; WasmInstance*
-    mov rbx, rsp                ; CompilerCtx*
+    mov r14, rdi
+
+    ; Allocate CompilerCtx on heap (demand-paged anonymous mmap)
+    mov rdi, WC_SIZE
+    call mem_alloc_pages
+    test rax, rax
+    jz .fail_no_ctx
+    mov rbx, rax
 
     ; Free any prior JIT code on this module
     cmp qword [r14 + WI_JIT_CODE_PTR], 0
@@ -3198,9 +4850,9 @@ wasm_jit_compile_module:
     call wasm_jit_free_module
 
 .alloc_buf:
-    ; Step 1: Allocate 64 KB strictly PROT_READ | PROT_WRITE (NEVER W+X!)
+    ; Step 1: Allocate demand-paged code buffer strictly PROT_READ | PROT_WRITE (NEVER W+X!)
     xor edi, edi
-    mov esi, WJIT_BUF_CAP
+    mov rsi, WJIT_BUF_CAP
     mov edx, PROT_RW
     mov ecx, MAP_PRIV_ANON
     mov r8, -1
@@ -3209,7 +4861,7 @@ wasm_jit_compile_module:
     cmp rax, -4096
     jae .fail_early
 
-    mov r15, rax                ; RW code buffer
+    mov r15, rax
     mov [r14 + WI_JIT_CODE_PTR], r15
     mov qword [r14 + WI_JIT_CODE_CAP], WJIT_BUF_CAP
     lea rdi, [r14 + WI_JIT_FUNCS]
@@ -3221,18 +4873,26 @@ wasm_jit_compile_module:
     mov dword [rbx + WC_LEN], 0
     mov dword [rbx + WC_CALL_CNT], 0
 
-    ; Step 2: Compile every function 0 .. WI_FUNC_CNT - 1
+    ; Step 2a: Emit native trampolines for all imported functions (0 .. WI_IMPORT_FUNC_CNT - 1)
     xor r12d, r12d
-.fn_loop:
+.imp_loop:
+    cmp r12d, [r14 + WI_IMPORT_FUNC_CNT]
+    jae .def_loop
+    mov edi, r12d
+    call wj_emit_import_trampoline
+    inc r12d
+    jmp .imp_loop
+
+    ; Step 2b: Compile every defined function (WI_IMPORT_FUNC_CNT .. WI_FUNC_CNT - 1)
+.def_loop:
     cmp r12d, [r14 + WI_FUNC_CNT]
     jae .resolve_calls
     mov edi, r12d
     call wj_compile_func
     inc r12d
-    jmp .fn_loop
+    jmp .def_loop
 
-    ; Step 3: Resolve internal `call rel32` patches.
-    ; If a caller called an uncompiled callee, invalidate the caller cleanly.
+    ; Step 3: Resolve internal `call rel32` patches (including calls to import trampolines!)
 .resolve_calls:
     xor r12d, r12d
 .rc_loop:
@@ -3243,7 +4903,6 @@ wasm_jit_compile_module:
     mov rdx, [r14 + WI_JIT_FUNCS + rax + WJF_ENTRY_PTR]
     test rdx, rdx
     jz .rc_invalidate
-    ; target_off = callee_entry_ptr - code_base
     sub rdx, r15
     mov eax, [rbx + WC_CALLS + r12 * 8 + WCP_PATCH_OFF]
     call wj_patch32
@@ -3258,7 +4917,7 @@ wasm_jit_compile_module:
     jmp .rc_loop
 
 .count_compiled:
-    xor r13d, r13d              ; compiled count
+    xor r13d, r13d
     xor r12d, r12d
 .cc_loop:
     cmp r12d, [r14 + WI_FUNC_CNT]
@@ -3276,7 +4935,7 @@ wasm_jit_compile_module:
     test r13d, r13d
     jz .none_compiled
 
-    ; Step 4: Strict W^X flip to PROT_READ | PROT_EXEC!
+    ; Step 4: Strict W^X flip to PROT_READ | PROT_EXEC (ZERO RWX!)
     mov rdi, r15
     mov rsi, WJIT_BUF_CAP
     mov edx, PROT_RX
@@ -3288,13 +4947,12 @@ wasm_jit_compile_module:
     mov [r14 + WI_JIT_CODE_LEN], eax
     mov [r14 + WI_JIT_COMPILED], r13d
 
-    ; Update global stats
     mov eax, r13d
     add [rel g_wasm_jit_compiled_cnt], rax
     mov eax, [rbx + WC_LEN]
     add [rel g_wasm_jit_total_bytes], rax
 
-    ; Step 5: Register every compiled exported function with DevTools F12 JIT tab
+    ; Step 5: Register compiled exported functions with DevTools F12 JIT tab
     xor r12d, r12d
 .reg_exp:
     cmp r12d, [r14 + WI_EXPORT_CNT]
@@ -3324,6 +4982,9 @@ wasm_jit_compile_module:
     jmp .reg_exp
 
 .done_ok:
+    mov rdi, rbx
+    mov rsi, WC_SIZE
+    call mem_free_pages
     mov eax, r13d
     jmp .epilogue
 
@@ -3331,9 +4992,12 @@ wasm_jit_compile_module:
     mov rdi, r14
     call wasm_jit_free_module
 .fail_early:
+    mov rdi, rbx
+    mov rsi, WC_SIZE
+    call mem_free_pages
+.fail_no_ctx:
     xor eax, eax
 .epilogue:
-    add rsp, WC_SIZE
     pop r15
     pop r14
     pop r13
@@ -3348,7 +5012,6 @@ wasm_jit_compile_module:
 ; ============================================================================
 ; wasm_jit_call(rdi=wasm_mod_ptr, esi=func_idx, rdx=args_qword_ptr,
 ;               ecx=argc, r8=ret_out_ptr) -> rax (1=ran via JIT, 0=fallback)
-; 100% thread-safe and re-entrant: uses calling thread's native stack only!
 ; ============================================================================
 wasm_jit_call:
     cmp dword [rel g_wasm_jit_enabled], 0
@@ -3372,9 +5035,6 @@ wasm_jit_call:
     push r13
     push r14
     push r15
-    ; Stack locals saved below callee-saved regs:
-    ;   [rbp-48]=wjf_ptr, [rbp-56]=ret_out_ptr, [rbp-64]=func_idx, [rbp-72]=t0_us,
-    ;   [rbp-80]=args_ptr, [rbp-88]=argc, [rbp-96]=entry_ptr
     sub rsp, 56
     mov [rbp - 48], r9
     mov [rbp - 56], r8
@@ -3383,14 +5043,13 @@ wasm_jit_call:
     mov [rbp - 88], rcx
     mov [rbp - 96], r10
 
-    mov r14, rdi                ; WasmInstance*
+    mov r14, rdi
+    mov dword [r14 + WI_EXIT_FLAG], 0
     call sys_now_us
-    mov [rbp - 72], rax         ; t0_us
+    mov [rbp - 72], rax
 
-    ; Save rsp in rbx before pushing WASM args
     mov rbx, rsp
 
-    ; Push args[0 .. argc-1] in order 0..argc-1 (WASM stack order)
     mov rdx, [rbp - 80]
     mov rcx, [rbp - 88]
     xor eax, eax
@@ -3402,41 +5061,48 @@ wasm_jit_call:
     jmp .push_args
 
 .invoke:
-    ; Setup fixed native JIT registers
     mov r12, [r14 + WI_MEM_PTR]
     mov r13, [r14 + WI_MEM_LEN]
-    ; r14 = WasmInstance*
     mov rax, [rbp - 96]
     call rax
 
-    ; Restore stack cleanly
     mov rsp, rbx
-    mov r12, rax                ; raw 64-bit return value
-    mov r13d, edx               ; trap flag (0=ok, 1=trapped)
+    mov r12, rax
+    mov r13d, edx
 
     call sys_now_us
-    sub rax, [rbp - 72]         ; elapsed_us
-    mov r9, [rbp - 48]          ; WJF*
+    sub rax, [rbp - 72]
+    mov r9, [rbp - 48]
     lock inc qword [r9 + WJF_CALL_COUNT]
     mov [r9 + WJF_LAST_US], rax
     mov [rel g_wasm_jit_last_us], rax
 
-    ; If JIT trapped (OOB or div-by-zero), let interpreter handle trap cleanly
-    test r13d, r13d
-    jnz .fallback
-
-    ; Write return value (sign-extending i32 to match wasm_call_export ABI)
+    ; Check clean WASI proc_exit first!
+    cmp dword [r14 + WI_EXIT_FLAG], 0
+    je .chk_trap
     mov r8, [rbp - 56]
     test r8, r8
     jz .ret_ok
-    mov rax, [rbp - 64]         ; func_idx
+    mov eax, [r14 + WI_EXIT_CODE]
+    movsxd rax, eax
+    mov [r8], rax
+    jmp .ret_ok
+
+.chk_trap:
+    test r13d, r13d
+    jnz .fallback
+
+    mov r8, [rbp - 56]
+    test r8, r8
+    jz .ret_ok
+    mov rax, [rbp - 64]
     shl eax, 5
     mov ecx, [r14 + WI_FUNCS + rax + WF_TYPE_IDX]
     shl ecx, 5
     lea r10, [r14 + WI_TYPES + rcx]
     cmp dword [r10 + WT_RES_CNT], 0
     je .ret_zero
-    cmp byte [r10 + WT_RESULTS], 0x7F
+    cmp byte [r10 + WT_FIRST_RESULT], 0x7F
     jne .store_raw
     movsxd r12, r12d
 .store_raw:
@@ -3466,10 +5132,6 @@ wasm_jit_call:
 
 ; ============================================================================
 ; Multi-Threaded Scanline Helper (Safe with threads_parallel_for + WASM JIT)
-; wasm_jit_parallel_rows(rdi=wasm_mod_ptr, esi=func_idx, edx=y_start, ecx=y_end,
-;                        r8=extra_args_ptr, r9d=extra_argc)
-; Invokes func_idx(stripe_y0, stripe_y1, extra_args[0..extra_argc-1]) across
-; clone+futex worker threads simultaneously!
 ; ============================================================================
 %define WPR_MOD         0
 %define WPR_FN_IDX      8
@@ -3486,20 +5148,19 @@ wasm_jit_parallel_rows:
     mov [rsp + WPR_EXTRA_PTR], r8
     mov [rsp + WPR_EXTRA_CNT], r9d
 
-    mov edi, edx                ; y_start
-    mov esi, ecx                ; y_end
+    mov edi, edx
+    mov esi, ecx
     lea rdx, [rel .row_worker]
-    mov rcx, rsp                ; user_ctx
+    mov rcx, rsp
     call threads_parallel_for
 
     add rsp, WPR_SIZE
     pop rbp
     ret
 
-; .row_worker(edi=y0, esi=y1, rdx=WPR*)
 .row_worker:
     push rbx
-    sub rsp, 80                 ; args[8] (64B) + ret_out (8B) + pad (8B)
+    sub rsp, 80
     mov rbx, rdx
     movsxd rax, edi
     mov [rsp + 0], rax
@@ -3520,7 +5181,7 @@ wasm_jit_parallel_rows:
     inc eax
     jmp .rw_l
 .rw_go:
-    add ecx, 2                  ; total argc = 2 + extra_argc
+    add ecx, 2
     mov rdi, [rbx + WPR_MOD]
     mov esi, [rbx + WPR_FN_IDX]
     mov rdx, rsp

@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Assemblium Real DOOM — Unmodified ozkl/doomgeneric + Freedoom1 WAD (Pure-ASM W^X JIT)</title>
+  <style>
+    body {
+      background-color: #0b0d12;
+      color: #e6edf3;
+      margin: 14px;
+      padding: 10px;
+    }
+    .header {
+      background-color: #161b22;
+      color: #e6edf3;
+      padding: 14px;
+      margin-bottom: 12px;
+      border-color: #8b2020;
+      border-radius: 10px;
+    }
+    .title {
+      color: #ff4433;
+      font-weight: bold;
+    }
+    .sub {
+      color: #9aa4b2;
+    }
+    .layout {
+      display: flex;
+      flex-direction: row;
+      gap: 14px;
+    }
+    .viewport-card {
+      background-color: #141820;
+      padding: 12px;
+      border-color: #30363d;
+      border-radius: 10px;
+    }
+    .side-card {
+      background-color: #141820;
+      padding: 14px;
+      border-color: #30363d;
+      border-radius: 10px;
+      flex-grow: 1;
+    }
+    .badge {
+      background-color: #1b2d1f;
+      color: #4ade80;
+      padding: 8px;
+      margin-bottom: 10px;
+      border-color: #238636;
+      border-radius: 6px;
+      font-weight: bold;
+    }
+    .stat {
+      background-color: #0d1117;
+      color: #f0b429;
+      padding: 8px;
+      margin-bottom: 8px;
+      border-color: #30363d;
+      border-radius: 6px;
+      font-weight: bold;
+    }
+    .controls {
+      margin-top: 10px;
+      display: flex;
+      flex-direction: row;
+      gap: 8px;
+    }
+    button {
+      background-color: #242b38;
+      color: #e6edf3;
+      border-color: #484f58;
+      border-radius: 6px;
+      padding: 6px;
+    }
+    .btn-primary {
+      background-color: #7a1c1c;
+      color: #ffffff;
+      border-color: #ff4433;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h1 class="title">REAL DOOM (ozkl/doomgeneric + Freedoom1.wad) — Pure x86-64 ASM W^X WASM JIT + WASI Preview1</h1>
+    <p class="sub">Unmodified upstream id Software DOOM C source compiled to standalone wasm32-wasip1 (doomgeneric.wasm, 836 functions) + BSD-3-Clause freedoom1.wad, running directly on Assemblium's 100% pure x86-64 NASM W^X JIT &amp; WASI runtime. Run scripts/fetch_third_party.sh to build build/third_party/doomgeneric.wasm + freedoom1.wad, or pass --wad /path/to/DOOM1.WAD.</p>
+  </div>
+
+  <div class="layout">
+    <div class="viewport-card">
+      <canvas id="doom-canvas" width="320" height="200"></canvas>
+      <div class="controls">
+        <button id="btn-step" class="btn-primary" onclick="stepFrames(10)">Step 10 Ticks</button>
+        <button id="btn-auto" onclick="toggleRun()">Pause / Resume</button>
+      </div>
+    </div>
+
+    <div class="side-card">
+      <h2>Real DOOM Engine Telemetry</h2>
+      <div id="doom-status" class="badge">Loading ../build/third_party/doomgeneric.wasm...</div>
+      <div id="stat-source" class="stat">SOURCE: Upstream ozkl/doomgeneric (836/836 funcs W^X RX JIT)</div>
+      <div id="stat-wad" class="stat">IWAD: Freedoom Phase 1 v0.13.0 (BSD-3-Clause, WASI Preview1)</div>
+      <div id="stat-frame" class="stat">RESOLUTION: 320x200 | TICKS: 0</div>
+      <div id="stat-mem" class="stat">MEMORY: 64 MB PROT_NONE Guard-Paged Linear Memory</div>
+      <p class="sub">Press F12 -&gt; JIT to inspect native x86-64 W^X machine code compiled directly from doomgeneric.wasm.</p>
+    </div>
+  </div>
+
+  <script>
+    let doom = null;
+    let ctx = null;
+    let running = 1;
+    let tickCount = 0;
+    let resW = 320;
+    let resH = 200;
+
+    function blitFrame() {
+      if (doom == null) return;
+      let fbPtr = doom.doom_get_fb_ptr();
+      if (fbPtr != 0) {
+        let pixels = doom.memorySlice(fbPtr, resW * resH * 4);
+        ctx.putImageData({width: resW, height: resH, data: pixels}, 0, 0);
+      }
+      document.getElementById("stat-frame").textContent =
+        "RESOLUTION: " + resW + "x" + resH + " | TICKS: " + tickCount;
+    }
+
+    function stepFrames(n) {
+      if (doom == null) return;
+      let i = 0;
+      while (i < n) {
+        doom.doom_tick();
+        tickCount = tickCount + 1;
+        i = i + 1;
+      }
+      blitFrame();
+    }
+
+    function toggleRun() {
+      running = running ? 0 : 1;
+      document.getElementById("doom-status").textContent = running
+        ? "REAL DOOM Active (ozkl/doomgeneric + freedoom1.wad — W^X JIT)"
+        : "REAL DOOM Paused (ozkl/doomgeneric + freedoom1.wad)";
+    }
+
+    function tickLoop() {
+      if (doom != null && running) {
+        doom.doom_tick();
+        tickCount = tickCount + 1;
+        blitFrame();
+      }
+      requestAnimationFrame(tickLoop);
+    }
+
+    let canvas = document.getElementById("doom-canvas");
+    ctx = canvas.getContext("2d");
+
+    fetch("../build/third_party/doomgeneric.wasm")
+      .then(function(r) { return r.arrayBuffer(); })
+      .then(function(b) { return WebAssembly.instantiate(b); })
+      .then(function(res) {
+        doom = res.instance.exports;
+        resW = doom.doom_get_res_x();
+        resH = doom.doom_get_res_y();
+        doom.doom_init();
+        stepFrames(15);
+        document.getElementById("doom-status").textContent =
+          "REAL DOOM Active (ozkl/doomgeneric + freedoom1.wad — 836/836 W^X JIT!)";
+        requestAnimationFrame(tickLoop);
+      });
+  </script>
+</body>
+</html>

@@ -19,6 +19,30 @@ extern mem_alloc_pages, mem_zero
 %define TTF_MAX_EDGES       4096
 %define TTF_MAX_ISECTS      256
 %define TTF_BEZIER_STEPS    8
+%define TTF_MAX_FONTS       3
+
+; TtfFont descriptor (128 bytes each, for primary + up to 2 fallback fonts)
+%define TF_ACTIVE           0       ; dword
+%define TF_UNITS_PER_EM     4       ; dword
+%define TF_LOCA_FMT         8       ; dword
+%define TF_NUM_GLYPHS       12      ; dword
+%define TF_ASCENT           16      ; dword
+%define TF_DESCENT          20      ; dword
+%define TF_NUM_HMETRICS     24      ; dword
+%define TF_CMAP4_SEGS       28      ; dword
+%define TF_CMAP12_GROUPS    32      ; dword
+%define TF_PAD              36      ; dword
+%define TF_DATA             40      ; qword
+%define TF_SIZE_BYTES       48      ; qword
+%define TF_CMAP4_PTR        56      ; qword
+%define TF_CMAP12_PTR       64      ; qword
+%define TF_HMTX_PTR         72      ; qword
+%define TF_HMTX_LEN         80      ; qword
+%define TF_LOCA_PTR         88      ; qword
+%define TF_LOCA_LEN         96      ; qword
+%define TF_GLYF_PTR         104     ; qword
+%define TF_GLYF_LEN         112     ; qword
+%define TF_STRUCT_SIZE      128
 
 ; Cache slot header layout (32 bytes)
 %define TSLOT_CP            0       ; dword (-1 = empty)
@@ -28,7 +52,7 @@ extern mem_alloc_pages, mem_zero
 %define TSLOT_YOFF          16      ; dword (signed)
 %define TSLOT_W             20      ; dword
 %define TSLOT_H             24      ; dword
-%define TSLOT_PAD           28      ; dword
+%define TSLOT_ASCENT        28      ; dword (ascent_px from rasterizing font)
 %define TSLOT_BITMAP        32      ; u8 alpha[w*h]
 
 ; Scratch buffer offsets (total 384 KB)
@@ -56,6 +80,8 @@ extern mem_alloc_pages, mem_zero
 section .rodata
 align 8
 ttf_default_path:   db "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0
+ttf_fallback1_path: db "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", 0
+ttf_fallback2_path: db "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf", 0
 ttf_dbl_half:       dq 0.5
 ttf_dbl_quarter:    dq 0.25
 ttf_dbl_one:        dq 1.0
@@ -75,10 +101,13 @@ g_ttf_ascent:       resd 1
 g_ttf_descent:      resd 1
 g_ttf_num_hmetrics: resd 1
 g_ttf_cmap4_segs:   resd 1
+g_ttf_cmap12_groups: resd 1
+g_ttf_font_cnt:     resd 1
 
 g_ttf_data:         resq 1
 g_ttf_size:         resq 1
 g_ttf_cmap4_ptr:    resq 1
+g_ttf_cmap12_ptr:   resq 1
 g_ttf_hmtx_ptr:     resq 1
 g_ttf_hmtx_len:     resq 1
 g_ttf_loca_ptr:     resq 1
@@ -87,6 +116,9 @@ g_ttf_glyf_ptr:     resq 1
 g_ttf_glyf_len:     resq 1
 g_ttf_cache_ptr:    resq 1
 g_ttf_scratch_ptr:  resq 1
+
+align 8
+g_ttf_fonts:        resb (TTF_MAX_FONTS * TF_STRUCT_SIZE)
 
 g_ttf_cache_hits:   resq 1
 g_ttf_cache_misses: resq 1
@@ -103,7 +135,130 @@ section .text
 
 global ttf_init, ttf_load_memory, ttf_is_active, ttf_get_cache_stats
 global ttf_measure_char, ttf_measure_text, ttf_draw_char
+global utf8_decode_next
 global g_ttf_cache_hits, g_ttf_cache_misses
+
+; ============================================================================
+; utf8_decode_next(rdi=ptr, rsi=rem_len) -> eax=unicode_codepoint, edx=bytes_consumed
+; Decodes 1/2/3/4-byte UTF-8 sequences cleanly; gracefully falls back to
+; ISO-8859-1 / CP1252 single-byte mapping for legacy non-UTF-8 pages/strings.
+; ============================================================================
+utf8_decode_next:
+    test rsi, rsi
+    jle .empty
+    movzx eax, byte [rdi]
+    cmp eax, 0x80
+    jb .ascii
+
+    ; 2-byte UTF-8: 110xxxxx 10xxxxxx (lead byte 0xC2..0xDF)
+    cmp eax, 0xC2
+    jb .legacy_byte
+    cmp eax, 0xDF
+    ja .chk3
+    cmp rsi, 2
+    jb .legacy_byte
+    movzx ecx, byte [rdi + 1]
+    mov edx, ecx
+    and edx, 0xC0
+    cmp edx, 0x80
+    jne .legacy_byte
+    and eax, 0x1F
+    shl eax, 6
+    and ecx, 0x3F
+    or eax, ecx
+    mov edx, 2
+    ret
+
+.chk3:
+    ; 3-byte UTF-8: 1110xxxx 10xxxxxx 10xxxxxx (lead byte 0xE0..0xEF)
+    cmp eax, 0xEF
+    ja .chk4
+    cmp rsi, 3
+    jb .legacy_byte
+    movzx ecx, byte [rdi + 1]
+    mov edx, ecx
+    and edx, 0xC0
+    cmp edx, 0x80
+    jne .legacy_byte
+    movzx r8d, byte [rdi + 2]
+    mov edx, r8d
+    and edx, 0xC0
+    cmp edx, 0x80
+    jne .legacy_byte
+    and eax, 0x0F
+    shl eax, 12
+    and ecx, 0x3F
+    shl ecx, 6
+    and r8d, 0x3F
+    or eax, ecx
+    or eax, r8d
+    ; Reject overlong (< 0x800) or UTF-16 surrogates (0xD800..0xDFFF)
+    cmp eax, 0x800
+    jb .legacy_byte
+    cmp eax, 0xD800
+    jb .ok3
+    cmp eax, 0xDFFF
+    jbe .legacy_byte
+.ok3:
+    mov edx, 3
+    ret
+
+.chk4:
+    ; 4-byte UTF-8: 11110xxx 10xxxxxx 10xxxxxx 10xxxxxx (lead byte 0xF0..0xF4)
+    cmp eax, 0xF4
+    ja .legacy_byte
+    cmp rsi, 4
+    jb .legacy_byte
+    movzx ecx, byte [rdi + 1]
+    mov edx, ecx
+    and edx, 0xC0
+    cmp edx, 0x80
+    jne .legacy_byte
+    movzx r8d, byte [rdi + 2]
+    mov edx, r8d
+    and edx, 0xC0
+    cmp edx, 0x80
+    jne .legacy_byte
+    movzx r9d, byte [rdi + 3]
+    mov edx, r9d
+    and edx, 0xC0
+    cmp edx, 0x80
+    jne .legacy_byte
+    and eax, 0x07
+    shl eax, 18
+    and ecx, 0x3F
+    shl ecx, 12
+    and r8d, 0x3F
+    shl r8d, 6
+    and r9d, 0x3F
+    or eax, ecx
+    or eax, r8d
+    or eax, r9d
+    cmp eax, 0x10000
+    jb .legacy_byte
+    cmp eax, 0x10FFFF
+    ja .legacy_byte
+    mov edx, 4
+    ret
+
+.ascii:
+    cmp eax, 0x20
+    jae .ascii_ok
+    mov eax, 0x20
+.ascii_ok:
+    mov edx, 1
+    ret
+
+.legacy_byte:
+    movzx edi, byte [rdi]
+    call _ttf_map_byte
+    mov edx, 1
+    ret
+
+.empty:
+    mov eax, 0x20
+    xor edx, edx
+    ret
 
 ; ============================================================================
 ; Internal helper: _ttf_map_byte(edi=raw_byte) -> eax=unicode_codepoint
@@ -192,11 +347,53 @@ ttf_get_cache_stats:
     ret
 
 ; ============================================================================
-; ttf_load_memory(rdi=sfnt_ptr, rsi=sfnt_len) -> rax=1 if loaded, 0 on error
-; Parses an in-memory SFNT (.ttf) buffer (used by both ttf_init and woff_load),
-; updates active font tables, and clears the 512-slot glyph cache.
+; Internal: _ttf_bind_font(rdi=font_ptr)
+; Binds a TtfFont slot to the active rasterizer global table pointers.
 ; ============================================================================
-ttf_load_memory:
+_ttf_bind_font:
+    mov eax, [rdi + TF_UNITS_PER_EM]
+    mov [rel g_ttf_units_per_em], eax
+    mov eax, [rdi + TF_LOCA_FMT]
+    mov [rel g_ttf_loca_fmt], eax
+    mov eax, [rdi + TF_NUM_GLYPHS]
+    mov [rel g_ttf_num_glyphs], eax
+    mov eax, [rdi + TF_ASCENT]
+    mov [rel g_ttf_ascent], eax
+    mov eax, [rdi + TF_DESCENT]
+    mov [rel g_ttf_descent], eax
+    mov eax, [rdi + TF_NUM_HMETRICS]
+    mov [rel g_ttf_num_hmetrics], eax
+    mov eax, [rdi + TF_CMAP4_SEGS]
+    mov [rel g_ttf_cmap4_segs], eax
+    mov eax, [rdi + TF_CMAP12_GROUPS]
+    mov [rel g_ttf_cmap12_groups], eax
+    mov rax, [rdi + TF_DATA]
+    mov [rel g_ttf_data], rax
+    mov rax, [rdi + TF_SIZE_BYTES]
+    mov [rel g_ttf_size], rax
+    mov rax, [rdi + TF_CMAP4_PTR]
+    mov [rel g_ttf_cmap4_ptr], rax
+    mov rax, [rdi + TF_CMAP12_PTR]
+    mov [rel g_ttf_cmap12_ptr], rax
+    mov rax, [rdi + TF_HMTX_PTR]
+    mov [rel g_ttf_hmtx_ptr], rax
+    mov rax, [rdi + TF_HMTX_LEN]
+    mov [rel g_ttf_hmtx_len], rax
+    mov rax, [rdi + TF_LOCA_PTR]
+    mov [rel g_ttf_loca_ptr], rax
+    mov rax, [rdi + TF_LOCA_LEN]
+    mov [rel g_ttf_loca_len], rax
+    mov rax, [rdi + TF_GLYF_PTR]
+    mov [rel g_ttf_glyf_ptr], rax
+    mov rax, [rdi + TF_GLYF_LEN]
+    mov [rel g_ttf_glyf_len], rax
+    ret
+
+; ============================================================================
+; Internal: _ttf_parse_sfnt_into(rdi=sfnt_ptr, rsi=sfnt_len, rdx=font_ptr) -> rax=1/0
+; Parses head/maxp/cmap(format 4 + format 12)/hhea/hmtx/loca/glyf into font_ptr.
+; ============================================================================
+_ttf_parse_sfnt_into:
     push rbp
     mov rbp, rsp
     push rbx
@@ -204,9 +401,9 @@ ttf_load_memory:
     push r13
     push r14
     push r15
-    sub rsp, 120                ; 6 pushes + ret + 120 = 176 (16-byte aligned!)
+    sub rsp, 152                ; 6 pushes + ret + 152 = 208 (16-byte aligned!)
 
-    ; Locals on stack (so failures never clobber an active font!):
+    ; Locals on stack:
     ; [rsp + 0]   = head_ptr
     ; [rsp + 8]   = maxp_ptr
     ; [rsp + 16]  = cmap_ptr
@@ -221,10 +418,16 @@ ttf_load_memory:
     ; [rsp + 88]  = units_per_em (d) / loca_fmt (d)
     ; [rsp + 96]  = num_glyphs (d) / num_hmetrics (d)
     ; [rsp + 104] = ascent (d) / descent (d)
+    ; [rsp + 112] = font_ptr (qword)
+    ; [rsp + 120] = cmap12_ptr (qword)
+    ; [rsp + 128] = cmap12_groups (d) / cmap4_segs (d)
 
     mov rbx, rdi                ; font_base
     mov r13, rsi                ; font_size
+    mov [rsp + 112], rdx        ; font_ptr
     test rbx, rbx
+    jz .fail
+    test rdx, rdx
     jz .fail
     cmp r13, 64
     jb .fail
@@ -233,7 +436,7 @@ ttf_load_memory:
 
     ; Validate SFNT offset table: numTables at +4 (BE)
     movzx r14d, word [rbx + 4]
-    rol r14w, 8                 ; big-endian u16 -> host
+    rol r14w, 8
     test r14d, r14d
     jz .fail
     cmp r14d, 256
@@ -257,26 +460,27 @@ ttf_load_memory:
     mov [rsp + 64], rax
     mov [rsp + 72], rax
     mov [rsp + 80], rax
+    mov [rsp + 120], rax
+    mov [rsp + 128], rax
 
     ; Scan SFNT table directory
-    xor ecx, ecx                ; i = 0
+    xor ecx, ecx
 .dir_loop:
     cmp ecx, r14d
     jae .dir_done
     mov eax, ecx
     shl eax, 4
-    lea r8, [rbx + rax + 12]    ; table record
-    mov r9d, [r8]               ; 4-byte ASCII tag (in memory order)
+    lea r8, [rbx + rax + 12]
+    mov r9d, [r8]
     mov r10d, [r8 + 8]
-    bswap r10d                  ; offset
+    bswap r10d
     mov r11d, [r8 + 12]
-    bswap r11d                  ; length
+    bswap r11d
 
-    ; Bounds check offset + length <= file_size
     lea rax, [r10 + r11]
     cmp rax, r13
     ja .dir_next
-    lea rdx, [rbx + r10]        ; table_ptr
+    lea rdx, [rbx + r10]
 
     cmp r9d, 'head'
     je .t_head
@@ -331,7 +535,6 @@ ttf_load_memory:
     jmp .dir_loop
 
 .dir_done:
-    ; Verify all 7 required tables were located
     cmp qword [rsp + 0], 0
     je .fail
     cmp qword [rsp + 8], 0
@@ -347,7 +550,7 @@ ttf_load_memory:
     cmp qword [rsp + 72], 0
     je .fail
 
-    ; Parse head: unitsPerEm (+18 u16 BE), indexToLocFormat (+50 i16 BE)
+    ; Parse head
     mov r8, [rsp + 0]
     movzx eax, word [r8 + 18]
     rol ax, 8
@@ -359,7 +562,7 @@ ttf_load_memory:
     movsx eax, ax
     mov [rsp + 92], eax
 
-    ; Parse maxp: numGlyphs (+4 u16 BE)
+    ; Parse maxp
     mov r8, [rsp + 8]
     movzx eax, word [r8 + 4]
     rol ax, 8
@@ -367,7 +570,7 @@ ttf_load_memory:
     jz .fail
     mov [rsp + 96], eax
 
-    ; Parse hhea: ascent (+4 i16 BE), descent (+6 i16 BE), numberOfHMetrics (+34 u16 BE)
+    ; Parse hhea
     mov r8, [rsp + 24]
     movzx eax, word [r8 + 4]
     rol ax, 8
@@ -381,15 +584,24 @@ ttf_load_memory:
     rol ax, 8
     test eax, eax
     jz .fail
+    ; Validate hmtx table has at least numOfLongHorMetrics * 4 bytes (or clamp)
+    mov rcx, [rsp + 48]         ; hmtx_len
+    shr rcx, 2                  ; max valid hMetrics entries
+    test rcx, rcx
+    jz .fail
+    cmp rax, rcx
+    jbe .hm_ok
+    mov eax, ecx
+.hm_ok:
     mov [rsp + 100], eax
 
-    ; Parse cmap: locate format 4 Unicode BMP subtable
+    ; Parse cmap: locate BOTH format 4 (BMP) AND format 12 (full Unicode) subtables!
     mov r8, [rsp + 16]          ; cmap_ptr
     mov r9, [rsp + 32]          ; cmap_len
     movzx r10d, word [r8 + 2]
     rol r10w, 8                 ; numSubtables
     xor ecx, ecx
-    xor r15, r15                ; chosen subtable ptr
+    xor r15, r15                ; best format 4 subtable ptr
 .cmap_loop:
     cmp ecx, r10d
     jae .cmap_done
@@ -409,102 +621,140 @@ ttf_load_memory:
     lea r11, [r8 + rdi]         ; subtable ptr
     movzx r12d, word [r11]
     rol r12w, 8                 ; format
+
     cmp r12d, 4
-    jne .cmap_next
+    je .cmap_f4
+    cmp r12d, 12
+    je .cmap_f12
+    jmp .cmap_next
+
+.cmap_f4:
     cmp eax, 3
-    jne .cmap_chk0
+    jne .cmap4_chk0
     cmp esi, 1
     jne .cmap_next
-    mov r15, r11
-    jmp .cmap_done
-.cmap_chk0:
+    mov r15, r11                ; preferred (3, 1)
+    jmp .cmap_next
+.cmap4_chk0:
     test eax, eax
     jnz .cmap_next
     test r15, r15
     jnz .cmap_next
     mov r15, r11
+    jmp .cmap_next
+
+.cmap_f12:
+    ; Validate format 12: u32 numGroups at +12, 12 bytes per group starting at +16
+    mov edx, [r11 + 12]
+    bswap edx                   ; numGroups
+    test edx, edx
+    jz .cmap_next
+    cmp edx, 131072
+    ja .cmap_next
+    imul r12, rdx, 12
+    add r12, 16
+    add r12, rdi
+    cmp r12, r9
+    ja .cmap_next
+    ; Prefer platform 3 enc 10 or platform 0 enc 4, else first valid format 12
+    cmp eax, 3
+    jne .cmap12_chk0
+    cmp esi, 10
+    jne .cmap12_fb
+    mov [rsp + 120], r11
+    mov [rsp + 128], edx
+    jmp .cmap_next
+.cmap12_chk0:
+    test eax, eax
+    jnz .cmap_next
+    cmp esi, 4
+    jne .cmap12_fb
+    cmp qword [rsp + 120], 0
+    jne .cmap_next
+    mov [rsp + 120], r11
+    mov [rsp + 128], edx
+    jmp .cmap_next
+.cmap12_fb:
+    cmp qword [rsp + 120], 0
+    jne .cmap_next
+    mov [rsp + 120], r11
+    mov [rsp + 128], edx
 .cmap_next:
     inc ecx
     jmp .cmap_loop
 
 .cmap_done:
+    xor r12d, r12d              ; cmap4_segs = 0
     test r15, r15
-    jz .fail
+    jz .chk_any_cmap
     movzx r12d, word [r15 + 6]
-    rol r12w, 8                 ; segCountX2
+    rol r12w, 8
+    test r12d, 1
+    jnz .bad_cmap4              ; segCountX2 must be even
     shr r12d, 1                 ; segCount
     test r12d, r12d
-    jz .fail
+    jz .bad_cmap4
+    ; Verify entire format 4 header + 4*segCount arrays fit inside cmap table
+    mov rax, r15
+    sub rax, [rsp + 16]         ; subtable offset inside cmap
+    mov rcx, r12
+    shl rcx, 3                  ; 8 * segCount
+    add rax, rcx
+    add rax, 16                 ; 14-byte header + 2-byte reservedPad
+    cmp rax, [rsp + 32]         ; <= cmap_len?
+    jbe .chk_any_cmap
+.bad_cmap4:
+    xor r12d, r12d
+    xor r15, r15                ; invalid format 4
+.chk_any_cmap:
+    mov [rsp + 132], r12d
+    mov rax, r15
+    or rax, [rsp + 120]
+    jz .fail                    ; need at least format 4 or format 12
 
-    ; Ensure glyph cache is allocated (reuse if already allocated!)
-    mov rax, [rel g_ttf_cache_ptr]
-    test rax, rax
-    jnz .have_cache
-    mov rdi, TTF_CACHE_SLOTS * TTF_SLOT_SIZE
-    call mem_alloc_pages
-    test rax, rax
-    jz .fail
-    mov [rel g_ttf_cache_ptr], rax
-.have_cache:
-    ; Clear all 512 cache slots (TSLOT_CP = -1) so new web font glyphs rasterize fresh
-    mov rdx, rax
-    mov ecx, TTF_CACHE_SLOTS
-.init_cache:
-    mov dword [rdx + TSLOT_CP], -1
-    add rdx, TTF_SLOT_SIZE
-    dec ecx
-    jnz .init_cache
-
-    ; Ensure rasterizer scratch buffer is allocated
-    cmp qword [rel g_ttf_scratch_ptr], 0
-    jne .commit
-    mov rdi, TTF_SCRATCH_SIZE
-    call mem_alloc_pages
-    test rax, rax
-    jz .fail
-    mov [rel g_ttf_scratch_ptr], rax
-
-.commit:
-    mov [rel g_ttf_data], rbx
-    mov [rel g_ttf_size], r13
-    mov [rel g_ttf_cmap4_ptr], r15
-    mov [rel g_ttf_cmap4_segs], r12d
+    ; Commit parsed fields into font_ptr
+    mov rdx, [rsp + 112]
+    mov [rdx + TF_DATA], rbx
+    mov [rdx + TF_SIZE_BYTES], r13
+    mov [rdx + TF_CMAP4_PTR], r15
+    mov eax, [rsp + 132]
+    mov [rdx + TF_CMAP4_SEGS], eax
+    mov rax, [rsp + 120]
+    mov [rdx + TF_CMAP12_PTR], rax
+    mov eax, [rsp + 128]
+    mov [rdx + TF_CMAP12_GROUPS], eax
     mov rax, [rsp + 40]
-    mov [rel g_ttf_hmtx_ptr], rax
+    mov [rdx + TF_HMTX_PTR], rax
     mov rax, [rsp + 48]
-    mov [rel g_ttf_hmtx_len], rax
+    mov [rdx + TF_HMTX_LEN], rax
     mov rax, [rsp + 56]
-    mov [rel g_ttf_loca_ptr], rax
+    mov [rdx + TF_LOCA_PTR], rax
     mov rax, [rsp + 64]
-    mov [rel g_ttf_loca_len], rax
+    mov [rdx + TF_LOCA_LEN], rax
     mov rax, [rsp + 72]
-    mov [rel g_ttf_glyf_ptr], rax
+    mov [rdx + TF_GLYF_PTR], rax
     mov rax, [rsp + 80]
-    mov [rel g_ttf_glyf_len], rax
+    mov [rdx + TF_GLYF_LEN], rax
     mov eax, [rsp + 88]
-    mov [rel g_ttf_units_per_em], eax
+    mov [rdx + TF_UNITS_PER_EM], eax
     mov eax, [rsp + 92]
-    mov [rel g_ttf_loca_fmt], eax
+    mov [rdx + TF_LOCA_FMT], eax
     mov eax, [rsp + 96]
-    mov [rel g_ttf_num_glyphs], eax
+    mov [rdx + TF_NUM_GLYPHS], eax
     mov eax, [rsp + 100]
-    mov [rel g_ttf_num_hmetrics], eax
+    mov [rdx + TF_NUM_HMETRICS], eax
     mov eax, [rsp + 104]
-    mov [rel g_ttf_ascent], eax
+    mov [rdx + TF_ASCENT], eax
     mov eax, [rsp + 108]
-    mov [rel g_ttf_descent], eax
-
-    mov qword [rel g_ttf_cache_hits], 0
-    mov qword [rel g_ttf_cache_misses], 0
-    mov dword [rel g_ttf_active], 1
+    mov [rdx + TF_DESCENT], eax
+    mov dword [rdx + TF_ACTIVE], 1
 
     mov eax, 1
     jmp .epilogue
-
 .fail:
     xor eax, eax
 .epilogue:
-    add rsp, 120
+    add rsp, 152
     pop r15
     pop r14
     pop r13
@@ -514,25 +764,86 @@ ttf_load_memory:
     ret
 
 ; ============================================================================
-; ttf_init(rdi=path_cstr_or_null) -> rax=1 if loaded, 0 if unavailable
+; Internal: _ttf_ensure_buffers() -> rax=1 ok, 0 fail
+; Ensures 512-slot glyph cache & 384KB scratch buffer are allocated, clears cache.
 ; ============================================================================
-ttf_init:
+_ttf_ensure_buffers:
+    mov rax, [rel g_ttf_cache_ptr]
+    test rax, rax
+    jnz .clear_cache
+    mov rdi, TTF_CACHE_SLOTS * TTF_SLOT_SIZE
+    call mem_alloc_pages
+    test rax, rax
+    jz .fail
+    mov [rel g_ttf_cache_ptr], rax
+.clear_cache:
+    mov rdx, rax
+    mov ecx, TTF_CACHE_SLOTS
+.init_cache:
+    mov dword [rdx + TSLOT_CP], -1
+    add rdx, TTF_SLOT_SIZE
+    dec ecx
+    jnz .init_cache
+
+    cmp qword [rel g_ttf_scratch_ptr], 0
+    jne .ok
+    mov rdi, TTF_SCRATCH_SIZE
+    call mem_alloc_pages
+    test rax, rax
+    jz .fail
+    mov [rel g_ttf_scratch_ptr], rax
+.ok:
+    mov qword [rel g_ttf_cache_hits], 0
+    mov qword [rel g_ttf_cache_misses], 0
+    mov eax, 1
+    ret
+.fail:
+    xor eax, eax
+    ret
+
+; ============================================================================
+; ttf_load_memory(rdi=sfnt_ptr, rsi=sfnt_len) -> rax=1 if loaded, 0 on error
+; Parses an in-memory SFNT (.ttf) buffer into primary slot 0 (preserving any
+; loaded fallback fonts in slots 1..2) and clears the 512-slot glyph cache.
+; ============================================================================
+ttf_load_memory:
+    push rbx
+    lea rbx, [rel g_ttf_fonts]
+    mov rdx, rbx
+    call _ttf_parse_sfnt_into
+    test eax, eax
+    jz .fail
+    call _ttf_ensure_buffers
+    test eax, eax
+    jz .fail
+    mov rdi, rbx
+    call _ttf_bind_font
+    cmp dword [rel g_ttf_font_cnt], 1
+    jae .cnt_ok
+    mov dword [rel g_ttf_font_cnt], 1
+.cnt_ok:
+    mov dword [rel g_ttf_active], 1
+    mov eax, 1
+    pop rbx
+    ret
+.fail:
+    xor eax, eax
+    pop rbx
+    ret
+
+; ============================================================================
+; Internal: _ttf_load_file_into(rdi=path_cstr, rsi=font_ptr) -> rax=1 ok, 0 fail
+; ============================================================================
+_ttf_load_file_into:
     push rbp
     mov rbp, rsp
     push rbx
     push r12
     push r13
-    sub rsp, 152                ; stat buf (144) + align (4 pushes+ret+152=192)
+    sub rsp, 152                ; stat buf (144) + align
 
-    ; If already active, return 1
-    cmp dword [rel g_ttf_active], 0
-    jne .ret_one
-
-    mov rsi, rdi
-    test rsi, rsi
-    jnz .have_path
-    lea rsi, [rel ttf_default_path]
-.have_path:
+    mov rbx, rsi                ; font_ptr
+    mov rsi, rdi                ; path
     mov edi, AT_FDCWD
     xor edx, edx                ; O_RDONLY
     xor ecx, ecx
@@ -541,9 +852,8 @@ ttf_init:
     js .fail
     mov r12d, eax               ; fd
 
-    ; fstat(fd, stat_buf)
     mov edi, r12d
-    mov rsi, rsp                ; stat_buf[144]
+    mov rsi, rsp
     call sys_fstat
     test rax, rax
     js .fail_close
@@ -554,7 +864,6 @@ ttf_init:
     cmp r13, (32 * 1024 * 1024)
     ja .fail_close
 
-    ; mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0)
     xor edi, edi
     mov rsi, r13
     mov edx, PROT_READ
@@ -571,11 +880,8 @@ ttf_init:
 
     mov rdi, rax
     mov rsi, r13
-    call ttf_load_memory
-    jmp .epilogue
-
-.ret_one:
-    mov eax, 1
+    mov rdx, rbx
+    call _ttf_parse_sfnt_into
     jmp .epilogue
 
 .fail_close:
@@ -592,16 +898,148 @@ ttf_init:
     ret
 
 ; ============================================================================
-; Internal: _ttf_find_glyph(edi=codepoint) -> eax=glyph_id (0 if missing)
-; Binary/linear search over cmap format 4 segments.
+; ttf_init(rdi=path_cstr_or_null) -> rax=1 if loaded, 0 if unavailable
+; Loads primary TrueType font + up to 2 system fallback fonts (LiberationSans,
+; DejaVuSerif) into g_ttf_fonts[0..2].
 ; ============================================================================
-_ttf_find_glyph:
-    cmp edi, 0xFFFF
+ttf_init:
+    push rbx
+    push r12
+    cmp dword [rel g_ttf_active], 0
+    jne .ret_one
+
+    mov r12, rdi                ; optional custom primary path
+    lea rbx, [rel g_ttf_fonts]
+    mov dword [rel g_ttf_font_cnt], 0
+
+    ; Slot 0: Primary (user path if specified, else DejaVuSans.ttf)
+    mov rdi, r12
+    test rdi, rdi
+    jnz .have_p0
+    lea rdi, [rel ttf_default_path]
+.have_p0:
+    mov rsi, rbx
+    call _ttf_load_file_into
+    test eax, eax
+    jnz .p0_ok
+    ; If user explicitly passed --font <path> and it failed, fall back to embedded bitmap AA!
+    test r12, r12
+    jnz .fail
+    jmp .try_fb1_as_primary
+.p0_ok:
+    mov dword [rel g_ttf_font_cnt], 1
+    jmp .load_fb1
+
+.try_fb1_as_primary:
+    ; If primary missing, try fallback1 as slot 0
+    lea rdi, [rel ttf_fallback1_path]
+    mov rsi, rbx
+    call _ttf_load_file_into
+    test eax, eax
+    jz .fail
+    mov dword [rel g_ttf_font_cnt], 1
+    jmp .load_fb2
+
+.load_fb1:
+    ; Slot 1: LiberationSans-Regular.ttf
+    mov eax, [rel g_ttf_font_cnt]
+    imul rcx, rax, TF_STRUCT_SIZE
+    lea rsi, [rbx + rcx]
+    lea rdi, [rel ttf_fallback1_path]
+    call _ttf_load_file_into
+    test eax, eax
+    jz .load_fb2
+    inc dword [rel g_ttf_font_cnt]
+
+.load_fb2:
+    ; Slot 2: DejaVuSerif.ttf
+    mov eax, [rel g_ttf_font_cnt]
+    cmp eax, TTF_MAX_FONTS
+    jae .finalize
+    imul rcx, rax, TF_STRUCT_SIZE
+    lea rsi, [rbx + rcx]
+    lea rdi, [rel ttf_fallback2_path]
+    call _ttf_load_file_into
+    test eax, eax
+    jz .finalize
+    inc dword [rel g_ttf_font_cnt]
+
+.finalize:
+    call _ttf_ensure_buffers
+    test eax, eax
+    jz .fail
+    mov rdi, rbx
+    call _ttf_bind_font
+    mov dword [rel g_ttf_active], 1
+
+.ret_one:
+    mov eax, 1
+    pop r12
+    pop rbx
+    ret
+.fail:
+    xor eax, eax
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; Internal: _ttf_find_glyph_in_font(rdi=font_ptr, esi=codepoint) -> eax=glyph_id
+; Supports BOTH cmap format 12 (full Unicode U+0000..U+10FFFF, O(log N) binary
+; search) AND cmap format 4 (BMP U+0000..U+FFFF). Returns 0 if missing.
+; ============================================================================
+_ttf_find_glyph_in_font:
+    ; Try cmap format 12 first if available (covers full Unicode including BMP!)
+    mov r8, [rdi + TF_CMAP12_PTR]
+    test r8, r8
+    jz .try_fmt4
+    mov r9d, [rdi + TF_CMAP12_GROUPS]
+    test r9d, r9d
+    jz .try_fmt4
+
+    ; Binary search groups[0..r9d-1] at r8 + 16 (each group = 12 bytes)
+    lea r11, [r8 + 16]
+    xor ecx, ecx                ; lo = 0
+    lea edx, [r9d - 1]          ; hi = numGroups - 1
+.f12_bs:
+    cmp ecx, edx
+    jg .f12_miss
+    mov eax, ecx
+    add eax, edx
+    shr eax, 1                  ; mid
+    imul r10, rax, 12
+    mov r8d, [r11 + r10]
+    bswap r8d                   ; startCharCode
+    cmp esi, r8d
+    jb .f12_go_left
+    mov r9d, [r11 + r10 + 4]
+    bswap r9d                   ; endCharCode
+    cmp esi, r9d
+    ja .f12_go_right
+    ; Found group! glyph = startGlyphID + (cp - startCharCode)
+    mov eax, [r11 + r10 + 8]
+    bswap eax                   ; startGlyphID
+    sub esi, r8d
+    add eax, esi
+    cmp eax, [rdi + TF_NUM_GLYPHS]
+    jae .notdef
+    ret
+.f12_go_left:
+    lea edx, [eax - 1]
+    jmp .f12_bs
+.f12_go_right:
+    lea ecx, [eax + 1]
+    jmp .f12_bs
+.f12_miss:
+    ; Fall through to format 4 in case cmap12 was sparse
+
+.try_fmt4:
+    cmp esi, 0xFFFF
     ja .notdef
-    mov r8, [rel g_ttf_cmap4_ptr]
+    mov r8, [rdi + TF_CMAP4_PTR]
     test r8, r8
     jz .notdef
-    mov r9d, [rel g_ttf_cmap4_segs]
+    mov r9d, [rdi + TF_CMAP4_SEGS]
     mov r10d, r9d
     shl r10d, 1                 ; segCountX2
 
@@ -612,26 +1050,23 @@ _ttf_find_glyph:
     jae .notdef
     movzx eax, word [r11 + rcx * 2]
     rol ax, 8                   ; endCode[i]
-    cmp edi, eax
+    cmp esi, eax
     jbe .found_seg
     inc ecx
     jmp .seg_loop
 
 .found_seg:
-    ; startCode[i] is at r11 + segCountX2 + 2 + i*2
     lea rdx, [r11 + r10 + 2]
     movzx eax, word [rdx + rcx * 2]
     rol ax, 8                   ; startCode[i]
-    cmp edi, eax
+    cmp esi, eax
     jb .notdef
-    mov esi, eax                ; save startCode[i]
+    mov r9d, eax                ; save startCode[i]
 
-    ; idDelta[i] is at rdx + segCountX2 + i*2
     lea rdx, [rdx + r10]
     movzx r8d, word [rdx + rcx * 2]
-    rol r8w, 8                  ; idDelta[i] (u16, mod 65536)
+    rol r8w, 8                  ; idDelta[i]
 
-    ; idRangeOffset[i] is at rdx + segCountX2 + i*2
     lea rdx, [rdx + r10]
     lea r11, [rdx + rcx * 2]    ; &idRangeOffset[i]
     movzx eax, word [r11]
@@ -639,24 +1074,32 @@ _ttf_find_glyph:
     test eax, eax
     jnz .indirect
 
-    lea eax, [edi + r8d]
+    lea eax, [esi + r8d]
     and eax, 0xFFFF
-    cmp eax, [rel g_ttf_num_glyphs]
+    cmp eax, [rdi + TF_NUM_GLYPHS]
     jae .notdef
     ret
 
 .indirect:
-    ; glyphId ptr = &idRangeOffset[i] + ro + 2 * (cp - startCode[i])
-    mov edx, edi
-    sub edx, esi
+    mov edx, esi
+    sub edx, r9d
     lea r11, [r11 + rax]
-    movzx eax, word [r11 + rdx * 2]
+    lea rax, [r11 + rdx * 2]
+    ; Bounds-check indirect glyphIdArray read against SFNT buffer
+    mov rcx, [rdi + TF_DATA]
+    cmp rax, rcx
+    jb .notdef
+    add rcx, [rdi + TF_SIZE_BYTES]
+    lea rdx, [rax + 2]
+    cmp rdx, rcx
+    ja .notdef
+    movzx eax, word [rax]
     rol ax, 8
     test eax, eax
     jz .notdef
     add eax, r8d
     and eax, 0xFFFF
-    cmp eax, [rel g_ttf_num_glyphs]
+    cmp eax, [rdi + TF_NUM_GLYPHS]
     jae .notdef
     ret
 
@@ -669,17 +1112,28 @@ _ttf_find_glyph:
 ; ============================================================================
 _ttf_glyph_advance_px:
     mov r8, [rel g_ttf_hmtx_ptr]
+    test r8, r8
+    jz .zero
     mov ecx, [rel g_ttf_num_hmetrics]
+    test ecx, ecx
+    jz .zero
     cmp edi, ecx
     jb .idx_ok
     lea edi, [ecx - 1]
 .idx_ok:
+    mov eax, edi
+    shl rax, 2
+    add rax, 2
+    cmp rax, [rel g_ttf_hmtx_len]
+    ja .zero
     movzx eax, word [r8 + rdi * 4]
     rol ax, 8                   ; advanceWidth (font units)
     test eax, eax
     jz .zero
     imul eax, esi
     mov ecx, [rel g_ttf_units_per_em]
+    test ecx, ecx
+    jz .zero
     mov edx, ecx
     shr edx, 1
     add eax, edx                ; + unitsPerEm / 2 (round)
@@ -965,6 +1419,13 @@ _ttf_collect_glyph:
     jae .endpts_done
     movzx edx, word [r14]
     rol dx, 8
+    cmp edx, TTF_MAX_POINTS
+    jae .done
+    test ecx, ecx
+    jz .ep_ok
+    cmp edx, r15d
+    jb .done                    ; reject non-monotonic endPtsOfContours
+.ep_ok:
     mov [rbx + SCR_ENDPTS + rcx * 2], dx
     mov r15d, edx
     add r14, 2
@@ -1478,12 +1939,17 @@ _ttf_rasterize_slot:
     mov [rbp - 52], esi
     mov [rbp - 56], edx
 
-    ; Compute advance width in pixels
+    ; Compute advance width in pixels & ascent_px for baseline alignment
     mov edi, esi
     mov esi, edx
     call _ttf_glyph_advance_px
     mov r8, [rbp - 48]
     mov [r8 + TSLOT_ADV], eax
+    mov eax, [rel g_ttf_ascent]
+    imul eax, [rbp - 56]
+    cdq
+    idiv dword [rel g_ttf_units_per_em]
+    mov [r8 + TSLOT_ASCENT], eax
     mov dword [r8 + TSLOT_XOFF], 0
     mov dword [r8 + TSLOT_YOFF], 0
     mov dword [r8 + TSLOT_W], 0
@@ -1846,12 +2312,46 @@ _ttf_get_glyph_slot:
 
 .miss:
     inc qword [rel g_ttf_cache_misses]
-    mov edi, r12d
-    call _ttf_find_glyph
-    mov esi, eax                ; glyph_id
+    ; Search primary + fallback fonts (0..g_ttf_font_cnt-1) for first non-zero glyphId!
+    push r14
+    push r15
+    lea r14, [rel g_ttf_fonts]
+    mov r15d, [rel g_ttf_font_cnt]
+    xor ecx, ecx                ; font_idx = 0
+.fb_loop:
+    cmp ecx, r15d
+    jae .fb_miss
+    imul rax, rcx, TF_STRUCT_SIZE
+    lea rdi, [r14 + rax]
+    cmp dword [rdi + TF_ACTIVE], 0
+    je .fb_next
+    push rcx
+    push rdi
+    mov esi, r12d               ; codepoint
+    call _ttf_find_glyph_in_font
+    pop rdi
+    pop rcx
+    test eax, eax
+    jnz .fb_hit
+.fb_next:
+    inc ecx
+    jmp .fb_loop
+.fb_miss:
+    xor eax, eax                ; chosen glyph_id = 0 (.notdef)
+    mov rdx, r14                ; chosen font_ptr = primary slot 0
+    jmp .fb_done
+.fb_hit:
+    mov rdx, rdi                ; font_ptr that has this glyph!
+.fb_done:
+    push rax                    ; save glyph_id
+    mov rdi, rdx
+    call _ttf_bind_font
+    pop rsi                     ; glyph_id
     mov rdi, rbx                ; slot_ptr
     mov edx, r13d               ; px_size
     call _ttf_rasterize_slot
+    pop r15
+    pop r14
 
     mov [rbx + TSLOT_CP], r12d
     mov [rbx + TSLOT_PX], r13d
@@ -1883,8 +2383,8 @@ ttf_measure_char:
 
 ; ============================================================================
 ; ttf_measure_text(rdi=str, esi=len, edx=px_size) -> eax (total width in px)
-; Handles internal Latin-1 DOM bytes (0x80->U+20AC, 0x95->U+2022,
-; 0x96->U+2013, 0x97->U+2014, 0xA0..0xFF->U+00A0..U+00FF).
+; Decodes real UTF-8 codepoints (1/2/3/4-byte sequences) with graceful fallback
+; for legacy ISO-8859-1 / CP1252 single bytes.
 ; ============================================================================
 ttf_measure_text:
     xor eax, eax
@@ -1900,23 +2400,29 @@ ttf_measure_text:
     push r13
     push r14
     mov r12, rdi                ; str
-    mov r13d, esi               ; len
+    mov r13d, esi               ; rem_len
     mov edi, edx
     call _ttf_clamp_px
     mov r14d, eax               ; px_size
     xor ebx, ebx                ; total_w = 0
 
 .loop:
-    movzx edi, byte [r12]
-    call _ttf_map_byte
+    test r13d, r13d
+    jle .done
+    mov rdi, r12
+    movsxd rsi, r13d
+    call utf8_decode_next       ; eax = codepoint, edx = consumed
+    test edx, edx
+    jle .done
+    add r12, rdx
+    sub r13d, edx
     mov edi, eax
     mov esi, r14d
     call _ttf_get_glyph_slot
     add ebx, [rax + TSLOT_ADV]
-    inc r12
-    dec r13d
-    jnz .loop
+    jmp .loop
 
+.done:
     mov eax, ebx
     pop r14
     pop r13
@@ -1969,12 +2475,8 @@ ttf_draw_char:
     test r14d, r14d
     jle .done
 
-    ; ascent_px = (ascent * px_size) / unitsPerEm
-    mov eax, [rel g_ttf_ascent]
-    imul eax, r12d
-    cdq
-    idiv dword [rel g_ttf_units_per_em]
-    ; dst_y0 = draw_y + ascent_px + yoff
+    ; dst_y0 = draw_y + slot->ascent_px + yoff
+    mov eax, [rbx + TSLOT_ASCENT]
     add eax, [rbp - 56]
     add eax, [rbx + TSLOT_YOFF]
     mov [rbp - 68], eax         ; dst_y0

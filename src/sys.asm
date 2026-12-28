@@ -31,40 +31,51 @@ seccomp_bpf_insns:
     BPF_STMT BPF_RET_K, SECCOMP_RET_KILL_PROC
     ; [3] Load seccomp_data.nr (offset 0)
     BPF_STMT BPF_LD_W_ABS, 0
-    ; [4..33] 30 allowlisted Linux x86-64 syscalls -> jump to [35] ALLOW
-    BPF_JUMP BPF_JMP_JEQ_K, 30, 0, SYS_read
-    BPF_JUMP BPF_JMP_JEQ_K, 29, 0, SYS_write
-    BPF_JUMP BPF_JMP_JEQ_K, 28, 0, SYS_close
-    BPF_JUMP BPF_JMP_JEQ_K, 27, 0, SYS_stat
-    BPF_JUMP BPF_JMP_JEQ_K, 26, 0, SYS_fstat
-    BPF_JUMP BPF_JMP_JEQ_K, 25, 0, SYS_poll
-    BPF_JUMP BPF_JMP_JEQ_K, 24, 0, SYS_lseek
-    BPF_JUMP BPF_JMP_JEQ_K, 23, 0, SYS_mmap
-    BPF_JUMP BPF_JMP_JEQ_K, 22, 0, SYS_mprotect
-    BPF_JUMP BPF_JMP_JEQ_K, 21, 0, SYS_munmap
-    BPF_JUMP BPF_JMP_JEQ_K, 20, 0, SYS_sched_yield
-    BPF_JUMP BPF_JMP_JEQ_K, 19, 0, SYS_nanosleep
-    BPF_JUMP BPF_JMP_JEQ_K, 18, 0, SYS_getpid
-    BPF_JUMP BPF_JMP_JEQ_K, 17, 0, SYS_socket
-    BPF_JUMP BPF_JMP_JEQ_K, 16, 0, SYS_connect
-    BPF_JUMP BPF_JMP_JEQ_K, 15, 0, SYS_accept
-    BPF_JUMP BPF_JMP_JEQ_K, 14, 0, SYS_sendto
-    BPF_JUMP BPF_JMP_JEQ_K, 13, 0, SYS_recvfrom
-    BPF_JUMP BPF_JMP_JEQ_K, 12, 0, SYS_shutdown
-    BPF_JUMP BPF_JMP_JEQ_K, 11, 0, SYS_bind
-    BPF_JUMP BPF_JMP_JEQ_K, 10, 0, SYS_listen
-    BPF_JUMP BPF_JMP_JEQ_K, 9,  0, SYS_setsockopt
-    BPF_JUMP BPF_JMP_JEQ_K, 8,  0, SYS_clone
-    BPF_JUMP BPF_JMP_JEQ_K, 7,  0, SYS_exit
-    BPF_JUMP BPF_JMP_JEQ_K, 6,  0, SYS_fcntl
-    BPF_JUMP BPF_JMP_JEQ_K, 5,  0, SYS_futex
-    BPF_JUMP BPF_JMP_JEQ_K, 4,  0, SYS_clock_gettime
-    BPF_JUMP BPF_JMP_JEQ_K, 3,  0, SYS_exit_group
-    BPF_JUMP BPF_JMP_JEQ_K, 2,  0, SYS_openat
+    ; [4..44] 41 allowlisted Linux x86-64 syscalls -> jump to [46] ALLOW
+    BPF_JUMP BPF_JMP_JEQ_K, 41, 0, SYS_read
+    BPF_JUMP BPF_JMP_JEQ_K, 40, 0, SYS_write
+    BPF_JUMP BPF_JMP_JEQ_K, 39, 0, SYS_close
+    BPF_JUMP BPF_JMP_JEQ_K, 38, 0, SYS_stat
+    BPF_JUMP BPF_JMP_JEQ_K, 37, 0, SYS_fstat
+    BPF_JUMP BPF_JMP_JEQ_K, 36, 0, SYS_poll
+    BPF_JUMP BPF_JMP_JEQ_K, 35, 0, SYS_lseek
+    BPF_JUMP BPF_JMP_JEQ_K, 34, 0, SYS_mmap
+    BPF_JUMP BPF_JMP_JEQ_K, 33, 0, SYS_mprotect
+    BPF_JUMP BPF_JMP_JEQ_K, 32, 0, SYS_munmap
+    BPF_JUMP BPF_JMP_JEQ_K, 31, 0, SYS_ioctl
+    BPF_JUMP BPF_JMP_JEQ_K, 30, 0, SYS_pread64
+    BPF_JUMP BPF_JMP_JEQ_K, 29, 0, SYS_pwrite64
+    BPF_JUMP BPF_JMP_JEQ_K, 28, 0, SYS_sched_yield
+    BPF_JUMP BPF_JMP_JEQ_K, 27, 0, SYS_nanosleep
+    BPF_JUMP BPF_JMP_JEQ_K, 26, 0, SYS_getpid
+    BPF_JUMP BPF_JMP_JEQ_K, 25, 0, SYS_socket
+    BPF_JUMP BPF_JMP_JEQ_K, 24, 0, SYS_connect
+    BPF_JUMP BPF_JMP_JEQ_K, 23, 0, SYS_accept
+    BPF_JUMP BPF_JMP_JEQ_K, 22, 0, SYS_sendto
+    BPF_JUMP BPF_JMP_JEQ_K, 21, 0, SYS_recvfrom
+    BPF_JUMP BPF_JMP_JEQ_K, 20, 0, SYS_sendmsg
+    BPF_JUMP BPF_JMP_JEQ_K, 19, 0, SYS_recvmsg
+    BPF_JUMP BPF_JMP_JEQ_K, 18, 0, SYS_shutdown
+    BPF_JUMP BPF_JMP_JEQ_K, 17, 0, SYS_bind
+    BPF_JUMP BPF_JMP_JEQ_K, 16, 0, SYS_listen
+    BPF_JUMP BPF_JMP_JEQ_K, 15, 0, 51            ; SYS_getsockname
+    BPF_JUMP BPF_JMP_JEQ_K, 14, 0, SYS_setsockopt
+    BPF_JUMP BPF_JMP_JEQ_K, 13, 0, SYS_clone
+    BPF_JUMP BPF_JMP_JEQ_K, 12, 0, SYS_exit
+    BPF_JUMP BPF_JMP_JEQ_K, 11, 0, SYS_fcntl
+    BPF_JUMP BPF_JMP_JEQ_K, 10, 0, SYS_fsync
+    BPF_JUMP BPF_JMP_JEQ_K, 9,  0, SYS_futex
+    BPF_JUMP BPF_JMP_JEQ_K, 8,  0, SYS_getdents64
+    BPF_JUMP BPF_JMP_JEQ_K, 7,  0, SYS_clock_gettime
+    BPF_JUMP BPF_JMP_JEQ_K, 6,  0, SYS_exit_group
+    BPF_JUMP BPF_JMP_JEQ_K, 5,  0, SYS_openat
+    BPF_JUMP BPF_JMP_JEQ_K, 4,  0, SYS_mkdirat
+    BPF_JUMP BPF_JMP_JEQ_K, 3,  0, SYS_unlinkat
+    BPF_JUMP BPF_JMP_JEQ_K, 2,  0, SYS_renameat
     BPF_JUMP BPF_JMP_JEQ_K, 1,  0, SYS_getrandom
-    ; [34] Default: KILL_PROCESS (blocks execve, ptrace, fork, mount, etc.)
+    ; [45] Default: KILL_PROCESS (blocks execve, ptrace, fork, mount, etc.)
     BPF_STMT BPF_RET_K, SECCOMP_RET_KILL_PROC
-    ; [35] ALLOW
+    ; [46] ALLOW
     BPF_STMT BPF_RET_K, SECCOMP_RET_ALLOW
 SECCOMP_BPF_COUNT equ (($ - seccomp_bpf_insns) / 8)
 
@@ -85,6 +96,8 @@ global sys_stat, sys_fstat, sys_fcntl, sys_nanosleep, sys_getpid
 global sys_prctl, sys_seccomp, sys_futex, sys_sched_yield
 global sys_socketpair, sys_sendmsg, sys_recvmsg, sys_fork, sys_wait4, sys_kill
 global sys_ftruncate, sys_memfd_create, sys_unshare
+global sys_ioctl, sys_pread64, sys_pwrite64, sys_fsync, sys_getdents64
+global sys_mkdirat, sys_unlinkat, sys_renameat
 global sys_landlock_create_ruleset, sys_landlock_add_rule, sys_landlock_restrict_self
 global sys_install_seccomp_sandbox, sys_test_seccomp_violation
 global g_sys_syscall_count, g_sys_sandbox_active
@@ -355,6 +368,57 @@ sys_landlock_add_rule:
 sys_landlock_restrict_self:
     lock inc qword [rel g_sys_syscall_count]
     mov eax, SYS_landlock_restrict_self
+    syscall
+    ret
+
+sys_ioctl:
+    lock inc qword [rel g_sys_syscall_count]
+    mov eax, SYS_ioctl
+    syscall
+    ret
+
+sys_pread64:
+    lock inc qword [rel g_sys_syscall_count]
+    mov eax, SYS_pread64
+    mov r10, rcx
+    syscall
+    ret
+
+sys_pwrite64:
+    lock inc qword [rel g_sys_syscall_count]
+    mov eax, SYS_pwrite64
+    mov r10, rcx
+    syscall
+    ret
+
+sys_fsync:
+    lock inc qword [rel g_sys_syscall_count]
+    mov eax, SYS_fsync
+    syscall
+    ret
+
+sys_getdents64:
+    lock inc qword [rel g_sys_syscall_count]
+    mov eax, SYS_getdents64
+    syscall
+    ret
+
+sys_mkdirat:
+    lock inc qword [rel g_sys_syscall_count]
+    mov eax, SYS_mkdirat
+    syscall
+    ret
+
+sys_unlinkat:
+    lock inc qword [rel g_sys_syscall_count]
+    mov eax, SYS_unlinkat
+    syscall
+    ret
+
+sys_renameat:
+    lock inc qword [rel g_sys_syscall_count]
+    mov eax, SYS_renameat
+    mov r10, rcx
     syscall
     ret
 

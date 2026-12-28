@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Assemblium v0.6 — Offline-First Pure-ASM PWA</title>
+  <style>
+    body {
+      background-color: #0b0f17;
+      color: #e6edf3;
+      margin: 18px;
+      padding: 10px;
+    }
+    .header {
+      background-color: #131a26;
+      border-color: #263244;
+      border-radius: 12px;
+      padding: 16px;
+      margin-bottom: 14px;
+    }
+    .title {
+      color: #58a6ff;
+      font-weight: bold;
+    }
+    .subtitle {
+      color: #8b949e;
+    }
+    .status-banner {
+      background-color: #0e2018;
+      border-color: #238636;
+      border-radius: 10px;
+      padding: 14px;
+      margin-bottom: 14px;
+      color: #3fb950;
+      font-weight: bold;
+    }
+    .cards {
+      display: flex;
+      flex-direction: row;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    .card {
+      background-color: #131a26;
+      border-color: #263244;
+      border-radius: 10px;
+      padding: 12px;
+      flex-grow: 1;
+    }
+    .card-label {
+      color: #8b949e;
+    }
+    .card-val {
+      color: #58a6ff;
+      font-weight: bold;
+    }
+    .card-ok {
+      color: #3fb950;
+      font-weight: bold;
+    }
+    .card-gold {
+      color: #f0b429;
+      font-weight: bold;
+    }
+    .composer {
+      display: flex;
+      flex-direction: row;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .notes-panel {
+      background-color: #131a26;
+      border-color: #263244;
+      border-radius: 10px;
+      padding: 14px;
+    }
+    .note-row {
+      background-color: #0d131d;
+      border-color: #253042;
+      border-radius: 8px;
+      padding: 10px;
+      margin-bottom: 8px;
+      color: #e6edf3;
+    }
+    button {
+      background-color: #1f6feb;
+      color: #ffffff;
+      border-color: #58a6ff;
+      border-radius: 6px;
+      padding: 8px;
+    }
+    .btn-secondary {
+      background-color: #1f2a3d;
+      color: #c9d1d9;
+      border-color: #384a66;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h1 class="title">Assemblium Offline-First PWA</h1>
+    <p class="subtitle">Pure x86-64 Assembly Persistence: ServiceWorker lifecycle, CacheStorage, and IndexedDB backed by raw Linux syscalls (openat, pread64, pwrite64, fsync, renameat, getdents64).</p>
+  </div>
+
+  <div id="pwa-status" class="status-banner">ServiceWorker: INITIALIZING | CacheStorage: CHECKING | IndexedDB: 0 persisted records</div>
+
+  <div class="cards">
+    <div class="card">
+      <div class="card-label">ServiceWorker</div>
+      <div id="sw-state" class="card-ok">PENDING</div>
+    </div>
+    <div class="card">
+      <div class="card-label">CacheStorage ("v1")</div>
+      <div id="cache-state" class="card-val">PENDING</div>
+    </div>
+    <div class="card">
+      <div class="card-label">IndexedDB ("notes-db")</div>
+      <div id="idb-count" class="card-gold">0 records</div>
+    </div>
+  </div>
+
+  <div class="composer">
+    <input id="note-input" value="" placeholder="Write a persistent offline note..." />
+    <button id="btn-add-note" onclick="addUserNote()">+ Save Note</button>
+    <button id="btn-reload-notes" class="btn-secondary" onclick="refreshNotes()">Reload IndexedDB</button>
+  </div>
+
+  <div class="notes-panel">
+    <h2>Persisted Notes (IndexedDB: notes-db / notes)</h2>
+    <div id="notes-list"></div>
+  </div>
+
+  <script>
+    let swStatusText = "INACTIVE";
+    let cacheStatusText = "MISS";
+    let notesDbHandle = null;
+    let persistedNotes = [];
+
+    function unwrapIdbRequest(req) {
+      if (req == null) {
+        return Promise.resolve(null);
+      }
+      if (typeof req.then == "function") {
+        return req;
+      }
+      if (typeof req.result != "undefined" && req.result != null && req.readyState == "done") {
+        return Promise.resolve(req.result);
+      }
+      if (typeof req.onsuccess != "undefined" || typeof req.onerror != "undefined" || typeof req.readyState != "undefined") {
+        return new Promise(function(resolve, reject) {
+          req.onupgradeneeded = function(ev) {
+            let db = ev && ev.target ? ev.target.result : req.result;
+            if (db && typeof db.createObjectStore == "function") {
+              try {
+                if (!db.objectStoreNames || !db.objectStoreNames.contains("notes")) {
+                  db.createObjectStore("notes", { keyPath: "id" });
+                }
+              } catch (e) {}
+            }
+          };
+          req.onsuccess = function(ev) {
+            let res = ev && ev.target ? ev.target.result : req.result;
+            resolve(res);
+          };
+          req.onerror = function() {
+            resolve(null);
+          };
+          if (typeof req.result != "undefined" && req.result != null) {
+            resolve(req.result);
+          }
+        });
+      }
+      return Promise.resolve(req);
+    }
+
+    async function openNotesDb() {
+      if (notesDbHandle != null) {
+        return notesDbHandle;
+      }
+      if (typeof indexedDB == "undefined" || indexedDB == null) {
+        return null;
+      }
+      let openReq = indexedDB.open("notes-db", 1);
+      notesDbHandle = await unwrapIdbRequest(openReq);
+      return notesDbHandle;
+    }
+
+    async function idbPutNote(db, key, noteObj) {
+      if (db == null) {
+        return;
+      }
+      if (typeof db.transaction == "function") {
+        let tx = db.transaction("notes", "readwrite");
+        let store = tx.objectStore("notes");
+        let req = store.put(noteObj, key);
+        await unwrapIdbRequest(req);
+      } else if (typeof db.put == "function") {
+        await unwrapIdbRequest(db.put("notes", key, JSON.stringify(noteObj)));
+      }
+    }
+
+    async function idbGetAllNotes(db) {
+      if (db == null) {
+        return [];
+      }
+      let raw = null;
+      if (typeof db.transaction == "function") {
+        let tx = db.transaction("notes", "readonly");
+        let store = tx.objectStore("notes");
+        raw = await unwrapIdbRequest(store.getAll());
+      } else if (typeof db.getAll == "function") {
+        raw = await unwrapIdbRequest(db.getAll("notes"));
+      }
+      if (typeof raw == "string") {
+        try {
+          raw = JSON.parse(raw);
+        } catch (e) {
+          raw = [];
+        }
+      }
+      if (raw == null || typeof raw.length != "number") {
+        return [];
+      }
+      return raw;
+    }
+
+    function updateStatusUi() {
+      let n = persistedNotes.length;
+      let banner = "ServiceWorker: " + swStatusText +
+        " | CacheStorage: " + cacheStatusText +
+        " | IndexedDB: " + n + " persisted records";
+      let statusEl = document.getElementById("pwa-status");
+      if (statusEl != null) {
+        statusEl.textContent = banner;
+      }
+      let swEl = document.getElementById("sw-state");
+      if (swEl != null) {
+        swEl.textContent = swStatusText;
+      }
+      let cEl = document.getElementById("cache-state");
+      if (cEl != null) {
+        cEl.textContent = cacheStatusText;
+      }
+      let idbEl = document.getElementById("idb-count");
+      if (idbEl != null) {
+        idbEl.textContent = n + " persisted records";
+      }
+
+      let listEl = document.getElementById("notes-list");
+      if (listEl != null) {
+        listEl.innerHTML = "";
+        for (let i = 0; i < persistedNotes.length; i++) {
+          let item = persistedNotes[i];
+          let row = document.createElement("div");
+          row.className = "note-row";
+          if (typeof item == "string") {
+            row.textContent = item;
+          } else if (item != null && typeof item.text != "undefined") {
+            row.textContent = "[" + item.id + "] " + item.text;
+          } else {
+            row.textContent = JSON.stringify(item);
+          }
+          listEl.appendChild(row);
+        }
+      }
+    }
+
+    async function refreshNotes() {
+      let db = await openNotesDb();
+      persistedNotes = await idbGetAllNotes(db);
+      updateStatusUi();
+    }
+
+    async function addUserNote() {
+      let inp = document.getElementById("note-input");
+      let txt = inp != null ? inp.value : "";
+      if (txt == "" || txt == null) {
+        txt = "Offline note #" + (persistedNotes.length + 1);
+      }
+      let db = await openNotesDb();
+      let id = "note-" + (persistedNotes.length + 1);
+      await idbPutNote(db, id, { id: id, text: txt });
+      if (inp != null) {
+        inp.value = "";
+      }
+      await refreshNotes();
+    }
+
+    async function bootOfflinePwa() {
+      // 1. Register ServiceWorker for this origin
+      if (typeof navigator != "undefined" && navigator != null && navigator.serviceWorker != null) {
+        try {
+          await navigator.serviceWorker.register("/sw.js");
+          swStatusText = "ACTIVE";
+        } catch (e) {
+          swStatusText = "ERROR";
+        }
+      }
+
+      // 2. Open CacheStorage "v1" and ensure our app shell HTML is cached
+      let pageUrl = (typeof location != "undefined" && location != null && location.href)
+        ? location.href
+        : "/offline_pwa.html";
+
+      if (typeof caches != "undefined" && caches != null) {
+        try {
+          let cache = await caches.open("v1");
+          let existing = await cache.match(pageUrl);
+          if (existing != null && existing != "") {
+            cacheStatusText = "HIT";
+          } else {
+            let htmlShell = "";
+            if (typeof fetch == "function") {
+              try {
+                let resp = await fetch(pageUrl);
+                if (resp != null && typeof resp.text == "function") {
+                  htmlShell = await resp.text();
+                }
+              } catch (fe) {}
+            }
+            if (htmlShell == "" && document.documentElement != null && document.documentElement.outerHTML) {
+              htmlShell = "<!DOCTYPE html>" + document.documentElement.outerHTML;
+            }
+            if (htmlShell != "") {
+              try {
+                await cache.put(pageUrl, htmlShell);
+              } catch (pe) {
+                if (typeof Response != "undefined") {
+                  await cache.put(pageUrl, new Response(htmlShell, { headers: { "Content-Type": "text/html" } }));
+                }
+              }
+            }
+            let afterPut = await cache.match(pageUrl);
+            cacheStatusText = (afterPut != null && afterPut != "") ? "HIT" : "MISS";
+          }
+        } catch (ce) {
+          cacheStatusText = "MISS";
+        }
+      }
+
+      // 3. Open persistent IndexedDB "notes-db" and seed default records if empty
+      let db = await openNotesDb();
+      let existingNotes = await idbGetAllNotes(db);
+      if (existingNotes.length == 0 && db != null) {
+        await idbPutNote(db, "note-1", {
+          id: "note-1",
+          text: "Assemblium v0.6 Offline PWA: zero-libc pure x86-64 persistence"
+        });
+        await idbPutNote(db, "note-2", {
+          id: "note-2",
+          text: "Survived full process restart with HTTP server completely offline"
+        });
+        existingNotes = await idbGetAllNotes(db);
+      }
+      persistedNotes = existingNotes;
+      updateStatusUi();
+    }
+
+    bootOfflinePwa();
+  </script>
+</body>
+</html>

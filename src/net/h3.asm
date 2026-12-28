@@ -11,6 +11,7 @@ extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero
 extern str_len, str_eq_ci, str_find_substr_ci, u64_to_dec, dec_to_i64, url_parse
 extern dns_resolve
 extern inflate_gzip, inflate_zlib, inflate_raw
+extern brotli_decompress
 extern hpack_huffman_decode
 extern quic_varint_encode, quic_varint_decode
 extern quic_connect, quic_stream_send, quic_stream_recv
@@ -40,12 +41,12 @@ H3_CTRL_STREAM_LEN equ $ - h3_ctrl_stream_blob
 ; Pre-encoded QPACK static request headers (Literal Field Line With Name Reference, T=1):
 ;   user-agent (95 = 15+80):      0x5F, 0x50, len=39, "Assemblium/0.4 (Linux x86_64; Pure ASM)"
 ;   accept (29 = 15+14):          0x5F, 0x0E, len=49, "text/html,text/css,image/png,image/jpeg,*/*;q=0.8"
-;   accept-encoding (31 = 15+16): 0x5F, 0x10, len=4,  "gzip"
+;   accept-encoding (31 = 15+16): 0x5F, 0x10, len=8,  "br, gzip"
 ;   accept-language (72 = 15+57): 0x5F, 0x39, len=14, "en-US,en;q=0.9"
 h3_qpack_static_req:
     db 0x5F, 0x50, 39, "Assemblium/0.4 (Linux x86_64; Pure ASM)"
     db 0x5F, 0x0E, 49, "text/html,text/css,image/png,image/jpeg,*/*;q=0.8"
-    db 0x5F, 0x10, 4,  "gzip"
+    db 0x5F, 0x10, 8,  "br, gzip"
     db 0x5F, 0x39, 14, "en-US,en;q=0.9"
 H3_QPACK_STATIC_REQ_LEN equ $ - h3_qpack_static_req
 
@@ -55,6 +56,7 @@ h3_name_location:   db "location"
 h3_name_ctype:      db "content-type"
 h3_name_ce:         db "content-encoding"
 h3_name_setcookie:  db "set-cookie"
+h3_tok_br:          db "br"
 h3_tok_gzip:        db "gzip"
 h3_tok_deflate:     db "deflate"
 
@@ -130,7 +132,7 @@ QPACK_ST_COUNT equ (($ - qpack_st_table) / 8)
 
 section .text
 
-global h3_fetch
+global h3_fetch, qpack_decode_block
 
 ; ----------------------------------------------------------------------------
 ; Internal: qpack_encode_int(rdi=dst, esi=first_high, edx=prefix_bits, rcx=val) -> rax=new_dst
@@ -461,6 +463,16 @@ h3_apply_header:
     jmp .done
 
 .do_ce:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel h3_tok_br]
+    mov ecx, 2
+    call str_find_substr_ci
+    test rax, rax
+    js .ce_gz
+    mov dword [r14], 3
+    jmp .done
+.ce_gz:
     mov rdi, r12
     mov rsi, r13
     lea rdx, [rel h3_tok_gzip]
@@ -1140,13 +1152,39 @@ h3_fetch:
     mov rdx, [rbp - H3_RESP]
     mov [rdx + RESP_RAW_WIRE_LEN], r15
 
-    ; 7. Optional gzip / deflate decompression
+    ; 7. Optional br / gzip / deflate decompression
     mov eax, [rbp - H3_CONTENT_ENC]
     test eax, eax
     jz .finish
     test r15, r15
     jz .finish
 
+    cmp eax, 3
+    jne .dec_gz_def
+
+    ; Brotli (Content-Encoding: br)
+    mov rdi, [rbp - H3_BUF_PTR]
+    mov rsi, [rbp - H3_BODY_OUT_LEN]
+    lea rdx, [rbp - H3_VI_TMP]          ; out_ptr
+    lea rcx, [rbp - H3_DEC_LEN]         ; out_len
+    lea r8,  [rbp - H3_VI_TMP2]         ; out_cap
+    call brotli_decompress
+    test rax, rax
+    js .fail
+    mov rdi, [rbp - H3_BUF_PTR]
+    mov rsi, [rbp - H3_BUF_CAP]
+    call mem_free_pages
+    mov rax, [rbp - H3_VI_TMP]
+    mov [rbp - H3_BUF_PTR], rax
+    mov rax, [rbp - H3_VI_TMP2]
+    mov [rbp - H3_BUF_CAP], rax
+    mov rax, [rbp - H3_DEC_LEN]
+    mov [rbp - H3_BODY_OUT_LEN], rax
+    mov rdx, [rbp - H3_RESP]
+    mov dword [rdx + RESP_USED_BR], 1
+    jmp .finish
+
+.dec_gz_def:
     lea r14, [r15 * 8]
     cmp r14, 512 * 1024
     jae .dec_cap_chk

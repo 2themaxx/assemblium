@@ -7,6 +7,7 @@
 extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero
 extern str_eq_ci, str_find_substr_ci, u64_to_dec, dec_to_i64
 extern inflate_gzip, inflate_zlib, inflate_raw
+extern brotli_decompress
 extern tls_write, tls_read
 
 ; ============================================================================
@@ -198,12 +199,12 @@ h2_settings_ack:
 ; Pre-encoded static request HPACK headers (literal without indexing, raw strings):
 ;   user-agent (58):      0x0F, 0x2B, 39, "Assemblium/0.2 (Linux x86_64; Pure ASM)"
 ;   accept (19):          0x0F, 0x04, 49, "text/html,text/css,image/png,image/jpeg,*/*;q=0.8"
-;   accept-encoding (16): 0x0F, 0x01, 4,  "gzip"
+;   accept-encoding (16): 0x0F, 0x01, 8,  "br, gzip"
 ;   accept-language (17): 0x0F, 0x02, 14, "en-US,en;q=0.9"
 h2_static_req_hdrs:
     db 0x0F, 0x2B, 39, "Assemblium/0.2 (Linux x86_64; Pure ASM)"
     db 0x0F, 0x04, 49, "text/html,text/css,image/png,image/jpeg,*/*;q=0.8"
-    db 0x0F, 0x01, 4,  "gzip"
+    db 0x0F, 0x01, 8,  "br, gzip"
     db 0x0F, 0x02, 14, "en-US,en;q=0.9"
 h2_static_req_hdrs_len equ $ - h2_static_req_hdrs
 
@@ -217,6 +218,7 @@ h2_hdr_status:      db ":status"
 h2_hdr_location:    db "location"
 h2_hdr_ctype:       db "content-type"
 h2_hdr_ce:          db "content-encoding"
+h2_tok_br:          db "br"
 h2_tok_gzip:        db "gzip"
 h2_tok_deflate:     db "deflate"
 
@@ -225,7 +227,7 @@ h2_tok_deflate:     db "deflate"
 ; ============================================================================
 section .text
 
-global hpack_huffman_decode
+global hpack_huffman_decode, hpack_decode_block
 global h2_init_conn, h2_close_conn
 global h2_fetch_multi, h2_fetch_one
 
@@ -924,6 +926,16 @@ h2_apply_header:
     jz .done
     mov rdi, r15
     mov rsi, [rsp + 8]
+    lea rdx, [rel h2_tok_br]
+    mov ecx, 2
+    call str_find_substr_ci
+    test rax, rax
+    js .chk_gzip
+    mov dword [r12 + ST_ENC], 3
+    jmp .done
+.chk_gzip:
+    mov rdi, r15
+    mov rsi, [rsp + 8]
     lea rdx, [rel h2_tok_gzip]
     mov ecx, 4
     call str_find_substr_ci
@@ -1237,14 +1249,14 @@ h2_finalize_stream:
     push r13
     push r14
     push r15
-    sub rsp, 16                 ; [0]=dec_len
+    sub rsp, 32                 ; [0]=dec_len, [8]=dec_buf, [16]=dec_cap
 
     mov rbx, rdi                ; h2
     mov r12, rsi                ; req
     mov r13, rdx                ; st_ptr
     mov r14, [r12 + H2REQ_RESP_PTR]
 
-    ; Decompress if Content-Encoding was gzip (1) or deflate (2)
+    ; Decompress if Content-Encoding was br (3), gzip (1), or deflate (2)
     mov eax, [r13 + ST_ENC]
     test eax, eax
     jz .nul_term
@@ -1252,6 +1264,31 @@ h2_finalize_stream:
     test rcx, rcx
     jz .nul_term
 
+    cmp eax, 3
+    jne .dec_gz_def
+
+    ; Brotli (Content-Encoding: br)
+    mov rdi, [r14 + RESP_BODY_PTR]
+    mov rsi, [r14 + RESP_BODY_LEN]
+    lea rdx, [rsp + 8]          ; &dec_buf
+    lea rcx, [rsp + 0]          ; &dec_len
+    lea r8,  [rsp + 16]         ; &dec_cap
+    call brotli_decompress
+    test rax, rax
+    js .nul_term
+    mov rdi, [r14 + RESP_BODY_PTR]
+    mov rsi, [r14 + RESP_BODY_CAP]
+    call mem_free_pages
+    mov rax, [rsp + 8]
+    mov [r14 + RESP_BODY_PTR], rax
+    mov rax, [rsp + 16]
+    mov [r14 + RESP_BODY_CAP], rax
+    mov rax, [rsp + 0]
+    mov [r14 + RESP_BODY_LEN], rax
+    mov dword [r14 + RESP_USED_BR], 1
+    jmp .nul_term
+
+.dec_gz_def:
     ; Estimate output buffer: max(body_len * 8, 512 KB), capped at 4 MB
     lea r15, [rcx * 8]
     cmp r15, 512 * 1024
@@ -1351,7 +1388,7 @@ h2_finalize_stream:
     mov [r14 + RESP_TLS_US], eax
     mov dword [r12 + H2REQ_DONE], 1
 
-    add rsp, 16
+    add rsp, 32
     pop r15
     pop r14
     pop r13

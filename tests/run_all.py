@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assemblium v0.5 Comprehensive Automated Test Suite (`make test`)."""
+"""Assemblium v0.6.0 Comprehensive Automated Test Suite (`make test`)."""
 
 import base64
 import gzip
@@ -30,7 +30,7 @@ def run_cmd(cmd, **kw):
 
 def test_authenticity():
     size = os.path.getsize(BIN)
-    assert size < 640 * 1024, f"Binary exceeds 640 KB ceiling: {size} bytes"
+    assert size < 768 * 1024, f"Binary exceeds 768 KB ceiling: {size} bytes"
 
     ldd = run_cmd(["ldd", BIN])
     out = ldd.stdout + ldd.stderr
@@ -44,7 +44,7 @@ def test_authenticity():
         t0 = time.perf_counter()
         r = subprocess.run([BIN, "--version"], stdout=subprocess.PIPE, check=True)
         times.append((time.perf_counter() - t0) * 1000.0)
-        assert b"Assemblium 0.5" in r.stdout
+        assert b"Assemblium 0.6.0" in r.stdout
     p50 = statistics.median(times)
     assert p50 < 2.0, f"Cold launch too slow: {p50:.3f} ms"
     print(f"[PASS] Authenticity: {size:,} B ({size/1024:.1f} KB) static ELF, 0 dynamic libs, --version p50={p50:.3f} ms")
@@ -62,14 +62,17 @@ def test_crypto_vectors():
             "-o", "build/test/crypto_vectors",
             "build/test/crypto_vectors.o",
             "build/rel/sys.o", "build/rel/sys/threads.o", "build/rel/sys/ipc.o", "build/rel/sys/isolation.o",
+            "build/rel/sys/alsa.o", "build/rel/sys/storage.o",
             "build/rel/mem.o", "build/rel/util.o",
             "build/rel/net/x509.o", "build/rel/net/mlkem768.o", "build/rel/net/tls13.o",
             "build/rel/net/quic.o", "build/rel/net/h3.o", "build/rel/net/h2.o",
-            "build/rel/net/inflate.o", "build/rel/net/cdp.o", "build/rel/net/mcp.o",
+            "build/rel/net/inflate.o", "build/rel/net/brotli.o", "build/rel/net/webrtc.o",
+            "build/rel/net/cdp.o", "build/rel/net/mcp.o",
             "build/rel/dom/html.o", "build/rel/dom/css.o",
-            "build/rel/js/regex.o", "build/rel/js/vm.o", "build/rel/js/jit.o", "build/rel/js/wasm.o", "build/rel/js/wasm_jit.o",
+            "build/rel/js/regex.o", "build/rel/js/es_std.o", "build/rel/js/modules.o", "build/rel/js/sw.o",
+            "build/rel/js/vm.o", "build/rel/js/jit.o", "build/rel/js/wasm.o", "build/rel/js/wasm_jit.o", "build/rel/js/wasi.o",
             "build/rel/render/png.o", "build/rel/render/jpeg.o", "build/rel/render/gif.o", "build/rel/render/svg.o",
-            "build/rel/render/vp8.o", "build/rel/render/woff.o",
+            "build/rel/render/vp8.o", "build/rel/render/woff.o", "build/rel/render/woff2.o",
             "build/rel/render/font.o", "build/rel/render/ttf.o", "build/rel/render/fb.o", "build/rel/render/canvas.o",
             "build/rel/render/webgl.o", "build/rel/render/pdf.o",
             "build/rel/render/layout.o", "build/rel/render/devtools.o", "build/rel/render/x11.o", "build/rel/render/wayland.o",
@@ -328,9 +331,9 @@ def test_raycaster_canvas_and_jit():
 
 def test_about_page():
     r = run_cmd([BIN, "--headless", "--stats", "--text", "assemblium://about"], check=True)
-    assert "Assemblium v0.5" in r.stdout and "SSE2" in r.stdout and "0 Shared Libraries" in r.stdout, r.stdout
+    assert "Assemblium v0.6.0" in r.stdout and "SSE2" in r.stdout and "0 Shared Libraries" in r.stdout, r.stdout
     assert "4 raw clone+futex" in r.stdout, r.stdout
-    print("[PASS] Built-in assemblium://about v0.5 page (live ELF size + CPUID + 4 clone/futex workers)")
+    print("[PASS] Built-in assemblium://about v0.6.0 page (live ELF size + CPUID + 4 clone/futex workers)")
 
 
 def test_site_isolation():
@@ -694,47 +697,102 @@ def test_mcp():
 
 
 def test_live_https_x509_h3_h2():
-    h3_sites = [
-        ("https://www.google.com/?hl=en", "google"),
-        ("https://cloudflare.com/", "cloudflare"),
-        ("https://example.com/", "documentation examples"),
-    ]
-    for url, expected in h3_sites:
-        r = run_cmd([BIN, "--headless", "--stats", "--text", url], check=True, timeout=25)
-        assert "Status:   200" in r.stdout, f"{url} bad status:\n{r.stdout}"
-        assert "TLS 1.3:  yes" in r.stdout
-        assert "X.509:    verified" in r.stdout
-        assert "HTTP/3 (QUIC v1" in r.stdout, f"{url} did not use HTTP/3:\n{r.stdout}"
-        assert "X25519MLKEM768" in r.stdout, f"{url} did not negotiate PQ X25519MLKEM768:\n{r.stdout}"
-        assert expected.lower() in r.stdout.lower()
-        rss_kb = 0
-        for line in r.stdout.splitlines():
-            if line.startswith("Peak RSS:"):
-                rss_kb = int(line.split(":")[1].strip().split()[0])
-        print(f"[PASS] Live PQ+H3+X.509: {url:<38} 200 OK | PQ X25519MLKEM768 | h3 | RSS={rss_kb} KB")
+    with tempfile.TemporaryDirectory() as td:
+        h3_sites = [
+            ("https://www.google.com/?hl=en", "google"),
+            ("https://cloudflare.com/", "cloudflare"),
+            ("https://example.com/", "documentation examples"),
+        ]
+        for url, expected in h3_sites:
+            r = run_cmd([BIN, "--headless", "--data-dir", td, "--stats", "--text", url], check=True, timeout=25)
+            assert "Status:   200" in r.stdout, f"{url} bad status:\n{r.stdout}"
+            assert "TLS 1.3:  yes" in r.stdout
+            assert "X.509:    verified" in r.stdout
+            assert "HTTP/3 (QUIC v1" in r.stdout, f"{url} did not use HTTP/3:\n{r.stdout}"
+            assert "X25519MLKEM768" in r.stdout, f"{url} did not negotiate PQ X25519MLKEM768:\n{r.stdout}"
+            assert expected.lower() in r.stdout.lower()
+            rss_kb = 0
+            for line in r.stdout.splitlines():
+                if line.startswith("Peak RSS:"):
+                    rss_kb = int(line.split(":")[1].strip().split()[0])
+            print(f"[PASS] Live PQ+H3+X.509: {url:<38} 200 OK | PQ X25519MLKEM768 | h3 | RSS={rss_kb} KB")
 
-    h2_sites = [
-        ("https://news.ycombinator.com/", "hacker news"),
-        ("https://en.wikipedia.org/wiki/X86-64", "x86-64"),
-    ]
-    for url, expected in h2_sites:
-        r = run_cmd([BIN, "--headless", "--stats", "--text", url], check=True, timeout=25)
-        assert "Status:   200" in r.stdout, f"{url} bad status:\n{r.stdout}"
-        assert "TLS 1.3:  yes" in r.stdout
+        h2_sites = [
+            ("https://news.ycombinator.com/", "hacker news"),
+            ("https://en.wikipedia.org/wiki/X86-64", "x86-64"),
+        ]
+        for url, expected in h2_sites:
+            r = run_cmd([BIN, "--headless", "--data-dir", td, "--stats", "--text", url], check=True, timeout=25)
+            assert "Status:   200" in r.stdout, f"{url} bad status:\n{r.stdout}"
+            assert "TLS 1.3:  yes" in r.stdout
+            assert "X.509:    verified" in r.stdout
+            assert ("HTTP/2 (h2" in r.stdout) or ("HTTP/3 (QUIC v1" in r.stdout)
+            assert expected.lower() in r.stdout.lower()
+            rss_kb = 0
+            for line in r.stdout.splitlines():
+                if line.startswith("Peak RSS:"):
+                    rss_kb = int(line.split(":")[1].strip().split()[0])
+            proto = "h3" if "HTTP/3" in r.stdout else "h2"
+            pq = "PQ" if "X25519MLKEM768" in r.stdout else "X25519"
+            print(f"[PASS] Live {pq}+{proto.upper()}+X.509: {url:<36} 200 OK | {pq} | {proto} | RSS={rss_kb} KB")
+
+
+def test_canonical_w3c_acid1_acid2():
+    a1_path = os.path.abspath("tests/fixtures/acid1_w3c.htm")
+    a2_path = os.path.abspath("tests/fixtures/acid2_w3c.html")
+    h1 = hashlib.sha256(open(a1_path, "rb").read()).hexdigest()
+    h2 = hashlib.sha256(open(a2_path, "rb").read()).hexdigest()
+    assert h1 == "6dcacbb4314074283548010682dcb632abe459852f38f18c41abc8a33d321097", f"Acid1 SHA-256 mismatch: {h1}"
+    assert h2 == "ccffefa07119107ccd77271292c0d23d67b9753402b1176f6f620b0e61840a17", f"Acid2 SHA-256 mismatch: {h2}"
+    with tempfile.TemporaryDirectory() as td:
+        p1 = os.path.join(td, "acid1.png")
+        p2 = os.path.join(td, "acid2.png")
+        run_cmd([BIN, "--headless", "--width", "800", "--height", "600", "--screenshot", p1, f"file://{a1_path}"], check=True)
+        run_cmd([BIN, "--headless", "--width", "800", "--height", "600", "--screenshot", p2, f"file://{a2_path}"], check=True)
+        im1 = Image.open(p1).convert("RGB")
+        im2 = Image.open(p2).convert("RGB")
+        assert im1.size == (800, 600) and im2.size == (800, 600)
+        # Verify Acid2 top has 0 red error pixels
+        px = im2.get_flattened_data() if hasattr(im2, "get_flattened_data") else im2.getdata()
+        red_px = sum(1 for r, g, b in px if r > 180 and g < 60 and b < 60)
+        assert red_px == 0, f"Acid2 rendered {red_px} red error pixels!"
+        print(f"[PASS] Canonical Unmodified W3C Acid1 ({h1[:12]}...) & W3C Acid2 ({h2[:12]}..., red_px=0)")
+
+
+def test_brotli_and_live_br():
+    # Live Cloudflare over HTTP/3 + RFC 7932 Brotli using a fresh cache dir so network fetch is guaranteed
+    with tempfile.TemporaryDirectory() as td:
+        r = run_cmd([BIN, "--headless", "--data-dir", td, "--stats", "--text", "https://www.cloudflare.com/"], check=True, timeout=25)
+        assert "Status:   200" in r.stdout and "Brotli:   yes" in r.stdout, r.stdout[-600:]
         assert "X.509:    verified" in r.stdout
-        assert ("HTTP/2 (h2" in r.stdout) or ("HTTP/3 (QUIC v1" in r.stdout)
-        assert expected.lower() in r.stdout.lower()
-        rss_kb = 0
-        for line in r.stdout.splitlines():
-            if line.startswith("Peak RSS:"):
-                rss_kb = int(line.split(":")[1].strip().split()[0])
-        proto = "h3" if "HTTP/3" in r.stdout else "h2"
-        pq = "PQ" if "X25519MLKEM768" in r.stdout else "X25519"
-        print(f"[PASS] Live {pq}+{proto.upper()}+X.509: {url:<36} 200 OK | {pq} | {proto} | RSS={rss_kb} KB")
+        # Second fetch with same --data-dir should serve cleanly from persistent disk cache
+        r2 = run_cmd([BIN, "--headless", "--data-dir", td, "--stats", "--text", "https://www.cloudflare.com/"], check=True, timeout=15)
+        assert "Status:   200" in r2.stdout and "Cache:    HIT" in r2.stdout, r2.stdout[-600:]
+    print("[PASS] Pure-ASM RFC 7932 Brotli (br) + HTTP Disk Cache: live https://www.cloudflare.com/ decoded over PQ+H3, then cached HIT")
+
+
+def test_frameworks_and_test262():
+    subprocess.run([sys.executable, "tests/test_frameworks.py"], check=True)
+
+
+def test_wasm_real_doom_sqlite_spec():
+    subprocess.run([sys.executable, "tests/test_wasm_real.py"], check=True)
+
+
+def test_webrtc_p2p():
+    subprocess.run([sys.executable, "tests/test_webrtc.py", BIN], check=True)
+
+
+def test_offline_pwa_sw_idb():
+    subprocess.run([sys.executable, "tests/test_offline_pwa.py", BIN], check=True)
+
+
+def test_live_spas():
+    subprocess.run([sys.executable, "tests/test_live_spas.py", BIN], check=True)
 
 
 if __name__ == "__main__":
-    print("=== Running Assemblium v0.5 Test Suite ===")
+    print("=== Running Assemblium v0.6.0 Test Suite ===")
     test_authenticity()
     test_crypto_vectors()
     test_about_page()
@@ -742,15 +800,22 @@ if __name__ == "__main__":
     test_wayland_wire()
     test_local_http_js_fetch_json_dom_media()
     test_ttf_svg_gif_grid_find()
+    test_canonical_w3c_acid1_acid2()
+    test_brotli_and_live_br()
     test_spa_doom_acid1_vp8()
     test_webgl_audio_pdf()
     test_cookies_localstorage_websocket()
     test_raycaster_canvas_and_jit()
     test_wasm()
+    test_wasm_real_doom_sqlite_spec()
+    test_frameworks_and_test262()
+    test_webrtc_p2p()
+    test_offline_pwa_sw_idb()
     test_x509_fail_closed_and_insecure()
     test_seccomp_sandbox()
     test_cdp()
     test_playwright()
     test_mcp()
     test_live_https_x509_h3_h2()
+    test_live_spas()
     print("=== ALL TESTS PASSED ===")

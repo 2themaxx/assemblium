@@ -15,6 +15,8 @@ SRCS := \
 	src/sys/threads.asm \
 	src/sys/ipc.asm \
 	src/sys/isolation.asm \
+	src/sys/alsa.asm \
+	src/sys/storage.asm \
 	src/mem.asm \
 	src/util.asm \
 	src/net/dns.asm \
@@ -25,22 +27,29 @@ SRCS := \
 	src/net/h3.asm \
 	src/net/h2.asm \
 	src/net/inflate.asm \
+	src/net/brotli.asm \
 	src/net/http.asm \
+	src/net/webrtc.asm \
 	src/net/cdp.asm \
 	src/net/mcp.asm \
 	src/dom/html.asm \
 	src/dom/css.asm \
 	src/js/regex.asm \
+	src/js/es_std.asm \
+	src/js/modules.asm \
+	src/js/sw.asm \
 	src/js/vm.asm \
 	src/js/jit.asm \
 	src/js/wasm.asm \
 	src/js/wasm_jit.asm \
+	src/js/wasi.asm \
 	src/render/png.asm \
 	src/render/jpeg.asm \
 	src/render/gif.asm \
 	src/render/svg.asm \
 	src/render/vp8.asm \
 	src/render/woff.asm \
+	src/render/woff2.asm \
 	src/render/font.asm \
 	src/render/ttf.asm \
 	src/render/fb.asm \
@@ -57,7 +66,7 @@ SRCS := \
 OBJS     := $(patsubst src/%.asm,build/rel/%.o,$(SRCS))
 DBG_OBJS := $(patsubst src/%.asm,build/dbg/%.o,$(SRCS))
 
-.PHONY: all clean test bench verify
+.PHONY: all clean test bench verify release
 
 all: assemblium assemblium-debug
 
@@ -91,5 +100,16 @@ test: assemblium
 bench: assemblium
 	@bash scripts/bench.sh
 
+release: assemblium
+	@mkdir -p build/release/assemblium-v0.6.0-linux-x86_64
+	@cp assemblium LICENSE README.md Dockerfile build/release/assemblium-v0.6.0-linux-x86_64/
+	@tar -czf build/release/assemblium-v0.6.0-linux-x86_64.tar.gz -C build/release assemblium-v0.6.0-linux-x86_64
+	@(cd build/release && sha256sum assemblium-v0.6.0-linux-x86_64.tar.gz > SHA256SUMS)
+	@ls -lh build/release/assemblium-v0.6.0-linux-x86_64.tar.gz
+	@cat build/release/SHA256SUMS
+
 clean:
+	rm -rf build/rel build/dbg build/release assemblium assemblium-debug tests/crypto_test
+
+distclean:
 	rm -rf build assemblium assemblium-debug tests/crypto_test

@@ -265,7 +265,7 @@ section .text
 ; Public exports
 global aes128_ecb_block, aes128_gcm_encrypt, aes128_gcm_decrypt
 global quic_derive_initial_secrets
-global quic_varint_encode, quic_varint_decode
+global quic_varint_encode, quic_varint_decode, quic_parse_frames
 global quic_connect, quic_stream_send, quic_stream_recv
 global quic_is_cert_verified, quic_is_pq, quic_get_hs_us, quic_close
 
@@ -2930,8 +2930,9 @@ quic_parse_frames:
     test rax, rax
     js .done
     mov r15, [rsp]
-    lea rax, [r12 + r15]
-    cmp rax, r13
+    mov rax, r13
+    sub rax, r12
+    cmp r15, rax
     ja .done
 
     ; Insert into Initial (0) or Handshake (1) CRYPTO reassembler
@@ -2993,8 +2994,9 @@ quic_parse_frames:
     test rax, rax
     js .done
     mov rcx, [rsp]
-    lea rax, [r12 + rcx]
-    cmp rax, r13
+    mov rax, r13
+    sub rax, r12
+    cmp rcx, rax
     ja .done
 
 .st_data:

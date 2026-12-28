@@ -63,6 +63,7 @@ tname_link:       db "link", 0
 tname_canvas:     db "canvas", 0
 tname_svg:        db "svg", 0
 tname_video:      db "video", 0
+tname_object:     db "object", 0
 tname_unknown:    db "unknown", 0
 
 ; Tag aliases
@@ -94,6 +95,16 @@ s_attr_id:        db "id", 0
 s_attr_class:     db "class", 0
 s_attr_value:     db "value", 0
 s_attr_onclick:   db "onclick", 0
+s_attr_href:      db "href", 0
+s_pseudo_link:    db "link", 0
+s_pseudo_root:    db "root", 0
+s_pseudo_fchild:  db "first-child", 0
+s_data_pfx:       db "data:", 0
+s_b64_marker:     db ";base64", 0
+s_tag_dl:         db "dl", 0
+s_tag_dt:         db "dt", 0
+s_tag_dd:         db "dd", 0
+s_tag_address:    db "address", 0
 
 ; Named HTML entities
 ent_amp:          db "amp", 0
@@ -114,21 +125,37 @@ ent_lsquo:        db "lsquo", 0
 ent_rsquo:        db "rsquo", 0
 ent_ldquo:        db "ldquo", 0
 ent_rdquo:        db "rdquo", 0
+ent_rarr:         db "rarr", 0
+ent_larr:         db "larr", 0
+ent_uarr:         db "uarr", 0
+ent_darr:         db "darr", 0
+ent_trade:        db "trade", 0
+ent_euro:         db "euro", 0
 
 rep_amp:          db "&", 0
 rep_lt:           db "<", 0
 rep_gt:           db ">", 0
 rep_quot:         db '"', 0
 rep_apos:         db "'", 0
-rep_sp:           db " ", 0
-rep_mdash:        db 0x97, 0
-rep_ndash:        db 0x96, 0
-rep_copy:         db 0xA9, 0
-rep_raquo:        db 0xBB, 0
-rep_laquo:        db 0xAB, 0
-rep_bull:         db 0x95, 0
-rep_middot:       db 0xB7, 0
-rep_hellip:       db "...", 0
+rep_nbsp:         db 0xC2, 0xA0, 0
+rep_mdash:        db 0xE2, 0x80, 0x94, 0
+rep_ndash:        db 0xE2, 0x80, 0x93, 0
+rep_copy:         db 0xC2, 0xA9, 0
+rep_raquo:        db 0xC2, 0xBB, 0
+rep_laquo:        db 0xC2, 0xAB, 0
+rep_bull:         db 0xE2, 0x80, 0xA2, 0
+rep_middot:       db 0xC2, 0xB7, 0
+rep_hellip:       db 0xE2, 0x80, 0xA6, 0
+rep_lsquo:        db 0xE2, 0x80, 0x98, 0
+rep_rsquo:        db 0xE2, 0x80, 0x99, 0
+rep_ldquo:        db 0xE2, 0x80, 0x9C, 0
+rep_rdquo:        db 0xE2, 0x80, 0x9D, 0
+rep_rarr:         db 0xE2, 0x86, 0x92, 0
+rep_larr:         db 0xE2, 0x86, 0x90, 0
+rep_uarr:         db 0xE2, 0x86, 0x91, 0
+rep_darr:         db 0xE2, 0x86, 0x93, 0
+rep_trade:        db 0xE2, 0x84, 0xA2, 0
+rep_euro:         db 0xE2, 0x82, 0xAC, 0
 
 align 8
 tag_name_table:
@@ -139,7 +166,7 @@ tag_name_table:
     dq tname_code, tname_blockquote, tname_b, tname_i, tname_hr, tname_br
     dq tname_table, tname_tr, tname_th, tname_td, tname_img, tname_span
     dq tname_form, tname_input, tname_button, tname_label, tname_center, tname_link
-    dq tname_canvas, tname_svg, tname_video, tname_unknown
+    dq tname_canvas, tname_svg, tname_video, tname_object, tname_unknown
 
 tag_name_lens:
     db 0, 4, 4, 5, 5, 6
@@ -149,7 +176,7 @@ tag_name_lens:
     db 4, 10, 1, 1, 2, 2
     db 5, 2, 2, 2, 3, 4
     db 4, 5, 6, 5, 6, 4
-    db 6, 3, 5, 7
+    db 6, 3, 5, 6, 7
 
 align 8
 void_extra_ptrs:
@@ -172,33 +199,45 @@ entity_table:
     db 4, 1, 0,0,0,0,0,0
     dq ent_apos,   rep_apos
     db 4, 1, 0,0,0,0,0,0
-    dq ent_nbsp,   rep_sp
-    db 4, 1, 0,0,0,0,0,0
+    dq ent_nbsp,   rep_nbsp
+    db 4, 2, 0,0,0,0,0,0
     dq ent_mdash,  rep_mdash
-    db 5, 1, 0,0,0,0,0,0
+    db 5, 3, 0,0,0,0,0,0
     dq ent_ndash,  rep_ndash
-    db 5, 1, 0,0,0,0,0,0
+    db 5, 3, 0,0,0,0,0,0
     dq ent_copy,   rep_copy
-    db 4, 1, 0,0,0,0,0,0
+    db 4, 2, 0,0,0,0,0,0
     dq ent_raquo,  rep_raquo
-    db 5, 1, 0,0,0,0,0,0
+    db 5, 2, 0,0,0,0,0,0
     dq ent_laquo,  rep_laquo
-    db 5, 1, 0,0,0,0,0,0
+    db 5, 2, 0,0,0,0,0,0
     dq ent_bull,   rep_bull
-    db 4, 1, 0,0,0,0,0,0
+    db 4, 3, 0,0,0,0,0,0
     dq ent_middot, rep_middot
-    db 6, 1, 0,0,0,0,0,0
+    db 6, 2, 0,0,0,0,0,0
     dq ent_hellip, rep_hellip
     db 6, 3, 0,0,0,0,0,0
-    dq ent_lsquo,  rep_apos
-    db 5, 1, 0,0,0,0,0,0
-    dq ent_rsquo,  rep_apos
-    db 5, 1, 0,0,0,0,0,0
-    dq ent_ldquo,  rep_quot
-    db 5, 1, 0,0,0,0,0,0
-    dq ent_rdquo,  rep_quot
-    db 5, 1, 0,0,0,0,0,0
-%define ENTITY_COUNT 18
+    dq ent_lsquo,  rep_lsquo
+    db 5, 3, 0,0,0,0,0,0
+    dq ent_rsquo,  rep_rsquo
+    db 5, 3, 0,0,0,0,0,0
+    dq ent_ldquo,  rep_ldquo
+    db 5, 3, 0,0,0,0,0,0
+    dq ent_rdquo,  rep_rdquo
+    db 5, 3, 0,0,0,0,0,0
+    dq ent_rarr,   rep_rarr
+    db 4, 3, 0,0,0,0,0,0
+    dq ent_larr,   rep_larr
+    db 4, 3, 0,0,0,0,0,0
+    dq ent_uarr,   rep_uarr
+    db 4, 3, 0,0,0,0,0,0
+    dq ent_darr,   rep_darr
+    db 4, 3, 0,0,0,0,0,0
+    dq ent_trade,  rep_trade
+    db 5, 3, 0,0,0,0,0,0
+    dq ent_euro,   rep_euro
+    db 4, 3, 0,0,0,0,0,0
+%define ENTITY_COUNT 24
 
 ; Compact case-sensitive Latin-1 named entity tables
 l1_suf_grave:     db "grave"
@@ -242,6 +281,7 @@ global dom_get_text_content, dom_set_text_content
 global dom_set_inner_html, dom_get_outer_html
 global dom_tag_name, dom_tag_from_name
 global dom_create_node, dom_create_element, dom_append_child, dom_remove_child
+global base64_decode, data_uri_decode
 
 ; ============================================================================
 ; dom_init(rdi=doc_ptr) -> rax = 0 ok, -1 err
@@ -410,11 +450,11 @@ dom_tag_from_name:
     mov r12, rdi
     mov r13, rsi
 
-    ; Loop TAG_HTML (1) .. TAG_VIDEO (46)
+    ; Loop TAG_HTML (1) .. TAG_OBJECT (47)
     mov ebx, 1
     lea r14, [rel tag_name_table]
 .loop:
-    cmp ebx, TAG_VIDEO
+    cmp ebx, TAG_OBJECT
     ja .check_aliases
     lea rax, [rel tag_name_lens]
     movzx ecx, byte [rax + rbx]
@@ -594,12 +634,11 @@ dom_alloc_node:
 
 ; ============================================================================
 ; Internal: emit_codepoint(eax=cp, rdi=dst, rcx=out_pos, r8=out_cap) -> rcx=new_pos
-; Emits ASCII, Latin-1 Supplement (0xA1..0xFF direct), and CP1252 punctuation
-; (en-dash=0x96, em-dash=0x97, bullet=0x95, euro=0x80).
+; Encodes full Unicode codepoints (U+0000..U+10FFFF) as proper UTF-8 bytes!
 ; ============================================================================
 emit_codepoint:
-    cmp eax, 126
-    ja .unicode
+    cmp eax, 0x80
+    jae .utf8_mb
     cmp eax, 32
     jae .emit1
     cmp eax, 9
@@ -615,64 +654,79 @@ emit_codepoint:
     mov [rdi + rcx], al
     inc rcx
     ret
-.unicode:
-    cmp eax, 0xA0
-    je .sp
+.utf8_mb:
     cmp eax, 0xAD               ; soft hyphen: skip cleanly
     je .ret
-    cmp eax, 0xA1
-    jb .chk_high
-    cmp eax, 0xFF
-    jbe .emit1                  ; direct Latin-1 Supplement byte (0xA1..0xFF)
-.chk_high:
-    cmp eax, 0x2013
-    je .ndash
-    cmp eax, 0x2014
-    je .mdash
-    cmp eax, 0x2018
-    je .squote
-    cmp eax, 0x2019
-    je .squote
-    cmp eax, 0x201C
-    je .dquote
-    cmp eax, 0x201D
-    je .dquote
-    cmp eax, 0x2022
-    je .bullet
-    cmp eax, 0x2026
-    je .ellip
-    cmp eax, 0x20AC
-    je .euro
+    cmp eax, 0x7FF
+    ja .utf8_3
+    ; 2-byte UTF-8: 110xxxxx 10xxxxxx
+    lea rdx, [rcx + 2]
+    cmp rdx, r8
+    ja .ret
+    mov edx, eax
+    shr edx, 6
+    or edx, 0xC0
+    mov [rdi + rcx], dl
+    mov edx, eax
+    and edx, 0x3F
+    or edx, 0x80
+    mov [rdi + rcx + 1], dl
+    add rcx, 2
     ret
-.sp:
-    mov al, ' '
-    jmp .emit1
-.ndash:
-    mov al, 0x96
-    jmp .emit1
-.mdash:
-    mov al, 0x97
-    jmp .emit1
-.bullet:
-    mov al, 0x95
-    jmp .emit1
-.euro:
-    mov al, 0x80
-    jmp .emit1
-.squote:
-    mov al, "'"
-    jmp .emit1
-.dquote:
-    mov al, '"'
-    jmp .emit1
-.ellip:
+.utf8_3:
+    cmp eax, 0xFFFF
+    ja .utf8_4
+    ; Reject UTF-16 surrogates (0xD800..0xDFFF)
+    cmp eax, 0xD800
+    jb .u3_ok
+    cmp eax, 0xDFFF
+    jbe .ret
+.u3_ok:
+    ; 3-byte UTF-8: 1110xxxx 10xxxxxx 10xxxxxx
     lea rdx, [rcx + 3]
     cmp rdx, r8
     ja .ret
-    mov byte [rdi + rcx], '.'
-    mov byte [rdi + rcx + 1], '.'
-    mov byte [rdi + rcx + 2], '.'
+    mov edx, eax
+    shr edx, 12
+    or edx, 0xE0
+    mov [rdi + rcx], dl
+    mov edx, eax
+    shr edx, 6
+    and edx, 0x3F
+    or edx, 0x80
+    mov [rdi + rcx + 1], dl
+    mov edx, eax
+    and edx, 0x3F
+    or edx, 0x80
+    mov [rdi + rcx + 2], dl
     add rcx, 3
+    ret
+.utf8_4:
+    cmp eax, 0x10FFFF
+    ja .ret
+    ; 4-byte UTF-8: 11110xxx 10xxxxxx 10xxxxxx 10xxxxxx
+    lea rdx, [rcx + 4]
+    cmp rdx, r8
+    ja .ret
+    mov edx, eax
+    shr edx, 18
+    or edx, 0xF0
+    mov [rdi + rcx], dl
+    mov edx, eax
+    shr edx, 12
+    and edx, 0x3F
+    or edx, 0x80
+    mov [rdi + rcx + 1], dl
+    mov edx, eax
+    shr edx, 6
+    and edx, 0x3F
+    or edx, 0x80
+    mov [rdi + rcx + 2], dl
+    mov edx, eax
+    and edx, 0x3F
+    or edx, 0x80
+    mov [rdi + rcx + 3], dl
+    add rcx, 4
 .ret:
     ret
 
@@ -1072,23 +1126,27 @@ html_decode_arena:
     jmp .reload_vec
 
 .utf8:
-    ; Decode UTF-8 multi-byte sequence into codepoint eax
-    cmp al, 0xC0
-    jb .adv1                    ; stray continuation byte
-    cmp al, 0xE0
-    jb .u2
-    cmp al, 0xF0
-    jb .u3
-    cmp al, 0xF8
-    jb .u4
-    jmp .adv1
+    ; Preserve full UTF-8 multi-byte sequences (1/2/3/4-byte) + graceful ISO-8859-1 fallback!
+    cmp al, 0xC2
+    jb .iso_fallback
+    cmp al, 0xDF
+    jbe .u2
+    cmp al, 0xEF
+    jbe .u3
+    cmp al, 0xF4
+    jbe .u4
+    jmp .iso_fallback
 .u2:
     lea rdx, [r15 + 1]
     cmp rdx, r13
-    jae .adv1
+    jae .iso_fallback
+    movzx edx, byte [r12 + r15 + 1]
+    mov r9d, edx
+    and r9d, 0xC0
+    cmp r9d, 0x80
+    jne .iso_fallback
     and eax, 0x1F
     shl eax, 6
-    movzx edx, byte [r12 + r15 + 1]
     and edx, 0x3F
     or eax, edx
     add r15, 2
@@ -1098,30 +1156,94 @@ html_decode_arena:
 .u3:
     lea rdx, [r15 + 2]
     cmp rdx, r13
-    jae .adv1
+    jae .iso_fallback
+    movzx edx, byte [r12 + r15 + 1]
+    mov r9d, edx
+    and r9d, 0xC0
+    cmp r9d, 0x80
+    jne .iso_fallback
+    movzx r10d, byte [r12 + r15 + 2]
+    mov r9d, r10d
+    and r9d, 0xC0
+    cmp r9d, 0x80
+    jne .iso_fallback
     and eax, 0x0F
     shl eax, 12
-    movzx edx, byte [r12 + r15 + 1]
     and edx, 0x3F
     shl edx, 6
+    and r10d, 0x3F
     or eax, edx
-    movzx edx, byte [r12 + r15 + 2]
-    and edx, 0x3F
-    or eax, edx
+    or eax, r10d
+    cmp eax, 0x800
+    jb .iso_fallback
     add r15, 3
     mov rdi, r14
     call emit_codepoint
     jmp .reload_vec
 .u4:
-    ; 4-byte UTF-8 (emoji etc.): skip cleanly
-    lea rdx, [r15 + 4]
+    lea rdx, [r15 + 3]
     cmp rdx, r13
-    ja .u4_end
-    mov r15, rdx
+    jae .iso_fallback
+    movzx edx, byte [r12 + r15 + 1]
+    mov r9d, edx
+    and r9d, 0xC0
+    cmp r9d, 0x80
+    jne .iso_fallback
+    movzx r10d, byte [r12 + r15 + 2]
+    mov r9d, r10d
+    and r9d, 0xC0
+    cmp r9d, 0x80
+    jne .iso_fallback
+    movzx r11d, byte [r12 + r15 + 3]
+    mov r9d, r11d
+    and r9d, 0xC0
+    cmp r9d, 0x80
+    jne .iso_fallback
+    and eax, 0x07
+    shl eax, 18
+    and edx, 0x3F
+    shl edx, 12
+    and r10d, 0x3F
+    shl r10d, 6
+    and r11d, 0x3F
+    or eax, edx
+    or eax, r10d
+    or eax, r11d
+    cmp eax, 0x10000
+    jb .iso_fallback
+    cmp eax, 0x10FFFF
+    ja .iso_fallback
+    add r15, 4
+    mov rdi, r14
+    call emit_codepoint
     jmp .reload_vec
-.u4_end:
-    mov r15, r13
-    jmp .done
+
+.iso_fallback:
+    ; Legacy ISO-8859-1 / CP1252 raw byte -> convert cleanly to UTF-8!
+    movzx eax, byte [r12 + r15]
+    inc r15
+    cmp eax, 0xA0
+    jae .iso_emit
+    cmp eax, 0x80
+    je .iso_euro
+    cmp eax, 0x95
+    je .iso_bull
+    cmp eax, 0x96
+    je .iso_ndash
+    cmp eax, 0x97
+    je .iso_mdash
+    jmp .reload_vec
+.iso_euro:  mov eax, 0x20AC
+    jmp .iso_emit
+.iso_bull:  mov eax, 0x2022
+    jmp .iso_emit
+.iso_ndash: mov eax, 0x2013
+    jmp .iso_emit
+.iso_mdash: mov eax, 0x2014
+.iso_emit:
+    mov rdi, r14
+    call emit_codepoint
+    jmp .reload_vec
 
 .try_entity:
     ; Find ';' within 10 bytes after '&'
@@ -1224,10 +1346,13 @@ html_decode_arena:
     jz .lit_amp
     cmp al, 1                   ; &shy;: consume without emitting
     je .ent_done
-    cmp rcx, r8
-    jae .ent_done
-    mov [r14 + rcx], al
-    inc rcx
+    ; Map CP1252 euro 0x80 -> U+20AC, Latin-1 0xA0..0xFF -> UTF-8 via emit_codepoint
+    cmp eax, 0x80
+    jne .l1_emit
+    mov eax, 0x20AC
+.l1_emit:
+    mov rdi, r14
+    call emit_codepoint
     jmp .ent_done
 
 .num_entity:
@@ -1867,6 +1992,136 @@ html_parse_into:
     call dom_tag_from_name
     mov rbx, rax                ; tag_id
 
+    ; HTML4/HTML5 standard implicit tag auto-closing rules:
+    ; 1) Block start tags close an open <p> at top of stack
+    ; 2) <li> closes an open <li>
+    ; 3) <td>/<th> closes an open <td>/<th>; <tr> closes open <td>/<th>/<tr>
+    mov r8, [rbp - HP_SP]
+    cmp r8, 2
+    jb .after_auto_close
+    mov r9, [rbp - HP_DOC]
+    mov r9, [r9 + DOC_NODES_PTR]
+    mov eax, [rbp - HP_STACK_OFF + (r8 - 1) * 4]
+    shl rax, 7
+    mov ecx, [r9 + rax + NODE_TAG_ID]   ; top_tag_id
+
+    cmp ecx, TAG_P
+    jne .ac_chk_li
+    ; Does opening tag rbx close <p>?
+    cmp ebx, TAG_P
+    je .ac_pop1
+    cmp ebx, TAG_TABLE
+    je .ac_pop1
+    cmp ebx, TAG_DIV
+    je .ac_pop1
+    cmp ebx, TAG_BLOCKQUOTE
+    je .ac_pop1
+    cmp ebx, TAG_UL
+    je .ac_pop1
+    cmp ebx, TAG_OL
+    je .ac_pop1
+    cmp ebx, TAG_HR
+    je .ac_pop1
+    cmp ebx, TAG_PRE
+    je .ac_pop1
+    cmp ebx, TAG_FORM
+    je .ac_pop1
+    cmp ebx, TAG_SECTION
+    je .ac_pop1
+    cmp ebx, TAG_ARTICLE
+    je .ac_pop1
+    cmp ebx, TAG_MAIN
+    je .ac_pop1
+    cmp ebx, TAG_HEADER
+    je .ac_pop1
+    cmp ebx, TAG_NAV
+    je .ac_pop1
+    cmp ebx, TAG_FOOTER
+    je .ac_pop1
+    cmp ebx, TAG_CENTER
+    je .ac_pop1
+    cmp ebx, TAG_H1
+    jb .ac_p_unk
+    cmp ebx, TAG_H6
+    jbe .ac_pop1
+.ac_p_unk:
+    cmp ebx, TAG_UNKNOWN
+    jne .after_auto_close
+    ; Also close <p> on <dl>, <dt>, <dd>, <address>
+    mov rdi, [rbp - HP_TNAME_PTR]
+    mov rsi, [rbp - HP_TNAME_LEN]
+    lea rdx, [rel s_tag_dl]
+    mov ecx, 2
+    call str_eq_ci
+    test eax, eax
+    jnz .ac_pop1
+    mov rdi, [rbp - HP_TNAME_PTR]
+    mov rsi, [rbp - HP_TNAME_LEN]
+    lea rdx, [rel s_tag_dt]
+    mov ecx, 2
+    call str_eq_ci
+    test eax, eax
+    jnz .ac_pop1
+    mov rdi, [rbp - HP_TNAME_PTR]
+    mov rsi, [rbp - HP_TNAME_LEN]
+    lea rdx, [rel s_tag_dd]
+    mov ecx, 2
+    call str_eq_ci
+    test eax, eax
+    jnz .ac_pop1
+    mov rdi, [rbp - HP_TNAME_PTR]
+    mov rsi, [rbp - HP_TNAME_LEN]
+    lea rdx, [rel s_tag_address]
+    mov ecx, 7
+    call str_eq_ci
+    test eax, eax
+    jnz .ac_pop1
+    jmp .after_auto_close
+
+.ac_chk_li:
+    cmp ebx, TAG_LI
+    jne .ac_chk_cell
+    cmp ecx, TAG_LI
+    je .ac_pop1
+    jmp .after_auto_close
+
+.ac_chk_cell:
+    cmp ebx, TAG_TD
+    je .ac_is_cell
+    cmp ebx, TAG_TH
+    je .ac_is_cell
+    cmp ebx, TAG_TR
+    je .ac_is_tr
+    jmp .after_auto_close
+.ac_is_cell:
+    cmp ecx, TAG_TD
+    je .ac_pop1
+    cmp ecx, TAG_TH
+    je .ac_pop1
+    jmp .after_auto_close
+.ac_is_tr:
+    cmp ecx, TAG_TD
+    je .ac_pop_tr
+    cmp ecx, TAG_TH
+    je .ac_pop_tr
+    cmp ecx, TAG_TR
+    je .ac_pop1
+    jmp .after_auto_close
+.ac_pop_tr:
+    dec qword [rbp - HP_SP]
+    mov r8, [rbp - HP_SP]
+    cmp r8, 2
+    jb .after_auto_close
+    mov eax, [rbp - HP_STACK_OFF + (r8 - 1) * 4]
+    shl rax, 7
+    mov ecx, [r9 + rax + NODE_TAG_ID]
+    cmp ecx, TAG_TR
+    je .ac_pop1
+    jmp .after_auto_close
+.ac_pop1:
+    dec qword [rbp - HP_SP]
+
+.after_auto_close:
     ; Allocate NODE_ELEMENT under cur parent
     mov rax, [rbp - HP_SP]
     dec rax
@@ -2389,7 +2644,9 @@ class_list_contains:
 
 ; ============================================================================
 ; Internal: dom_node_matches_simple(rdi=doc, rsi=node_idx, rdx=sel_ptr, rcx=sel_len) -> eax=1/0
-; Supports *, tag, #id, .class, tag.class, tag#id, and chained .a.b
+; Supports *, tag, #id, .class, [attr], [attr=val], [attr~=val] (with quotes &
+; backslash escapes), :link, :first-child, :root, and arbitrary chaining (.a.b[c=d]).
+; Strictly rejects invalid syntax (e.g. unquoted spaces in [attr=a b], leading \., ;).
 ; ============================================================================
 dom_node_matches_simple:
     push rbx
@@ -2397,7 +2654,8 @@ dom_node_matches_simple:
     push r13
     push r14
     push r15
-    sub rsp, 24                 ; [rsp]=vp, [rsp+8]=vl, [rsp+16]=node_idx
+    sub rsp, 168                ; [rsp]=vp, [rsp+8]=vl, [rsp+16]=node_idx, [rsp+24]=op(0/1/2),
+                                ; [rsp+32]=aname_ptr, [rsp+40]=aname_len, [rsp+48..167]=val_buf[120]
     mov rbx, rdi                ; doc
     mov [rsp + 16], rsi         ; node_idx
     mov r12, rdx                ; sel_ptr
@@ -2429,13 +2687,21 @@ dom_node_matches_simple:
     jne .no
 
     xor r15, r15                ; pos = 0
-    ; Optional leading tag (if first char is not '.' and not '#')
+    ; Optional leading tag (if first char is not '.', '#', '[', ':')
     movzx eax, byte [r12]
     cmp al, '.'
     je .parts
     cmp al, '#'
     je .parts
-    ; Scan tag name until '.', '#', or end
+    cmp al, '['
+    je .parts
+    cmp al, ':'
+    je .parts
+    cmp al, ';'
+    je .no
+    cmp al, '\'
+    je .no                      ; escaped leading char (e.g. \.parser) is not a valid HTML tag
+    ; Scan tag name until '.', '#', '[', ':', or end
 .tag_scan:
     cmp r15, r13
     jae .tag_check
@@ -2444,10 +2710,17 @@ dom_node_matches_simple:
     je .tag_check
     cmp al, '#'
     je .tag_check
+    cmp al, '['
+    je .tag_check
+    cmp al, ':'
+    je .tag_check
+    cmp al, ';'
+    je .no
+    cmp al, '\'
+    je .no
     inc r15
     jmp .tag_scan
 .tag_check:
-    ; Wildcard '*' matches any element
     cmp r15, 1
     jne .tag_cmp
     cmp byte [r12], '*'
@@ -2473,6 +2746,17 @@ dom_node_matches_simple:
     jae .yes
     movzx eax, byte [r12 + r15]
     inc r15
+    cmp al, '#'
+    je .part_id_cls
+    cmp al, '.'
+    je .part_id_cls
+    cmp al, '['
+    je .part_attr
+    cmp al, ':'
+    je .part_pseudo
+    jmp .no
+
+.part_id_cls:
     mov r8, r15                 ; part_start
 .part_scan:
     cmp r15, r13
@@ -2482,6 +2766,14 @@ dom_node_matches_simple:
     je .part_end
     cmp cl, '#'
     je .part_end
+    cmp cl, '['
+    je .part_end
+    cmp cl, ':'
+    je .part_end
+    cmp cl, ';'
+    je .no
+    cmp cl, '\'
+    je .no
     inc r15
     jmp .part_scan
 .part_end:
@@ -2491,9 +2783,7 @@ dom_node_matches_simple:
     jz .no
     cmp al, '#'
     je .chk_id
-    cmp al, '.'
-    je .chk_cls
-    jmp .no
+    jmp .chk_cls
 
 .chk_id:
     push r8
@@ -2541,9 +2831,300 @@ dom_node_matches_simple:
     jz .no
     jmp .parts
 
+    ; --- Attribute selector: [attr], [attr=val], [attr~=val] ---
+.part_attr:
+    ; Skip leading ws inside '['
+.pa_ws1:
+    cmp r15, r13
+    jae .no
+    cmp byte [r12 + r15], ' '
+    ja .pa_name
+    inc r15
+    jmp .pa_ws1
+.pa_name:
+    mov r8, r15                 ; aname_start
+.pa_nscan:
+    cmp r15, r13
+    jae .no
+    movzx eax, byte [r12 + r15]
+    cmp al, ']'
+    je .pa_ndone
+    cmp al, '='
+    je .pa_ndone
+    cmp al, '~'
+    je .pa_ndone
+    cmp al, ' '
+    jbe .pa_ndone
+    inc r15
+    jmp .pa_nscan
+.pa_ndone:
+    mov r9, r15
+    sub r9, r8
+    test r9, r9
+    jz .no
+    lea rax, [r12 + r8]
+    mov [rsp + 32], rax         ; aname_ptr
+    mov [rsp + 40], r9          ; aname_len
+
+    ; Skip ws after attr name
+.pa_ws2:
+    cmp r15, r13
+    jae .no
+    cmp byte [r12 + r15], ' '
+    ja .pa_op
+    inc r15
+    jmp .pa_ws2
+.pa_op:
+    movzx eax, byte [r12 + r15]
+    cmp al, ']'
+    je .pa_exists
+    cmp al, '='
+    je .pa_eq
+    cmp al, '~'
+    jne .no
+    inc r15
+    cmp r15, r13
+    jae .no
+    cmp byte [r12 + r15], '='
+    jne .no
+    mov qword [rsp + 24], 2     ; op = ~=
+    inc r15
+    jmp .pa_val_ws
+.pa_eq:
+    mov qword [rsp + 24], 1     ; op = =
+    inc r15
+    jmp .pa_val_ws
+.pa_exists:
+    inc r15                     ; past ']'
+    mov rdi, rbx
+    mov rsi, [rsp + 16]
+    mov rdx, [rsp + 32]
+    mov rcx, [rsp + 40]
+    lea r8, [rsp]
+    lea r9, [rsp + 8]
+    call dom_get_attr
+    test eax, eax
+    jz .no
+    jmp .parts
+
+.pa_val_ws:
+    cmp r15, r13
+    jae .no
+    cmp byte [r12 + r15], ' '
+    ja .pa_val
+    inc r15
+    jmp .pa_val_ws
+.pa_val:
+    ; Decode expected value into [rsp + 48 .. rsp + 167] (r9 = out_len)
+    xor r9, r9
+    movzx eax, byte [r12 + r15]
+    cmp al, '"'
+    je .pa_quoted
+    cmp al, "'"
+    je .pa_quoted
+
+    ; Unquoted IDENT value (allows \x escape, rejects unescaped whitespace + extra token!)
+.pa_unq:
+    cmp r15, r13
+    jae .no
+    movzx eax, byte [r12 + r15]
+    cmp al, ']'
+    je .pa_val_end
+    cmp al, ' '
+    jbe .pa_unq_tail_ws
+    cmp al, '"'
+    je .no
+    cmp al, "'"
+    je .no
+    cmp al, '\'
+    jne .pa_unq_emit
+    inc r15
+    cmp r15, r13
+    jae .no
+    movzx eax, byte [r12 + r15]
+.pa_unq_emit:
+    cmp r9, 118
+    jae .pa_unq_inc
+    mov [rsp + 48 + r9], al
+    inc r9
+.pa_unq_inc:
+    inc r15
+    jmp .pa_unq
+
+.pa_unq_tail_ws:
+    ; After unquoted value, ONLY whitespace followed by ']' is valid!
+    cmp r15, r13
+    jae .no
+    movzx eax, byte [r12 + r15]
+    cmp al, ']'
+    je .pa_val_end
+    cmp al, ' '
+    ja .no                      ; e.g. [class=second two] -> INVALID!
+    inc r15
+    jmp .pa_unq_tail_ws
+
+.pa_quoted:
+    mov dl, al                  ; quote char
+    inc r15
+.pa_qloop:
+    cmp r15, r13
+    jae .no
+    movzx eax, byte [r12 + r15]
+    cmp al, dl
+    je .pa_qclose
+    cmp al, '\'
+    jne .pa_qemit
+    inc r15
+    cmp r15, r13
+    jae .no
+    movzx eax, byte [r12 + r15]
+.pa_qemit:
+    cmp r9, 118
+    jae .pa_qinc
+    mov [rsp + 48 + r9], al
+    inc r9
+.pa_qinc:
+    inc r15
+    jmp .pa_qloop
+.pa_qclose:
+    inc r15                     ; past closing quote
+.pa_qtail:
+    cmp r15, r13
+    jae .no
+    movzx eax, byte [r12 + r15]
+    cmp al, ']'
+    je .pa_val_end
+    cmp al, ' '
+    ja .no                      ; e.g. [class="one" "two"] -> INVALID!
+    inc r15
+    jmp .pa_qtail
+
+.pa_val_end:
+    inc r15                     ; past ']'
+    push r9
+    mov rdi, rbx
+    mov rsi, [rsp + 16 + 8]
+    mov rdx, [rsp + 32 + 8]
+    mov rcx, [rsp + 40 + 8]
+    lea r8, [rsp + 8]
+    lea r9, [rsp + 8 + 8]
+    call dom_get_attr
+    pop r9
+    test eax, eax
+    jz .no
+    cmp qword [rsp + 24], 2
+    je .pa_cmp_tilde
+    ; op == '=': exact match
+    mov rdi, [rsp]
+    mov rsi, [rsp + 8]
+    lea rdx, [rsp + 48]
+    mov rcx, r9
+    call str_eq
+    test eax, eax
+    jz .no
+    jmp .parts
+.pa_cmp_tilde:
+    ; op == '~=': whitespace-separated word match (empty value never matches)
+    test r9, r9
+    jz .no
+    mov rdi, [rsp]
+    mov rsi, [rsp + 8]
+    lea rdx, [rsp + 48]
+    mov rcx, r9
+    call class_list_contains
+    test eax, eax
+    jz .no
+    jmp .parts
+
+    ; --- Pseudo-class selector (:link, :root, :first-child) ---
+.part_pseudo:
+    mov r8, r15
+.pp_scan:
+    cmp r15, r13
+    jae .pp_end
+    movzx eax, byte [r12 + r15]
+    cmp al, '.'
+    je .pp_end
+    cmp al, '#'
+    je .pp_end
+    cmp al, '['
+    je .pp_end
+    cmp al, ':'
+    je .pp_end
+    inc r15
+    jmp .pp_scan
+.pp_end:
+    mov r9, r15
+    sub r9, r8
+    ; :link -> TAG_A with href
+    lea rdi, [r12 + r8]
+    mov rsi, r9
+    lea rdx, [rel s_pseudo_link]
+    mov ecx, 4
+    call str_eq_ci
+    test eax, eax
+    jnz .pp_link
+    ; :root -> TAG_HTML
+    lea rdi, [r12 + r8]
+    mov rsi, r9
+    lea rdx, [rel s_pseudo_root]
+    mov ecx, 4
+    call str_eq_ci
+    test eax, eax
+    jnz .pp_root
+    ; :first-child -> first NODE_ELEMENT child of parent
+    lea rdi, [r12 + r8]
+    mov rsi, r9
+    lea rdx, [rel s_pseudo_fchild]
+    mov ecx, 11
+    call str_eq_ci
+    test eax, eax
+    jnz .pp_fchild
+    jmp .no                     ; :hover, :visited, :focus, etc. -> no match at rest
+
+.pp_link:
+    cmp dword [r14 + NODE_TAG_ID], TAG_A
+    jne .no
+    mov rdi, rbx
+    mov rsi, [rsp + 16]
+    lea rdx, [rel s_attr_href]
+    mov ecx, 4
+    lea r8, [rsp]
+    lea r9, [rsp + 8]
+    call dom_get_attr
+    test eax, eax
+    jz .no
+    jmp .parts
+
+.pp_root:
+    cmp dword [r14 + NODE_TAG_ID], TAG_HTML
+    jne .no
+    jmp .parts
+
+.pp_fchild:
+    mov eax, [r14 + NODE_PARENT]
+    test eax, eax
+    js .no
+    mov r8, [rbx + DOC_NODES_PTR]
+    shl rax, 7
+    mov ecx, [r8 + rax + NODE_FIRST_CHILD]
+.fc_loop:
+    test ecx, ecx
+    js .no
+    movsxd rdx, ecx
+    shl rdx, 7
+    cmp dword [r8 + rdx + NODE_TYPE], NODE_ELEMENT
+    je .fc_chk
+    mov ecx, [r8 + rdx + NODE_NEXT_SIBLING]
+    jmp .fc_loop
+.fc_chk:
+    cmp ecx, [rsp + 16]
+    jne .no
+    jmp .parts
+
 .yes:
     mov eax, 1
-    add rsp, 24
+    add rsp, 168
     pop r15
     pop r14
     pop r13
@@ -2552,7 +3133,7 @@ dom_node_matches_simple:
     ret
 .no:
     xor eax, eax
-    add rsp, 24
+    add rsp, 168
     pop r15
     pop r14
     pop r13
@@ -3212,4 +3793,262 @@ dom_append_child:
     ret
 .err:
     mov rax, -1
+    ret
+
+; ============================================================================
+; Internal: _b64_val(al=ch) -> eax = 0..63, -2 for '=', -1 for skip/invalid
+; ============================================================================
+_b64_val:
+    cmp al, 'A'
+    jb .chk_dig
+    cmp al, 'Z'
+    jbe .upper
+    cmp al, 'a'
+    jb .chk_us
+    cmp al, 'z'
+    jbe .lower
+    mov eax, -1
+    ret
+.upper:
+    movzx eax, al
+    sub eax, 'A'
+    ret
+.lower:
+    movzx eax, al
+    sub eax, 'a' - 26
+    ret
+.chk_us:
+    cmp al, '_'
+    jne .inv
+    mov eax, 63
+    ret
+.chk_dig:
+    cmp al, '0'
+    jb .chk_sym
+    cmp al, '9'
+    jbe .dig
+    cmp al, '='
+    je .pad
+    mov eax, -1
+    ret
+.dig:
+    movzx eax, al
+    sub eax, '0' - 52
+    ret
+.chk_sym:
+    cmp al, '+'
+    je .v62
+    cmp al, '-'
+    je .v62
+    cmp al, '/'
+    je .v63
+.inv:
+    mov eax, -1
+    ret
+.v62:
+    mov eax, 62
+    ret
+.v63:
+    mov eax, 63
+    ret
+.pad:
+    mov eax, -2
+    ret
+
+; ============================================================================
+; base64_decode(rdi=src, rsi=src_len, rdx=dst, rcx=dst_cap) -> rax = decoded_len
+; Supports standard and URL-safe Base64, skips whitespace, safe for in-place (src==dst).
+; ============================================================================
+base64_decode:
+    push rbx
+    push r12
+    push r13
+    mov r8, rdi                 ; src
+    mov r9, rsi                 ; src_len
+    mov r10, rdx                ; dst
+    mov r11, rcx                ; dst_cap
+    xor r12, r12                ; in_pos
+    xor r13, r13                ; out_pos
+    xor ebx, ebx                ; bit_buf
+    xor ecx, ecx                ; bit_cnt
+
+.loop:
+    cmp r12, r9
+    jae .done
+    mov al, [r8 + r12]
+    inc r12
+    call _b64_val
+    cmp eax, -2
+    je .done                    ; '=' padding terminates stream
+    test eax, eax
+    js .loop                    ; skip whitespace/unknown
+    shl ebx, 6
+    or ebx, eax
+    add ecx, 6
+    cmp ecx, 8
+    jb .loop
+    sub ecx, 8
+    mov eax, ebx
+    shr eax, cl
+    cmp r13, r11
+    jae .loop
+    mov [r10 + r13], al
+    inc r13
+    jmp .loop
+
+.done:
+    mov rax, r13
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; Internal: _hex_nib(al=ch) -> eax = 0..15 or -1
+; ============================================================================
+_hex_nib:
+    cmp al, '0'
+    jb .bad
+    cmp al, '9'
+    jbe .d
+    cmp al, 'a'
+    jb .u
+    cmp al, 'f'
+    ja .bad
+    movzx eax, al
+    sub eax, 'a' - 10
+    ret
+.u:
+    cmp al, 'A'
+    jb .bad
+    cmp al, 'F'
+    ja .bad
+    movzx eax, al
+    sub eax, 'A' - 10
+    ret
+.d:
+    movzx eax, al
+    sub eax, '0'
+    ret
+.bad:
+    mov eax, -1
+    ret
+
+; ============================================================================
+; data_uri_decode(rdi=uri_ptr, rsi=uri_len, rdx=dst, rcx=dst_cap) -> rax = decoded_len (-1 err)
+; Decodes RFC 2397 data:[<mediatype>][;base64],<data> (including %XX URL-encoded
+; base64 or text payloads, such as W3C Acid2's data:image/png;base64,...%2F...
+; and data:text/css,.picture%20%7B...%7D!).
+; ============================================================================
+data_uri_decode:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12, rdi                ; uri_ptr
+    mov r13, rsi                ; uri_len
+    mov r14, rdx                ; dst
+    mov r15, rcx                ; dst_cap
+
+    cmp r13, 6
+    jb .err
+    mov rdi, r12
+    lea rsi, [rel s_data_pfx]
+    mov edx, 5
+    call str_casecmp
+    test rax, rax
+    jnz .err
+
+    ; Scan header [5..comma) to locate ','
+    mov rbx, 5
+.find_comma:
+    cmp rbx, r13
+    jae .err
+    cmp byte [r12 + rbx], ','
+    je .got_comma
+    inc rbx
+    jmp .find_comma
+
+.got_comma:
+    ; Check if header [5..rbx) ends with ";base64" (CI)
+    xor r8d, r8d                ; is_b64 = 0
+    mov rax, rbx
+    sub rax, 5
+    cmp rax, 7
+    jb .pct_decode
+    push r8
+    lea rdi, [r12 + rbx - 7]
+    lea rsi, [rel s_b64_marker]
+    mov edx, 7
+    call str_casecmp
+    pop r8
+    test rax, rax
+    jnz .pct_decode
+    mov r8d, 1                  ; is_b64 = 1
+
+.pct_decode:
+    ; Percent-decode payload [rbx+1 .. r13) into dst (r14, cap r15)
+    inc rbx
+    xor r9, r9                  ; out_len = 0
+.ploop:
+    cmp rbx, r13
+    jae .pct_done
+    movzx eax, byte [r12 + rbx]
+    cmp al, '%'
+    jne .pemit
+    lea rdx, [rbx + 2]
+    cmp rdx, r13
+    jae .pemit
+    mov al, [r12 + rbx + 1]
+    call _hex_nib
+    test eax, eax
+    js .p_lit_pct
+    mov ecx, eax
+    shl ecx, 4
+    mov al, [r12 + rbx + 2]
+    call _hex_nib
+    test eax, eax
+    js .p_lit_pct
+    or eax, ecx
+    add rbx, 3
+    jmp .pstore
+.p_lit_pct:
+    mov eax, '%'
+.pemit:
+    inc rbx
+.pstore:
+    cmp r9, r15
+    jae .ploop
+    mov [r14 + r9], al
+    inc r9
+    jmp .ploop
+
+.pct_done:
+    test r8d, r8d
+    jz .ret_pct
+    ; Base64-decode in-place (dst -> dst, guaranteed decoded_len <= r9)
+    mov rdi, r14
+    mov rsi, r9
+    mov rdx, r14
+    mov rcx, r15
+    call base64_decode
+    jmp .ret_ok
+
+.ret_pct:
+    mov rax, r9
+.ret_ok:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.err:
+    mov rax, -1
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
     ret

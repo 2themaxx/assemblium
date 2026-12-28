@@ -1,6 +1,7 @@
-; src/main.asm - Assemblium v0.5 Entry Point, Multi-Process Site Isolation,
-;                Post-Quantum X25519MLKEM768 + HTTP/3, Raw X11/Wayland,
-;                VP8 WebP/WebM, WOFF @font-face, Playwright CDP, MCP & DevTools
+; src/main.asm - Assemblium v0.6.0 Entry Point, Multi-Process Site Isolation,
+;                Post-Quantum X25519MLKEM768 + HTTP/3 + Brotli, ES2022+ JS,
+;                WASI + Full wasm32 JIT, WebRTC, ServiceWorker/IDB, Raw X11/Wayland,
+;                VP8 WebP/WebM, WOFF/WOFF2 @font-face, Raw ALSA, CDP, MCP & DevTools
 ; Pure x86-64 Linux Assembly (authored directly in NASM, zero libc)
 
 %include "syscall.inc"
@@ -30,7 +31,9 @@ extern png_decode, png_encode, jpeg_decode
 extern gif_decode, gif_tick_animations, gif_reset_animations
 extern svg_decode_xml, svg_render_dom_node
 extern webp_decode, webm_decode, webm_tick_videos, webm_reset_videos
-extern woff_load
+extern woff_load, woff2_load
+extern storage_init, sw_intercept_fetch
+extern alsa_init, wasi_set_wad_path
 extern ttf_init, ttf_is_active
 extern canvas_reset_all
 extern webgl_reset
@@ -48,7 +51,7 @@ extern mcp_serve_loop
 
 section .rodata
 str_version:
-    db "Assemblium 0.5.0 (Linux x86-64, pure NASM assembly, 0 shared libraries)", 10, 0
+    db "Assemblium 0.6.0 (Linux x86-64, pure NASM assembly, 0 shared libraries)", 10, 0
 str_usage:
     db "Usage: assemblium [OPTIONS] [URL]", 10
     db "Options:", 10
@@ -58,18 +61,20 @@ str_usage:
     db "  --markdown                    Output page as Markdown (headless)", 10
     db "  --text                        Output page as plain text (headless)", 10
     db "  --links                       Output extracted links (headless)", 10
-    db "  --stats                       Output fetch/PQ/HTTP3/Isolation/memory telemetry", 10
+    db "  --stats                       Output fetch/PQ/HTTP3/Brotli/Isolation/memory telemetry", 10
     db "  --screenshot <file.png>       Render software framebuffer to PNG", 10
     db "  --pdf <file.pdf>              Export laid-out page to PDF 1.4", 10
     db "  --audio-out <file.wav>        Export Web Audio DSP synthesis to 16-bit PCM WAV", 10
     db "  --font <file.ttf>             Load TrueType vector font (pure-ASM rasterizer)", 10
+    db "  --data-dir <dir>              Persistent HTTP cache / ServiceWorker / IndexedDB directory", 10
+    db "  --wad <file.wad>              IWAD path for WASI/DOOM demos (e.g., freedoom1.wad or DOOM1.WAD)", 10
     db "  --width <px>                  Viewport width (default 1280)", 10
     db "  --height <px>                 Viewport height (default 800)", 10
     db "  --http3                       Prefer HTTP/3 over QUIC v1 (default: auto)", 10
     db "  --no-http3                    Disable HTTP/3 QUIC v1, use HTTP/2 or HTTP/1.1", 10
     db "  --isolate                     Enable Chrome multi-process site isolation (Landlock+seccomp+memfd)", 10
     db "  --display <auto|x11|wayland>  Select raw display wire protocol backend", 10
-    db "  --sandbox                     Install strict 30-syscall seccomp-bpf filter", 10
+    db "  --sandbox                     Install strict seccomp-bpf syscall allowlist filter", 10
     db "  --insecure                    Disable X.509 cert verification (opt-in)", 10
     db "  --js-bench                    Benchmark pure-ASM JS interpreter vs x86-64 JIT", 10
     db "  --devtools                    Open GUI with F12 DevTools drawer active", 10
@@ -89,6 +94,8 @@ opt_screenshot: db "--screenshot", 0
 opt_pdf:        db "--pdf", 0
 opt_audio_out:  db "--audio-out", 0
 opt_font:       db "--font", 0
+opt_data_dir:   db "--data-dir", 0
+opt_wad:        db "--wad", 0
 opt_width:      db "--width", 0
 opt_height:     db "--height", 0
 opt_http3:      db "--http3", 0
@@ -167,6 +174,15 @@ str_sbx_no:     db "inactive (pass --sandbox to enable)", 10, 0
 str_stats_iso:  db "Isolate:  ", 0
 str_iso_yes:    db "Multi-process Site Isolation (Landlock + seccomp + memfd)", 10, 0
 str_iso_no:     db "Single-process (pass --isolate to enable)", 10, 0
+str_stats_br:   db "Brotli:   ", 0
+str_br_yes:     db "yes (RFC 7932 pure ASM)", 10, 0
+str_br_no:      db "no", 10, 0
+str_stats_cache:db "Cache:    ", 0
+str_cache_yes:  db "HIT (ServiceWorker / persistent HTTP disk cache)", 10, 0
+str_cache_no:   db "MISS (live network or file)", 10, 0
+str_stats_alsa: db "ALSA:     ", 0
+str_alsa_yes:   db "raw kernel /dev/snd/pcm ioctl active (0 libasound)", 10, 0
+str_alsa_no:    db "silent/WAV fallback (headless or device busy)", 10, 0
 str_nl:         db 10, 0
 
 attr_href:      db "href"
@@ -183,11 +199,11 @@ str_post:       db "post"
 str_https_pre:  db "https://"
 str_file_pre:   db "file://"
 str_about_url:  db "assemblium://about", 0
-str_console_wel:db "Assemblium v0.5 JS Console (SPA JS + NFA RegExp + W^X JS/WASM JIT + WebGL)", 10, 0
+str_console_wel:db "Assemblium v0.6.0 JS Console (ES2022+ JS, React 18/Preact/htmx, W^X JS/WASM+WASI JIT, WebRTC, WebGL)", 10, 0
 str_err_html_1: db "<html><body style='background:#fff;color:#1f2328;padding:32px'><h1>Connection / TLS Error</h1><p>Assemblium could not load: <b>", 0
 str_err_html_2: db "</b></p><p>Possible cause: TLS X.509 certificate verification failed (fail-closed), DNS error, or network unreachable.</p></body></html>", 0
 
-; Built-in assemblium://about v0.5 page template
+; Built-in assemblium://about v0.6.0 page template
 about_html_p1:
     db "<!DOCTYPE html><html><head><title>assemblium://about</title><style>"
     db "body{background-color:#0d1117;color:#e6edf3;margin:14px;padding:8px;}"
@@ -201,8 +217,8 @@ about_html_p1:
     db "a{color:#58a6ff;}"
     db "</style></head><body>"
     db "<div class='hero'><center>"
-    db "<h1>Assemblium v0.5</h1>"
-    db "<p class='dim'>Chrome-Class Architecture in 100% Pure x86-64 NASM Assembly &mdash; Zero C/Rust, Zero libc, Zero Shared Libraries</p>"
+    db "<h1>Assemblium v0.6.0</h1>"
+    db "<p class='dim'>100% Pure x86-64 NASM Assembly Web Browser &mdash; Zero C/Rust, Zero libc, Zero Shared Libraries</p>"
     db "<p class='ok'>Static ELF: ", 0
 about_html_p2:
     db " KB (", 0
@@ -216,30 +232,30 @@ about_html_p3b:
 about_html_p3c:
     db " raw clone+futex</p></center></div>"
     db "<div class='grid'>"
-    db "<div class='card'><h2>Security, Isolation &amp; Post-Quantum Net</h2>"
+    db "<div class='card'><h2>Security, Isolation &amp; Modern Net</h2>"
     db "<p><span class='pq'>Post-Quantum TLS 1.3:</span> FIPS 203 ML-KEM-768 + X25519 (0x11EC) over QUIC v1 / HTTP/3</p>"
-    db "<p><span class='ok'>Site Isolation:</span> Multi-process Browser/Renderer + Landlock LSM + seccomp-bpf + memfd SHM</p>"
-    db "<p><span class='ok'>X.509 &amp; HTTP/2:</span> Fail-closed ECDSA P-256/P-384 &amp; RSA + Cookies + JS WebSocket</p>"
-    db "<p><span class='ok'>Automation &amp; Display:</span> Stock Playwright CDP, MCP stdio, Raw X11 &amp; Raw Wayland</p>"
+    db "<p><span class='ok'>Brotli &amp; WebRTC:</span> RFC 7932 Brotli (br), WOFF2, STUN/ICE/DTLS/SCTP WebRTC DataChannel</p>"
+    db "<p><span class='ok'>Site Isolation &amp; Storage:</span> Landlock + seccomp-bpf + memfd SHM, ServiceWorker, HTTP Cache &amp; IndexedDB</p>"
+    db "<p><span class='ok'>Automation &amp; Display:</span> Stock Playwright CDP, MCP stdio, Raw X11, Raw Wayland &amp; Raw ALSA</p>"
     db "</div>"
-    db "<div class='card'><h2>SPA JS, Full WASM JIT &amp; Modern Media</h2>"
-    db "<p><span class='cy'>SPA JS Engine:</span> class/extends, Promise/async-await, Map/Set, TypedArrays, NFA RegExp, ShadowDOM</p>"
-    db "<p><span class='cy'>W^X x86-64 JIT:</span> Native PROT_RX compiler for JS &amp; Full wasm32 MVP (call_indirect, f32, DOOM)</p>"
-    db "<p><span class='cy'>Media &amp; Fonts:</span> TrueType (.ttf), WOFF @font-face, VP8 WebP &amp; WebM video, SVG, PNG, JPEG, GIF</p>"
-    db "<p><span class='cy'>CSS3, 3D &amp; PDF:</span> CSS Grid/Flexbox/var()/calc()/Acid1, SSE2 3D WebGL, Web Audio, PDF 1.4</p>"
+    db "<div class='card'><h2>ES2022+ JS, WASI JIT &amp; Standards</h2>"
+    db "<p><span class='cy'>ES2022+ &amp; Frameworks:</span> Runs unmodified React 18, Preact, htmx, ES Modules, Proxy, Promise &amp; live SPAs</p>"
+    db "<p><span class='cy'>Full wasm32 + WASI JIT:</span> W^X x86-64 JIT running unmodified doomgeneric + freedoom1.wad &amp; sqlite3.wasm</p>"
+    db "<p><span class='cy'>W3C Acid1/Acid2 &amp; Unicode:</span> Canonical Acid2 smiley (0 red px), Unicode BMP TrueType, WOFF2, WebP/WebM</p>"
+    db "<p><span class='cy'>Graphics &amp; Export:</span> CSS2.1/CSS3 Grid &amp; Flexbox, SSE2 3D WebGL, SVG, PNG/JPEG/GIF, PDF 1.4</p>"
     db "</div></div>"
     db "<div class='grid'>"
-    db "<div class='card'><h2>Live Post-Quantum HTTPS / HTTP/3 Sites</h2>"
+    db "<div class='card'><h2>Live Post-Quantum HTTPS / HTTP/3 / Brotli Sites</h2>"
     db "<p><a href='https://www.google.com/?hl=en'>Google Search (Live PQ X25519MLKEM768 + HTTP/3 + X.509)</a></p>"
-    db "<p><a href='https://cloudflare.com/'>Cloudflare (Live PQ X25519MLKEM768 + HTTP/3 + Redirect)</a></p>"
-    db "<p><a href='https://news.ycombinator.com/'>Hacker News (Live PQ HTTP/2 + Horizontal Table + Ctrl+F)</a></p>"
-    db "<p><a href='https://en.wikipedia.org/wiki/X86-64'>Wikipedia: x86-64 (JPEG + SVG + TrueType + F12 Network)</a></p>"
+    db "<p><a href='https://en.wikipedia.org/wiki/X86-64'>Wikipedia: x86-64 (Unicode BMP TrueType + JPEG + SVG + HTTP/2)</a></p>"
+    db "<p><a href='https://news.ycombinator.com/'>Hacker News</a> &middot; <a href='https://preactjs.com/'>PreactJS SPA</a> &middot; <a href='https://github.com/torvalds/linux'>GitHub Linux</a></p>"
+    db "<p><a href='https://cloudflare.com/'>Cloudflare (Live HTTP/3 + Brotli)</a> &middot; <a href='https://htmx.org/'>htmx.org</a></p>"
     db "</div>"
-    db "<div class='card'><h2>Built-In Pure-ASM Flagship Demos</h2>"
-    db "<p><a href='file://demo/doom.html'>Playable 60 FPS DOOM E1M1 (Full wasm32 -> x86-64 W^X JIT)</a></p>"
-    db "<p><a href='file://demo/spa_app.html'>Preact/React-Arch TodoMVC SPA (VDOM + async/await + RegExp)</a></p>"
-    db "<p><a href='file://demo/acid1.html'>W3C Acid1 CSS Test</a> &middot; <a href='file://demo/video.html'>VP8 WebM Video</a> &middot; <a href='file://demo/webgl.html'>SSE2 3D WebGL</a></p>"
-    db "<p><a href='file://demo/wasm_demo.html'>WASM Mandelbrot</a> &middot; <a href='file://demo/raycaster.html'>3D Raycaster</a> &middot; <a href='file://demo/audio.html'>Web Audio DSP</a></p>"
+    db "<div class='card'><h2>Third-Party Proofs &amp; Built-In Demos</h2>"
+    db "<p><a href='file://demo/doom_real.html'>Real Unmodified DOOM (ozkl/doomgeneric.wasm + freedoom1.wad)</a></p>"
+    db "<p><a href='file://tests/fixtures/acid2_w3c.html'>Canonical W3C Acid2</a> &middot; <a href='file://tests/fixtures/acid1_w3c.htm'>Canonical W3C Acid1</a> &middot; <a href='file://demo/webrtc.html'>WebRTC P2P</a></p>"
+    db "<p><a href='file://demo/offline_pwa.html'>Offline PWA (SW + IDB)</a> &middot; <a href='file://demo/webgl.html'>SSE2 3D WebGL</a> &middot; <a href='file://demo/video.html'>VP8 WebM</a></p>"
+    db "<p><a href='file://demo/wasm_demo.html'>WASM Mandelbrot</a> &middot; <a href='file://demo/raycaster.html'>3D Raycaster</a> &middot; <a href='file://demo/audio.html'>Web Audio</a></p>"
     db "</div></div></body></html>", 0
 
 section .bss
@@ -268,6 +284,8 @@ g_opt_shot:     resq 1
 g_opt_pdf:      resq 1
 g_opt_audio:    resq 1
 g_opt_font:     resq 1
+g_opt_data_dir: resq 1
+g_opt_wad:      resq 1
 g_opt_find:     resq 1
 g_opt_url:      resq 1
 
@@ -523,12 +541,38 @@ _start:
     lea rsi, [rel opt_font]
     call str_cmp
     test rax, rax
-    jnz .chk_find
+    jnz .chk_data_dir
     inc rbx
     cmp rbx, r12
     jae .args_done
     mov rax, [r13 + rbx*8]
     mov [rel g_opt_font], rax
+    jmp .arg_next
+
+.chk_data_dir:
+    mov rdi, r15
+    lea rsi, [rel opt_data_dir]
+    call str_cmp
+    test rax, rax
+    jnz .chk_wad
+    inc rbx
+    cmp rbx, r12
+    jae .args_done
+    mov rax, [r13 + rbx*8]
+    mov [rel g_opt_data_dir], rax
+    jmp .arg_next
+
+.chk_wad:
+    mov rdi, r15
+    lea rsi, [rel opt_wad]
+    call str_cmp
+    test rax, rax
+    jnz .chk_find
+    inc rbx
+    cmp rbx, r12
+    jae .args_done
+    mov rax, [r13 + rbx*8]
+    mov [rel g_opt_wad], rax
     jmp .arg_next
 
 .chk_find:
@@ -769,6 +813,28 @@ _start:
     mov [rel g_state + BS_PREFER_H3], edi
     call http_set_prefer_h3
 
+    ; Initialize persistent storage (HTTP disk cache / ServiceWorker / IndexedDB)
+    ; Only initialize if --data-dir was passed OR not running pure --links fast-path
+    mov rdi, [rel g_opt_data_dir]
+    mov [rel g_state + BS_DATA_DIR_PTR], rdi
+    test rdi, rdi
+    jnz .do_storage_init
+    cmp dword [rel g_opt_links], 0
+    jne .skip_storage_init
+.do_storage_init:
+    mov rdi, [rel g_opt_data_dir]
+    mov rsi, [rel g_envp]
+    call storage_init
+.skip_storage_init:
+
+    ; Pass --wad path to WASI/DOOM runtime if provided
+    mov rdi, [rel g_opt_wad]
+    mov [rel g_state + BS_WAD_PATH_PTR], rdi
+    test rdi, rdi
+    jz .no_cli_wad
+    call wasi_set_wad_path
+.no_cli_wad:
+
     ; Pre-populate Ctrl+F find query if --find was passed
     mov rsi, [rel g_opt_find]
     test rsi, rsi
@@ -818,6 +884,12 @@ _start:
     call threads_init
     call threads_get_count
     mov [rel g_state + BS_THREAD_COUNT], eax
+
+    ; Probe raw Linux kernel ALSA PCM ioctl (clean 0 fallback on headless hosts)
+    mov edi, 44100
+    mov esi, 2
+    call alsa_init
+    mov [rel g_state + BS_ALSA_ACTIVE], eax
 .skip_thr:
 
     ; Handle --test-isolation self-test (spawns 2 isolated renderers, checks Landlock, crashes Tab 0, verifies Tab 1 alive!)
@@ -1709,6 +1781,9 @@ browser_navigate_ex:
     mov rax, [rsp + 48]         ; push_history
     sub rsp, RESP_SIZE + 32
     mov [rsp + RESP_SIZE], rax
+    mov [rsp + RESP_SIZE + 8], rcx  ; method (HTTP_GET / HTTP_POST)
+    mov [rsp + RESP_SIZE + 16], r8  ; post_body
+    mov [rsp + RESP_SIZE + 24], r9  ; post_len
     mov rbx, rdi
     mov r12, rsi
     mov r13, rdx
@@ -1735,16 +1810,27 @@ browser_navigate_ex:
     test eax, eax
     jnz .serve_about
 
-    ; Fetch via HTTP/1.1, HTTP/2, or file://
+    ; Fetch via HTTP/1.1, HTTP/2, HTTP/3, or file://
     mov rdi, r12
     mov rsi, r13
-    mov edx, ecx
-    mov rcx, r8
-    mov r8, r9
+    mov edx, [rsp + RESP_SIZE + 8]
+    mov rcx, [rsp + RESP_SIZE + 16]
+    mov r8,  [rsp + RESP_SIZE + 24]
     mov r9, rsp
     call http_fetch
     test rax, rax
     jns .fetch_ok
+
+    ; Offline ServiceWorker CacheStorage fallback on GET failure!
+    cmp dword [rsp + RESP_SIZE + 8], HTTP_GET
+    jne .after_sw_fallback
+    mov rdi, r12
+    mov esi, r13d
+    mov rdx, rsp
+    call sw_intercept_fetch
+    test eax, eax
+    jnz .fetch_ok
+.after_sw_fallback:
 
     cmp dword [rbx + BS_HEADLESS], 0
     jne .fetch_fail
@@ -1806,6 +1892,8 @@ browser_navigate_ex:
     mov dword [rbx + BS_USED_H3], 0
     mov dword [rbx + BS_USED_PQ], 0
     mov dword [rbx + BS_CERT_VERIFIED], 0
+    mov dword [rbx + BS_USED_BR], 0
+    mov dword [rbx + BS_FROM_CACHE], 0
     mov qword [rbx + BS_LOAD_US], 10
     cmp qword [rsp + RESP_SIZE], 0
     je .about_no_hist
@@ -1872,6 +1960,10 @@ browser_navigate_ex:
     mov [rbx + BS_USED_PQ], eax
     mov eax, [rsp + RESP_CERT_VERIFIED]
     mov [rbx + BS_CERT_VERIFIED], eax
+    mov eax, [rsp + RESP_USED_BR]
+    mov [rbx + BS_USED_BR], eax
+    mov eax, [rsp + RESP_FROM_CACHE]
+    mov [rbx + BS_FROM_CACHE], eax
     mov rax, [rsp + RESP_ELAPSED_US]
     mov [rbx + BS_LOAD_US], rax
 
@@ -1994,7 +2086,15 @@ browser_navigate_ex:
     jne .wf_free
     mov rdi, [rsp + URL_MAX_LEN + RESP_BODY_PTR]
     mov rsi, [rsp + URL_MAX_LEN + RESP_BODY_LEN]
+    cmp rsi, 4
+    jb .wf_try_woff1
+    cmp dword [rdi], 0x32464F77 ; 'wOF2'
+    jne .wf_try_woff1
+    call woff2_load
+    jmp .wf_chk_res
+.wf_try_woff1:
     call woff_load
+.wf_chk_res:
     test rax, rax
     jz .wf_free
     mov dword [rbx + BS_TTF_ACTIVE], 1
@@ -3967,6 +4067,39 @@ print_stats_stdout:
     jne .p_iso
     lea rsi, [rel str_iso_no]
 .p_iso:
+    call print_cstr
+
+    mov edi, STDOUT_FD
+    lea rsi, [rel str_stats_br]
+    call print_cstr
+    mov edi, STDOUT_FD
+    lea rsi, [rel str_br_yes]
+    cmp dword [rbx + BS_USED_BR], 0
+    jne .p_br
+    lea rsi, [rel str_br_no]
+.p_br:
+    call print_cstr
+
+    mov edi, STDOUT_FD
+    lea rsi, [rel str_stats_cache]
+    call print_cstr
+    mov edi, STDOUT_FD
+    lea rsi, [rel str_cache_yes]
+    cmp dword [rbx + BS_FROM_CACHE], 0
+    jne .p_cache
+    lea rsi, [rel str_cache_no]
+.p_cache:
+    call print_cstr
+
+    mov edi, STDOUT_FD
+    lea rsi, [rel str_stats_alsa]
+    call print_cstr
+    mov edi, STDOUT_FD
+    lea rsi, [rel str_alsa_yes]
+    cmp dword [rbx + BS_ALSA_ACTIVE], 0
+    jne .p_alsa
+    lea rsi, [rel str_alsa_no]
+.p_alsa:
     call print_cstr
 
     pop rbx

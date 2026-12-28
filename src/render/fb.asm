@@ -6,6 +6,7 @@
 extern mem_alloc_pages, mem_free_pages, font_get_glyph
 extern font_prop_advance, font_prop_glyph, font_measure_text
 extern ttf_is_active, ttf_draw_char, ttf_measure_char, ttf_measure_text
+extern utf8_decode_next
 
 section .text
 
@@ -13,7 +14,7 @@ global fb_init, fb_resize, fb_free, fb_clear
 global fb_fill_rect, fb_fill_rect_clipped, fb_draw_rect_outline
 global fb_fill_rounded_rect, fb_fill_rounded_rect_r, fb_draw_hline
 global fb_draw_char, fb_draw_text, fb_draw_text_bold, fb_draw_text_scaled, fb_draw_text_mono
-global fb_measure_text, fb_measure_text_scaled, fb_blit_image_scaled
+global fb_measure_text, fb_measure_text_scaled, fb_blit_image_scaled, fb_blit_image_tiled
 
 ; ----------------------------------------------------------------------------
 ; fb_init(rdi=fb_ptr, rsi=width, rdx=height) -> rax (0 ok, -1 err)
@@ -626,7 +627,30 @@ fb_measure_text:
     call ttf_measure_text
     test r13d, LFLAG_BOLD
     jz .done
-    add rax, r12                ; +1px per char for faux-bold overstrike
+    ; Count UTF-8 codepoints (add +1px faux-bold advance per codepoint, not per byte)
+    push rax
+    mov rdi, rbx
+    mov rsi, r12
+    xor ecx, ecx
+.bold_cnt:
+    test rsi, rsi
+    jle .bold_done
+    push rcx
+    push rdi
+    push rsi
+    call utf8_decode_next
+    pop rsi
+    pop rdi
+    pop rcx
+    test edx, edx
+    jle .bold_done
+    add rdi, rdx
+    sub rsi, rdx
+    inc ecx
+    jmp .bold_cnt
+.bold_done:
+    pop rax
+    add rax, rcx
 .done:
     pop r13
     pop r12
@@ -680,9 +704,13 @@ fb_draw_char:
     test eax, eax
     jz .bitmap_char
 
-    ; TrueType proportional glyph path
-    movzx edi, byte [rsp + 16]
+    ; TrueType proportional glyph path (accepts full 32-bit Unicode codepoints!)
+    mov eax, [rsp + 16]
+    cmp eax, 0xFF
+    ja .ttf_cp_ready
+    mov edi, eax
     call _fb_byte_to_cp
+.ttf_cp_ready:
     mov r12d, eax               ; codepoint
     mov r13d, 15                ; px_size
     test dword [rsp + 12], LFLAG_SCALE2
@@ -1153,23 +1181,28 @@ fb_draw_text:
     test eax, eax
     jz .ch_loop
 
-    ; TrueType fast text loop
+    ; TrueType fast text loop with real UTF-8 decoding
 .ttf_loop:
     test r15, r15
-    jz .after_chars
+    jle .after_chars
     cmp r12d, [rbx + FB_WIDTH]
     jge .ttf_measure_tail
+    mov rdi, r14
+    mov rsi, r15
+    call utf8_decode_next       ; eax = codepoint, edx = bytes_consumed
+    test edx, edx
+    jle .after_chars
+    add r14, rdx
+    sub r15, rdx
     mov rdi, rbx
     mov esi, r12d
     mov edx, r13d
-    movzx ecx, byte [r14]
+    mov ecx, eax                ; full Unicode codepoint
     mov r8d, [rsp + 4]
     mov r9d, [rsp + 8]
     call fb_draw_char
     add r12d, eax
     add ebp, eax
-    inc r14
-    dec r15
     jmp .ttf_loop
 
 .ttf_measure_tail:
@@ -1182,13 +1215,42 @@ fb_draw_text:
 
 .ch_loop:
     test r15, r15
-    jz .after_chars
+    jle .after_chars
 
     ; If cur_x is past right edge of fb, fast-measure remaining tail & stop drawing
     cmp r12d, [rbx + FB_WIDTH]
     jge .measure_tail
 
-    movzx edi, byte [r14]
+    mov rdi, r14
+    mov rsi, r15
+    call utf8_decode_next       ; eax = cp, edx = consumed
+    test edx, edx
+    jle .after_chars
+    add r14, rdx
+    sub r15, rdx
+    ; Map BMP codepoint to internal bitmap byte for 8x16/12x16 fallback
+    cmp eax, 0xFF
+    jbe .bm_ch_ok
+    cmp eax, 0x2013
+    je .bm_ndash
+    cmp eax, 0x2014
+    je .bm_mdash
+    cmp eax, 0x2022
+    je .bm_bull
+    cmp eax, 0x20AC
+    je .bm_euro
+    mov eax, '?'
+    jmp .bm_ch_ok
+.bm_ndash: mov eax, 0x96
+    jmp .bm_ch_ok
+.bm_mdash: mov eax, 0x97
+    jmp .bm_ch_ok
+.bm_bull: mov eax, 0x95
+    jmp .bm_ch_ok
+.bm_euro: mov eax, 0x80
+.bm_ch_ok:
+    mov [rsp + 12], eax         ; save mapped byte
+    mov edi, eax
     mov esi, [rsp + 8]
     call font_prop_advance
     mov [rsp + 16], eax         ; char_adv
@@ -1201,7 +1263,7 @@ fb_draw_text:
     mov rdi, rbx
     mov esi, r12d
     mov edx, r13d
-    movzx ecx, byte [r14]
+    mov ecx, [rsp + 12]
     mov r8d, [rsp + 4]
     mov r9d, [rsp + 8]
     call fb_draw_char
@@ -1210,8 +1272,6 @@ fb_draw_text:
     mov eax, [rsp + 16]
     add r12d, eax
     add ebp, eax
-    inc r14
-    dec r15
     jmp .ch_loop
 
 .measure_tail:
@@ -1480,6 +1540,256 @@ fb_blit_image_scaled:
     pop r13
     pop r12
     pop rbx
+.ret_now:
+    ret
+
+; ----------------------------------------------------------------------------
+; fb_blit_image_tiled(rdi=fb_ptr, rsi=dst_x, rdx=dst_y, rcx=dst_w, r8=dst_h,
+;                     r9=src_pixels, [rsp+8]=src_w, [rsp+16]=src_h,
+;                     [rsp+24]=origin_x, [rsp+32]=origin_y, [rsp+40]=flags,
+;                     [rsp+48]=clip_y0, [rsp+56]=clip_y1)
+; Tiles (or draws no-repeat if flags&1) src_pixels over [dst_x..dst_x+dst_w) x
+; [dst_y..dst_y+dst_h) aligned to (origin_x, origin_y), clipped to [clip_y0..clip_y1).
+; Proper alpha blending (skip a==0, direct store a==255).
+; ----------------------------------------------------------------------------
+fb_blit_image_tiled:
+    cmp qword [rdi + FB_PIXELS], 0
+    je .ret_now
+    test r9, r9
+    jz .ret_now
+    test ecx, ecx
+    jle .ret_now
+    test r8d, r8d
+    jle .ret_now
+    mov r10d, [rsp + 8]         ; src_w
+    mov r11d, [rsp + 16]        ; src_h
+    test r10d, r10d
+    jle .ret_now
+    test r11d, r11d
+    jle .ret_now
+
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 64
+
+    ; Args relative to rbp:
+    ; [rbp+16] = src_w, [rbp+24] = src_h, [rbp+32] = origin_x, [rbp+40] = origin_y
+    ; [rbp+48] = flags (bit0 = no_repeat), [rbp+56] = clip_y0, [rbp+64] = clip_y1
+    ; Locals:
+    ; [rsp+0]  = fb_ptr
+    ; [rsp+8]  = src_pixels
+    ; [rsp+16] = x0 (clipped)
+    ; [rsp+20] = x1 (clipped)
+    ; [rsp+24] = y0 (clipped)
+    ; [rsp+28] = y1 (clipped)
+    ; [rsp+32] = src_w
+    ; [rsp+36] = src_h
+    ; [rsp+40] = origin_x
+    ; [rsp+44] = origin_y
+    ; [rsp+48] = flags
+    mov [rsp + 0], rdi
+    mov [rsp + 8], r9
+    mov [rsp + 32], r10d
+    mov [rsp + 36], r11d
+    mov eax, [rbp + 32]
+    mov [rsp + 40], eax
+    mov eax, [rbp + 40]
+    mov [rsp + 44], eax
+    mov eax, [rbp + 48]
+    mov [rsp + 48], eax
+
+    ; Clip X to [0..FB_WIDTH]
+    lea eax, [esi + ecx]        ; x1
+    test esi, esi
+    jns .tx0_ok
+    xor esi, esi
+.tx0_ok:
+    cmp eax, [rdi + FB_WIDTH]
+    jle .tx1_ok
+    mov eax, [rdi + FB_WIDTH]
+.tx1_ok:
+    cmp esi, eax
+    jge .tdone
+    mov [rsp + 16], esi
+    mov [rsp + 20], eax
+
+    ; Clip Y to [max(0, clip_y0) .. min(FB_HEIGHT, clip_y1)]
+    mov r10d, [rbp + 56]
+    test r10d, r10d
+    jns .tc0_ok
+    xor r10d, r10d
+.tc0_ok:
+    mov r11d, [rbp + 64]
+    cmp r11d, [rdi + FB_HEIGHT]
+    jle .tc1_ok
+    mov r11d, [rdi + FB_HEIGHT]
+.tc1_ok:
+    lea eax, [edx + r8d]        ; y1
+    cmp edx, r10d
+    jge .ty0_ok
+    mov edx, r10d
+.ty0_ok:
+    cmp eax, r11d
+    jle .ty1_ok
+    mov eax, r11d
+.ty1_ok:
+    cmp edx, eax
+    jge .tdone
+    mov [rsp + 24], edx
+    mov [rsp + 28], eax
+
+    ; Loop py from y0 to y1 - 1
+    mov r12d, [rsp + 24]        ; py
+.ty_loop:
+    cmp r12d, [rsp + 28]
+    jge .tdone
+
+    ; sy = py - origin_y
+    mov eax, r12d
+    sub eax, [rsp + 44]
+    test dword [rsp + 48], 1    ; no_repeat?
+    jz .ty_mod
+    test eax, eax
+    js .tnext_y
+    cmp eax, [rsp + 36]
+    jge .tnext_y
+    jmp .ty_got_sy
+.ty_mod:
+    cdq
+    idiv dword [rsp + 36]       ; edx = sy % src_h (may be negative)
+    test edx, edx
+    jns .ty_mod_ok
+    add edx, [rsp + 36]
+.ty_mod_ok:
+    mov eax, edx
+.ty_got_sy:
+    ; src_row = src_pixels + sy * src_w * 4
+    mov ecx, [rsp + 32]
+    imul rax, rcx
+    shl rax, 2
+    add rax, [rsp + 8]
+    mov r14, rax
+
+    ; dst_row = fb_pixels + py * stride
+    mov rbx, [rsp + 0]
+    movsxd rdx, dword [rbx + FB_STRIDE]
+    movsxd r13, r12d
+    imul r13, rdx
+    add r13, [rbx + FB_PIXELS]
+
+    mov r15d, [rsp + 16]        ; px
+.tx_loop:
+    cmp r15d, [rsp + 20]
+    jge .tnext_y
+
+    mov eax, r15d
+    sub eax, [rsp + 40]
+    test dword [rsp + 48], 1    ; no_repeat?
+    jz .tx_mod
+    test eax, eax
+    js .tnext_x
+    cmp eax, [rsp + 32]
+    jge .tnext_x
+    jmp .tx_got_sx
+.tx_mod:
+    cdq
+    idiv dword [rsp + 32]
+    test edx, edx
+    jns .tx_mod_ok
+    add edx, [rsp + 32]
+.tx_mod_ok:
+    mov eax, edx
+.tx_got_sx:
+    mov esi, [r14 + rax * 4]
+    mov ecx, esi
+    shr ecx, 24
+    test ecx, ecx
+    jz .tnext_x
+    cmp ecx, 255
+    je .topaque
+
+    ; Alpha blend onto [r13 + r15 * 4]
+    mov ebx, 255
+    sub ebx, ecx
+    movsxd rdx, r15d
+    mov edi, [r13 + rdx * 4]
+
+    mov eax, esi
+    and eax, 0xFF
+    imul eax, ecx
+    mov r8d, edi
+    and r8d, 0xFF
+    imul r8d, ebx
+    add eax, r8d
+    add eax, 127
+    mov r8d, eax
+    shr r8d, 8
+    lea eax, [eax + r8d + 1]
+    shr eax, 8
+    mov r9d, eax
+
+    mov eax, esi
+    shr eax, 8
+    and eax, 0xFF
+    imul eax, ecx
+    mov r8d, edi
+    shr r8d, 8
+    and r8d, 0xFF
+    imul r8d, ebx
+    add eax, r8d
+    add eax, 127
+    mov r8d, eax
+    shr r8d, 8
+    lea eax, [eax + r8d + 1]
+    shr eax, 8
+    shl eax, 8
+    or r9d, eax
+
+    mov eax, esi
+    shr eax, 16
+    and eax, 0xFF
+    imul eax, ecx
+    mov r8d, edi
+    shr r8d, 16
+    and r8d, 0xFF
+    imul r8d, ebx
+    add eax, r8d
+    add eax, 127
+    mov r8d, eax
+    shr r8d, 8
+    lea eax, [eax + r8d + 1]
+    shr eax, 8
+    shl eax, 16
+    or r9d, eax
+    or r9d, 0xFF000000
+    mov [r13 + rdx * 4], r9d
+    jmp .tnext_x
+
+.topaque:
+    movsxd rdx, r15d
+    mov [r13 + rdx * 4], esi
+
+.tnext_x:
+    inc r15d
+    jmp .tx_loop
+
+.tnext_y:
+    inc r12d
+    jmp .ty_loop
+
+.tdone:
+    add rsp, 64
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
 .ret_now:
     ret
 

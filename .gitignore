@@ -6,3 +6,5 @@ __pycache__/
 *.pyc
 /tmp/
 tests/tmp_*
+*.wad
+*.WAD

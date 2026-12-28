@@ -286,7 +286,7 @@ def test_wasm_asm_runtime() -> None:
 
     with tempfile.TemporaryDirectory(prefix="assemblium_wasm_test_") as tmp:
         objs = []
-        for rel in ("src/sys.asm", "src/sys/threads.asm", "src/mem.asm", "src/util.asm", "src/js/wasm.asm", "src/js/wasm_jit.asm"):
+        for rel in ("src/sys.asm", "src/sys/threads.asm", "src/sys/alsa.asm", "src/mem.asm", "src/util.asm", "src/js/wasi.asm", "src/js/wasm.asm", "src/js/wasm_jit.asm"):
             src = os.path.join(REPO_ROOT, rel)
             obj = os.path.join(tmp, os.path.basename(rel).replace(".asm", ".o"))
             subprocess.run(

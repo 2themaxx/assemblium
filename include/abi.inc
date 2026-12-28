@@ -79,6 +79,8 @@
 %define RESP_RAW_WIRE_LEN       1296    ; qword: compressed bytes on wire
 %define RESP_USED_H3            1304    ; dword: 1 if HTTP/3 (QUIC v1 over UDP)
 %define RESP_USED_PQ            1308    ; dword: 1 if Post-Quantum X25519MLKEM768
+%define RESP_USED_BR            1312    ; dword: 1 if Content-Encoding: br (Brotli)
+%define RESP_FROM_CACHE         1316    ; dword: 1 if served from disk cache / ServiceWorker
 %define RESP_SIZE               1344
 
 ; ============================================================================
@@ -188,7 +190,8 @@
 %define TAG_CANVAS              44
 %define TAG_SVG                 45
 %define TAG_VIDEO               46
-%define TAG_UNKNOWN             47
+%define TAG_OBJECT              47
+%define TAG_UNKNOWN             48
 
 ; CSS Display & Alignment
 %define DISPLAY_NONE            0
@@ -197,6 +200,9 @@
 %define DISPLAY_INLINE_BLOCK    3
 %define DISPLAY_FLEX            4
 %define DISPLAY_GRID            5
+%define DISPLAY_TABLE           6
+%define DISPLAY_TABLE_ROW       7
+%define DISPLAY_TABLE_CELL      8
 
 ; CSS Flexbox Constants
 %define FLEX_DIR_ROW            0
@@ -234,6 +240,9 @@
 %define NFLAG_FLOAT_LEFT        0x00010000
 %define NFLAG_FLOAT_RIGHT       0x00020000
 %define NFLAG_CLEAR_BOTH        0x00040000
+%define NFLAG_POS_ABS           0x00080000
+%define NFLAG_POS_REL           0x00100000
+%define NFLAG_OVERFLOW_HIDDEN   0x00200000
 %define NODE_GRID_COLS_OFF      (NODE_FLAGS + 1)
 %define NODE_OPACITY_OFF        (NODE_FLAGS + 3)
 
@@ -601,6 +610,12 @@
 %define BS_LANDLOCK_ACTIVE      3988    ; dword (1 if Landlock LSM active)
 %define BS_DISPLAY_BACKEND      3992    ; dword (0=X11, 1=Wayland)
 %define BS_MEMFD_BYTES          4000    ; qword (zero-copy memfd shared framebuffer bytes)
+; Phase 6 (v0.6.0) Extensions (4008..4095)
+%define BS_USED_BR              4008    ; dword (1 if last load used Brotli br)
+%define BS_FROM_CACHE           4012    ; dword (1 if served from disk cache / SW)
+%define BS_ALSA_ACTIVE          4016    ; dword (1 if raw Linux ALSA PCM active)
+%define BS_DATA_DIR_PTR         4024    ; qword (--data-dir path)
+%define BS_WAD_PATH_PTR         4032    ; qword (--wad path for DOOM1.WAD / freedoom1.wad)
 %define BS_SIZE                 4096
 
 ; Per-Tab Snapshot Struct (stored in main.asm, 1536 bytes per tab)

@@ -9,10 +9,12 @@ extern sys_openat, sys_close, sys_fstat, sys_read, sys_read_full, sys_write_all
 extern sys_socket, sys_connect, sys_setsockopt, sys_now_us
 extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero
 extern url_parse, url_resolve
-extern str_casecmp, str_eq_ci, str_find_substr, str_find_substr_ci
+extern str_len, str_casecmp, str_eq_ci, str_find_substr, str_find_substr_ci
 extern u64_to_dec, dec_to_i64, hex_to_u64
 extern dns_resolve
 extern inflate_gzip, inflate_zlib, inflate_raw
+extern brotli_decompress
+extern storage_cache_lookup, storage_cache_store, storage_cache_revalidate
 extern tls_connect, tls_write, tls_read, tls_close
 extern h2_init_conn, h2_close_conn, h2_fetch_multi
 extern h3_fetch, g_tls_insecure
@@ -26,7 +28,7 @@ str_std_hdrs:
     db 13, 10
     db "User-Agent: Assemblium/0.1 (Linux x86_64; Pure ASM)", 13, 10
     db "Accept: text/html,image/png,*/*;q=0.8", 13, 10
-    db "Accept-Encoding: gzip", 13, 10
+    db "Accept-Encoding: br, gzip", 13, 10
     db "Accept-Language: en-US,en;q=0.9", 13, 10
     db "Connection: keep-alive", 13, 10
 str_std_hdrs_len equ $ - str_std_hdrs
@@ -46,13 +48,19 @@ hdr_te:         db "Transfer-Encoding"
 hdr_ce:         db "Content-Encoding"
 hdr_conn:       db "Connection"
 hdr_set_cookie: db "Set-Cookie"
+hdr_etag:       db "ETag"
+hdr_cc:         db "Cache-Control"
 str_cookie_hdr: db "Cookie: "
+str_inm_hdr:    db "If-None-Match: "
 str_loopback:   db "127.0.0.1"
 str_localhost:  db "localhost"
 tok_domain_eq:  db "domain="
 tok_chunked:    db "chunked"
+tok_br:         db "br"
 tok_gzip:       db "gzip"
 tok_deflate:    db "deflate"
+tok_nostore:    db "no-store"
+tok_maxage:     db "max-age="
 tok_close:      db "close"
 tok_keepalive:  db "keep-alive"
 
@@ -825,7 +833,16 @@ chunked_is_complete:
 %define H_CUR_URL       2896    ; 1024 bytes (URL_MAX_LEN)
 %define H_NEXT_URL      3920    ; 1024 bytes (URL_MAX_LEN)
 %define H_REQ_BUF       5968    ; 2048 bytes (also used for stat_buf in file://)
-%define H_FRAME         5928    ; 40 + 5928 = 5968 (divisible by 16)
+%define H_BR_PTR        5976    ; qword: brotli output ptr
+%define H_BR_CAP        5984    ; qword: brotli output cap
+%define H_USED_BR       5988    ; dword: 1 if Content-Encoding: br
+%define H_CACHE_STALE   5992    ; dword: 1 if stale cache entry with ETag
+%define H_CACHE_MAXAGE  5996    ; dword: Cache-Control max-age (-1 if no-store)
+%define H_CACHE_ETAG_LEN 6000   ; dword
+%define H_RESP_ETAG_LEN 6004    ; dword
+%define H_CACHE_ETAG    6272    ; 256 bytes: stale ETag for If-None-Match
+%define H_RESP_ETAG     6528    ; 256 bytes: response ETag for cache store
+%define H_FRAME         6488    ; 40 + 6488 = 6528 (divisible by 16)
 
 http_fetch:
     push rbp
@@ -1033,7 +1050,44 @@ http_fetch:
 ; ----------------------------------------------------------------------------
 .handle_net:
     mov dword [rbp - H_FLAGS], 0
+    mov dword [rbp - H_USED_BR], 0
+    mov dword [rbp - H_CACHE_STALE], 0
+    mov dword [rbp - H_CACHE_MAXAGE], 300
+    mov dword [rbp - H_CACHE_ETAG_LEN], 0
+    mov dword [rbp - H_RESP_ETAG_LEN], 0
+    mov byte [rbp - H_CACHE_ETAG], 0
+    mov byte [rbp - H_RESP_ETAG], 0
 
+    ; Check persistent disk cache for GET requests when storage is enabled
+    cmp qword [rbp - H_METHOD], HTTP_GET
+    jne .chk_h3_pref
+    lea rdi, [rbp - H_CUR_URL]
+    mov esi, [rbp - H_CUR_URL_LEN]
+    mov rdx, [rbp - H_RESP]
+    lea rcx, [rbp - H_CACHE_ETAG]
+    mov r8d, 256
+    call storage_cache_lookup
+    cmp eax, 1
+    jne .chk_cache_stale
+    ; Fresh cache hit! Finalize elapsed time and return immediately.
+    mov r15, [rbp - H_RESP]
+    call sys_now_us
+    sub rax, [rbp - H_START_US]
+    mov [r15 + RESP_ELAPSED_US], rax
+    xor eax, eax
+    jmp .ret
+.chk_cache_stale:
+    cmp eax, 2
+    jne .chk_h3_pref
+    mov dword [rbp - H_CACHE_STALE], 1
+    lea rdi, [rbp - H_CACHE_ETAG]
+    call str_len
+    mov [rbp - H_CACHE_ETAG_LEN], eax
+    ; If we have a stale ETag to revalidate via If-None-Match, use HTTP/1.1 path directly
+    test eax, eax
+    jnz .connect_try
+
+.chk_h3_pref:
     ; Auto-prefer HTTP/3 (QUIC v1) when SCHEME_HTTPS && port==443 && g_prefer_h3 != 0
     ; (skip loopback 127.0.0.1 / localhost unless g_prefer_h3 >= 2)
     cmp dword [rbx + URL_SCHEME], SCHEME_HTTPS
@@ -1113,6 +1167,19 @@ http_fetch:
     call sys_now_us
     sub rax, [rbp - H_START_US]
     mov [r15 + RESP_ELAPSED_US], rax
+    ; Store cacheable 200 GET responses in disk cache (no-op if storage disabled)
+    cmp qword [rbp - H_METHOD], HTTP_GET
+    jne .h3_ret_ok
+    cmp dword [r15 + RESP_STATUS], 200
+    jne .h3_ret_ok
+    lea rdi, [rbp - H_CUR_URL]
+    mov esi, [rbp - H_CUR_URL_LEN]
+    mov rdx, [r15 + RESP_BODY_PTR]
+    mov rcx, [r15 + RESP_BODY_LEN]
+    xor r8d, r8d
+    mov r9d, 300
+    call storage_cache_store
+.h3_ret_ok:
     xor eax, eax
     jmp .ret
 
@@ -1254,7 +1321,9 @@ http_fetch:
     mov eax, [rbp - H_TLS + TLS_HS_US]
     mov [rbp - H_TLS_US], eax
 
-    ; Check ALPN: if h2 (1), initialize HTTP/2 in g_ka_* and dispatch!
+    ; Check ALPN: if h2 (1) and not revalidating a stale cache ETag, initialize HTTP/2
+    cmp dword [rbp - H_CACHE_ETAG_LEN], 0
+    jne .build_req
     cmp dword [rbp - H_TLS + TLS_ALPN_PROTO], 1
     jne .build_req
 
@@ -1403,6 +1472,19 @@ http_fetch:
     call sys_now_us
     sub rax, [rbp - H_START_US]
     mov [r15 + RESP_ELAPSED_US], rax
+    ; Store cacheable 200 GET responses in disk cache (no-op if storage disabled)
+    cmp qword [rbp - H_METHOD], HTTP_GET
+    jne .h2_ret_ok
+    cmp dword [r15 + RESP_STATUS], 200
+    jne .h2_ret_ok
+    lea rdi, [rbp - H_CUR_URL]
+    mov esi, [rbp - H_CUR_URL_LEN]
+    mov rdx, [r15 + RESP_BODY_PTR]
+    mov rcx, [r15 + RESP_BODY_LEN]
+    xor r8d, r8d
+    mov r9d, 300
+    call storage_cache_store
+.h2_ret_ok:
     xor eax, eax
     jmp .ret
 
@@ -1523,6 +1605,35 @@ http_fetch:
     mov r13, rax
 
 .chk_post_h1:
+    ; Append If-None-Match: header if revalidating a stale cached entry
+    cmp dword [rbp - H_CACHE_STALE], 0
+    je .chk_post_hdrs
+    mov ecx, [rbp - H_CACHE_ETAG_LEN]
+    test ecx, ecx
+    jz .chk_post_hdrs
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel str_inm_hdr]
+    mov ecx, 15
+    mov r8, r14
+    call buf_append
+    mov r13, rax
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rbp - H_CACHE_ETAG]
+    mov ecx, [rbp - H_CACHE_ETAG_LEN]
+    mov r8, r14
+    call buf_append
+    mov r13, rax
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel str_crlf]
+    mov ecx, 2
+    mov r8, r14
+    call buf_append
+    mov r13, rax
+
+.chk_post_hdrs:
     ; POST headers if HTTP_POST
     cmp qword [rbp - H_METHOD], HTTP_POST
     jne .end_hdrs
@@ -1939,6 +2050,20 @@ http_fetch:
     jnz .hdr_loop
     mov rdi, r10
     mov rsi, r9
+    lea rdx, [rel tok_br]
+    mov ecx, 2
+    push r9
+    push r10
+    call str_find_substr_ci
+    pop r10
+    pop r9
+    test rax, rax
+    js .chk_gzip
+    mov dword [rbp - H_CONTENT_ENC], 3
+    jmp .hdr_loop
+.chk_gzip:
+    mov rdi, r10
+    mov rsi, r9
     lea rdx, [rel tok_gzip]
     mov ecx, 4
     push r9
@@ -1964,7 +2089,7 @@ http_fetch:
 .chk_conn:
     ; Match "Connection" (10) or "Set-Cookie" (10)
     cmp r11, 10
-    jne .hdr_loop
+    jne .chk_etag
     mov rdi, r8
     lea rsi, [rel hdr_conn]
     mov edx, 10
@@ -2016,6 +2141,88 @@ http_fetch:
     mov rdx, r10
     mov ecx, r9d
     call http_cookie_set
+    jmp .hdr_loop
+
+.chk_etag:
+    ; Match "ETag" (4)
+    cmp r11, 4
+    jne .chk_cc
+    mov rdi, r8
+    lea rsi, [rel hdr_etag]
+    mov edx, 4
+    push r9
+    push r10
+    call str_casecmp
+    pop r10
+    pop r9
+    test rax, rax
+    jnz .hdr_loop
+    cmp r9, 255
+    jbe .et_ok
+    mov r9, 255
+.et_ok:
+    lea rdi, [rbp - H_RESP_ETAG]
+    mov rsi, r10
+    mov rdx, r9
+    push r9
+    call mem_copy
+    pop r9
+    lea rdi, [rbp - H_RESP_ETAG]
+    mov byte [rdi + r9], 0
+    mov [rbp - H_RESP_ETAG_LEN], r9d
+    jmp .hdr_loop
+
+.chk_cc:
+    ; Match "Cache-Control" (13)
+    cmp r11, 13
+    jne .hdr_loop
+    mov rdi, r8
+    lea rsi, [rel hdr_cc]
+    mov edx, 13
+    push r9
+    push r10
+    call str_casecmp
+    pop r10
+    pop r9
+    test rax, rax
+    jnz .hdr_loop
+    mov rdi, r10
+    mov rsi, r9
+    lea rdx, [rel tok_nostore]
+    mov ecx, 8
+    push r9
+    push r10
+    call str_find_substr_ci
+    pop r10
+    pop r9
+    test rax, rax
+    js .cc_maxage
+    mov dword [rbp - H_CACHE_MAXAGE], -1
+    jmp .hdr_loop
+.cc_maxage:
+    mov rdi, r10
+    mov rsi, r9
+    lea rdx, [rel tok_maxage]
+    mov ecx, 8
+    push r9
+    push r10
+    call str_find_substr_ci
+    pop r10
+    pop r9
+    test rax, rax
+    js .hdr_loop
+    lea rdi, [r10 + rax + 8]
+    mov rsi, r9
+    sub rsi, rax
+    sub rsi, 8
+    lea rdx, [rbp - H_TMP_NUM]
+    call dec_to_i64
+    test rax, rax
+    jz .hdr_loop
+    mov eax, [rbp - H_TMP_NUM]
+    test eax, eax
+    js .hdr_loop
+    mov [rbp - H_CACHE_MAXAGE], eax
     jmp .hdr_loop
 
 .hdrs_done_parse:
@@ -2161,6 +2368,37 @@ http_fetch:
     mov byte [r12 + r13], 0
 
 .hdrs_done:
+    ; 7b. Handle 304 Not Modified revalidation against stale disk cache entry
+    cmp dword [rbp - H_STATUS], 304
+    jne .chk_redir_h1
+    cmp dword [rbp - H_CACHE_STALE], 0
+    je .chk_redir_h1
+    mov rdi, [rbp - H_BUF_PTR]
+    mov rsi, [rbp - H_BUF_CAP]
+    test rdi, rdi
+    jz .reval_go
+    call mem_free_pages
+    mov qword [rbp - H_BUF_PTR], 0
+.reval_go:
+    lea rdi, [rbp - H_CUR_URL]
+    mov esi, [rbp - H_CUR_URL_LEN]
+    mov rdx, [rbp - H_RESP]
+    mov ecx, [rbp - H_CACHE_MAXAGE]
+    test ecx, ecx
+    jns .reval_age_ok
+    mov ecx, 300
+.reval_age_ok:
+    call storage_cache_revalidate
+    cmp eax, 1
+    jne .fail
+    mov r15, [rbp - H_RESP]
+    call sys_now_us
+    sub rax, [rbp - H_START_US]
+    mov [r15 + RESP_ELAPSED_US], rax
+    xor eax, eax
+    jmp .ret
+
+.chk_redir_h1:
     ; 8. Check for HTTP redirect (301, 302, 303, 307, 308)
     mov eax, [rbp - H_STATUS]
     cmp eax, 301
@@ -2312,7 +2550,7 @@ http_fetch:
     mov [rbp - H_BUF_LEN], r15
 
 ; ----------------------------------------------------------------------------
-; 10. Optional gzip / deflate decompression
+; 10. Optional br / gzip / deflate decompression
 ; ----------------------------------------------------------------------------
 .maybe_decompress:
     mov rax, [rbp - H_BUF_LEN]
@@ -2324,6 +2562,31 @@ http_fetch:
     test r13, r13
     jz .finish_resp
 
+    cmp eax, 3
+    jne .dec_gz_def
+
+    ; Brotli (Content-Encoding: br)
+    mov rdi, [rbp - H_BUF_PTR]
+    mov rsi, [rbp - H_BUF_LEN]
+    lea rdx, [rbp - H_BR_PTR]
+    lea rcx, [rbp - H_DEC_LEN]
+    lea r8,  [rbp - H_BR_CAP]
+    call brotli_decompress
+    test rax, rax
+    js .cleanup_fail
+    mov rdi, [rbp - H_BUF_PTR]
+    mov rsi, [rbp - H_BUF_CAP]
+    call mem_free_pages
+    mov rax, [rbp - H_BR_PTR]
+    mov [rbp - H_BUF_PTR], rax
+    mov rax, [rbp - H_BR_CAP]
+    mov [rbp - H_BUF_CAP], rax
+    mov rax, [rbp - H_DEC_LEN]
+    mov [rbp - H_BUF_LEN], rax
+    mov dword [rbp - H_USED_BR], 1
+    jmp .finish_resp
+
+.dec_gz_def:
     ; Initial decompression buffer: max(body_len * 8, 512 KB), capped at 4 MB
     lea r14, [r13 * 8]
     cmp r14, 512 * 1024
@@ -2409,6 +2672,8 @@ http_fetch:
     mov dword [r15 + RESP_USED_H3], 0
     mov eax, [rbp - H_USED_PQ]
     mov [r15 + RESP_USED_PQ], eax
+    mov eax, [rbp - H_USED_BR]
+    mov [r15 + RESP_USED_BR], eax
     mov eax, [rbp - H_CERT_OK]
     mov [r15 + RESP_CERT_VERIFIED], eax
     mov eax, [rbp - H_DNS_US]
@@ -2435,6 +2700,23 @@ http_fetch:
     call sys_now_us
     sub rax, [rbp - H_START_US]
     mov [r15 + RESP_ELAPSED_US], rax
+    ; Store cacheable 200 GET responses in disk cache (honors Cache-Control: no-store)
+    cmp qword [rbp - H_METHOD], HTTP_GET
+    jne .h1_ret_ok
+    cmp dword [r15 + RESP_STATUS], 200
+    jne .h1_ret_ok
+    lea rdi, [rbp - H_CUR_URL]
+    mov esi, [rbp - H_CUR_URL_LEN]
+    mov rdx, [r15 + RESP_BODY_PTR]
+    mov rcx, [r15 + RESP_BODY_LEN]
+    xor r8d, r8d
+    cmp dword [rbp - H_RESP_ETAG_LEN], 0
+    je .h1_store_go
+    lea r8, [rbp - H_RESP_ETAG]
+.h1_store_go:
+    mov r9d, [rbp - H_CACHE_MAXAGE]
+    call storage_cache_store
+.h1_ret_ok:
     xor eax, eax
     jmp .ret
 
