@@ -187,7 +187,7 @@ def build_banner_html(d):
   <div class="glow-l"></div>
   <div class="glow-r"></div>
   <div class="frame"></div>
-  <div class="ver-tag mono">v0.10.0 &middot; {size_kb:.1f} KB STATIC ELF</div>
+  <div class="ver-tag mono">v0.10.1 &middot; {size_kb:.1f} KB STATIC ELF</div>
   <div class="content">
     <div class="brand-row">
       <svg width="78" height="78" viewBox="0 0 80 80" fill="none">
@@ -393,7 +393,7 @@ def build_hero_summary_html(d):
 </style></head><body>
   <div class="hdr">
     <div>
-      <h1><span>Assemblium v0.10.0</span> vs. Headless Chromium</h1>
+      <h1><span>Assemblium v0.10.1</span> vs. Headless Chromium</h1>
       <p>Live Head-to-Head Scorecard &middot; Identical Workloads &middot; Full Process-Tree Memory (Kernel PSS) &amp; CPU</p>
     </div>
     <div class="legend">
@@ -558,7 +558,7 @@ def build_crawl_1000_html(d):
       <p>Same raw WebSocket CDP client &middot; {s3['pages']:,} local HTML5+CSS+table pages (~{s3['corpus_avg_kb']} KB avg) &middot; Warm persistent browser instances</p>
     </div>
     <div class="legend">
-      <div class="leg"><span class="sw sw-asm"></span>Assemblium v0.10.0</div>
+      <div class="leg"><span class="sw sw-asm"></span>Assemblium v0.10.1</div>
       <div class="leg"><span class="sw sw-chr"></span>Headless Chrome</div>
     </div>
   </div>
@@ -858,7 +858,7 @@ def build_latency_and_rss_html(d):
       <p>Cold-start rendering, 12,000-row DOM extraction, and 5 live HTTPS websites (3 runs each, median Kernel PSS)</p>
     </div>
     <div class="legend">
-      <div class="leg"><span class="sw sw-asm"></span>Assemblium v0.10.0</div>
+      <div class="leg"><span class="sw sw-asm"></span>Assemblium v0.10.1</div>
       <div class="leg"><span class="sw sw-chr"></span>Headless Chrome</div>
     </div>
   </div>

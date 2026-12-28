@@ -135,9 +135,13 @@ assemblium: $(OBJS)
 	$(LD) $(LD_FLAGS) -o $@ $^
 	$(STRIP) --strip-all --remove-section=.comment --remove-section=.note.gnu.property $@ 2>/dev/null || $(STRIP) --strip-all $@
 
+build/win64/assemblium.res: windows/assemblium.rc windows/assemblium.manifest
+	@mkdir -p build/win64
+	llvm-rc /I windows /FO $@ $<
+
 windows: assemblium.exe
 
-assemblium.exe: $(WIN64_OBJS)
+assemblium.exe: $(WIN64_OBJS) build/win64/assemblium.res
 	$(LLD_LINK) /subsystem:console /entry:_start /nodefaultlib /opt:ref /opt:icf /out:$@ $^ $(WIN64_LIBS)
 
 macos: assemblium-macos-x64
@@ -166,11 +170,11 @@ bench-chromium: assemblium
 	@python3 benchmarks/run_chromium_bench.py
 
 release: assemblium
-	@mkdir -p build/release/assemblium-v0.10.0-linux-x86_64
-	@cp assemblium LICENSE README.md BENCHMARKS.md Dockerfile build/release/assemblium-v0.10.0-linux-x86_64/
-	@tar -czf build/release/assemblium-v0.10.0-linux-x86_64.tar.gz -C build/release assemblium-v0.10.0-linux-x86_64
-	@(cd build/release && sha256sum assemblium-v0.10.0-linux-x86_64.tar.gz > SHA256SUMS)
-	@ls -lh build/release/assemblium-v0.10.0-linux-x86_64.tar.gz
+	@mkdir -p build/release/assemblium-v0.10.1-linux-x86_64
+	@cp assemblium LICENSE README.md BENCHMARKS.md Dockerfile build/release/assemblium-v0.10.1-linux-x86_64/
+	@tar -czf build/release/assemblium-v0.10.1-linux-x86_64.tar.gz -C build/release assemblium-v0.10.1-linux-x86_64
+	@(cd build/release && sha256sum assemblium-v0.10.1-linux-x86_64.tar.gz > SHA256SUMS)
+	@ls -lh build/release/assemblium-v0.10.1-linux-x86_64.tar.gz
 	@cat build/release/SHA256SUMS
 
 clean:

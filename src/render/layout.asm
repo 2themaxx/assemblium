@@ -218,7 +218,8 @@ str_mp4_paused:     db ">  H.264 MP4 (ASM)"
 str_new_tab:        db "New Tab"
 str_x509_badge:     db "X.509"
 str_tls_badge:      db "TLS"
-str_brand:          db "Assemblium v0.9"
+str_brand:          db "Assemblium v0.10.1"
+str_brand_len       equ $ - str_brand
 str_kb_elf:         db " KB ELF | "
 str_us_boot:        db " us boot | "
 str_ms_boot:        db " ms boot | "
@@ -16293,9 +16294,9 @@ layout_paint:
     cmp dword [rbx + BS_STATUS_MSG_LEN], 0
     jg .bot_status
 
-    ; Default: "Assemblium v0.2" + page title
+    ; Default: "Assemblium v0.10.1" + page title
     lea rdi, [rel str_brand]
-    mov esi, 15
+    mov esi, str_brand_len
     mov edx, LFLAG_BOLD
     mov ecx, r14d
     call lay_fit_text_len
@@ -16315,12 +16316,12 @@ layout_paint:
     add rsp, 16
     add rsp, 8
     pop rax
-    cmp eax, 15
+    cmp eax, str_brand_len
     jl .done
 
     ; Measure brand width to place title cleanly after it
     lea rdi, [rel str_brand]
-    mov esi, 15
+    mov esi, str_brand_len
     mov edx, LFLAG_BOLD
     call fb_measure_text
     add eax, 14                 ; gap after brand

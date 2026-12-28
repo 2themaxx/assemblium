@@ -1,0 +1,4 @@
+version=9.4.5.95
+url=https://files.certum.eu/software/SimplySignDesktop/Windows/9.4.5.95/SimplySignDesktop-9.4.5.95-64-bit-en.msi
+sha256=6309e8b46f1f4e786288e777aef515a2c30d885165b71a21191e9941badebd6b
+product={901B6CE3-99C4-4D72-BE26-D1AC47B77B48}

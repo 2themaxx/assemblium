@@ -1,6 +1,6 @@
 {
   "meta": {
-    "assemblium_version": "Assemblium 0.10.0 (x86-64, pure NASM assembly, 0 C/libc)",
+    "assemblium_version": "Assemblium 0.10.1 (x86-64, pure NASM assembly, 0 C/libc)",
     "chromium_version": "Google Chrome 158.0.8127.88",
     "chrome_flags": [
       "--headless=new",
@@ -25,18 +25,18 @@
     "timestamp_utc": "2026-12-28T21:43:04Z"
   },
   "suite1_footprint": {
-    "assemblium_binary_bytes": 917640,
-    "assemblium_binary_kb": 896.1,
+    "assemblium_binary_bytes": 918408,
+    "assemblium_binary_kb": 896.9,
     "assemblium_shared_libs": 0,
-    "assemblium_container_bytes": 917640,
+    "assemblium_container_bytes": 918408,
     "assemblium_container_mode": "exact FROM scratch binary layer",
     "chrome_binary_bytes": 309624136,
     "chrome_binary_mb": 295.3,
     "chrome_payload_dir_bytes": 480569503,
     "chrome_payload_dir_mb": 458.3,
     "chrome_shared_libs": 80,
-    "ratio_binary": 337.4,
-    "ratio_payload": 523.7
+    "ratio_binary": 337.1,
+    "ratio_payload": 523.3
   },
   "suite2_cold_start": {
     "runs": 15,

@@ -7,10 +7,10 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
-  VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.10.0' }}
+  VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.10.1' }}
 
 jobs:
   linux-x64:
@@ -74,14 +74,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install NASM & LLVM (lld-link / llvm-readobj)
+      - name: Install NASM & LLVM (lld-link / llvm-rc / llvm-readobj)
         shell: pwsh
         run: |
           choco install nasm llvm --no-progress -y
           echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           echo "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Assemble & Link pure NASM assemblium.exe
+      - name: Assemble, Compile PE Resources & Link pure NASM assemblium.exe
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -126,11 +126,25 @@ jobs:
             $objs += $obj
           }
 
+          # Compile Windows PE .rsrc metadata (VS_VERSION_INFO + UAC asInvoker manifest)
+          $resFile = "build/win64/assemblium.res"
+          New-Item -ItemType Directory -Force -Path "build/win64" | Out-Null
+          $llvmRc = Get-Command llvm-rc -ErrorAction SilentlyContinue
+          if ($llvmRc) {
+            Write-Host "Compiling windows/assemblium.rc with llvm-rc..."
+            & $llvmRc.Source /I windows /FO $resFile windows/assemblium.rc
+          } else {
+            $sdkBin = Join-Path "C:\Program Files (x86)\Windows Kits\10\bin" ($sdkVer.Name + "\x64\rc.exe")
+            Write-Host "Compiling windows/assemblium.rc with $sdkBin..."
+            & $sdkBin /nologo /i windows /fo $resFile windows/assemblium.rc
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Resource compilation failed for windows/assemblium.rc" }
+
           $libs = @(
             "kernel32.lib", "ws2_32.lib", "user32.lib", "gdi32.lib",
             "bcrypt.lib", "crypt32.lib", "winmm.lib"
           )
-          & lld-link "/subsystem:console" "/entry:_start" "/nodefaultlib" "/opt:ref" "/opt:icf" "/libpath:$umLib" "/out:assemblium.exe" @objs @libs
+          & lld-link "/subsystem:console" "/entry:_start" "/nodefaultlib" "/opt:ref" "/opt:icf" "/libpath:$umLib" "/out:assemblium.exe" @objs $resFile @libs
           if ($LASTEXITCODE -ne 0) { throw "lld-link failed" }
 
       - name: Enforce < 1.00 MB & zero msvcrt/ucrt imports
@@ -138,7 +152,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $sz = (Get-Item "assemblium.exe").Length
-          Write-Host "Windows PE size: $sz bytes ($([math]::Round($sz / 1024, 1)) KB)"
+          Write-Host "Windows PE size (unsigned with .rsrc): $sz bytes ($([math]::Round($sz / 1024, 1)) KB)"
           if ($sz -ge 1048576) { throw "assemblium.exe exceeds 1.00 MB ($sz B)" }
           $imports = & llvm-readobj --coff-imports assemblium.exe | Out-String
           Write-Host ($imports | Select-String "Name:")
@@ -146,22 +160,87 @@ jobs:
             throw "Forbidden C runtime DLL imported in assemblium.exe!"
           }
 
+      - name: Verify PE VERSIONINFO, TOTP vectors & zero-secret Authenticode dry-run
+        shell: pwsh
+        run: |
+          & scripts/windows-signing/test-signing.ps1 -BinaryPath .\assemblium.exe -ExpectedVersion "0.10.1.0"
+
       - name: Run native Windows x64 smoke suite
         shell: pwsh
         run: python tests/test_native_smoke.py --bin .\assemblium.exe
 
-      - name: Package Windows x86-64 release archive
+      - name: Upload raw assemblium.exe for isolated tag signing
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: assemblium-windows-x86_64-raw
+          if-no-files-found: error
+          path: |
+            assemblium.exe
+
+      - name: Package unsigned Windows archive (non-tag CI preview)
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "dist/assemblium-$env:VERSION-windows-x86_64" | Out-Null
           Copy-Item assemblium.exe, LICENSE, README.md, BENCHMARKS.md "dist/assemblium-$env:VERSION-windows-x86_64/"
           Compress-Archive -Path "dist/assemblium-$env:VERSION-windows-x86_64" -DestinationPath "dist/assemblium-$env:VERSION-windows-x86_64.zip" -Force
           $hash = (Get-FileHash "dist/assemblium-$env:VERSION-windows-x86_64.zip" -Algorithm SHA256).Hash.ToLower()
-          "$hash  assemblium-$env:VERSION-windows-x86_64.zip" | Out-File -FilePath "dist/SHA256SUMS.windows" -Encoding ascii
+          [System.IO.File]::WriteAllText("dist/SHA256SUMS.windows", "$hash  assemblium-$env:VERSION-windows-x86_64.zip`n", [System.Text.Encoding]::ASCII)
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload unsigned Windows archive (non-tag CI preview)
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        uses: actions/upload-artifact@v4
         with:
           name: assemblium-windows-x86_64
+          if-no-files-found: error
+          path: |
+            dist/assemblium-${{ env.VERSION }}-windows-x86_64.zip
+            dist/SHA256SUMS.windows
+
+  sign-windows:
+    name: Sign Windows x86-64 (Certum SimplySign Authenticode)
+    needs: [windows-x64]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    environment: windows-signing
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download raw assemblium.exe
+        uses: actions/download-artifact@v4
+        with:
+          name: assemblium-windows-x86_64-raw
+          path: raw
+
+      - name: Install verified pinned Certum SimplySign Desktop
+        shell: pwsh
+        run: |
+          & scripts/windows-signing/install-simplysign.ps1
+
+      - name: Sign & verify assemblium.exe (< 1.00 MB) and package release zip
+        shell: pwsh
+        env:
+          WINDOWS_SIGNING_LOGIN: ${{ secrets.WINDOWS_SIGNING_LOGIN }}
+          WINDOWS_SIGNING_OTP_SECRET: ${{ secrets.WINDOWS_SIGNING_OTP_SECRET }}
+        run: |
+          & scripts/windows-signing/sign-windows.ps1 `
+            -BinaryPath "raw/assemblium.exe" `
+            -Version "$env:VERSION" `
+            -OutDir "dist"
+
+      - name: Sign out & uninstall SimplySign Desktop
+        if: always()
+        shell: pwsh
+        run: |
+          & scripts/windows-signing/sign-out.ps1
+
+      - name: Upload signed Windows x86-64 release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: assemblium-windows-x86_64-signed
           if-no-files-found: error
           path: |
             dist/assemblium-${{ env.VERSION }}-windows-x86_64.zip
@@ -220,22 +299,48 @@ jobs:
             dist/SHA256SUMS.macos
 
   release:
-    name: Combine Checksums & Publish GitHub Release (on v* tag)
-    needs: [linux-x64, windows-x64, macos-x64]
+    name: Combine Checksums, Attest Provenance & Publish Release (on v* tag)
+    needs: [linux-x64, sign-windows, macos-x64]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - name: Download Linux artifact
+        uses: actions/download-artifact@v4
         with:
+          name: assemblium-linux-x86_64
           path: artifacts
-          merge-multiple: true
+
+      - name: Download Signed Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: assemblium-windows-x86_64-signed
+          path: artifacts
+
+      - name: Download macOS artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: assemblium-macos-x86_64
+          path: artifacts
 
       - name: Merge SHA256SUMS & Verify All 3 OS Archives
         run: |
           ls -lh artifacts/
-          cat artifacts/SHA256SUMS.linux artifacts/SHA256SUMS.windows artifacts/SHA256SUMS.macos > artifacts/SHA256SUMS
+          cat artifacts/SHA256SUMS.linux artifacts/SHA256SUMS.windows artifacts/SHA256SUMS.macos | tr -d '\r' > artifacts/SHA256SUMS
           cat artifacts/SHA256SUMS
           (cd artifacts && sha256sum -c SHA256SUMS)
+
+      - name: Generate GitHub Build Provenance Attestations
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be
+        with:
+          subject-path: |
+            artifacts/assemblium-${{ env.VERSION }}-linux-x86_64.tar.gz
+            artifacts/assemblium-${{ env.VERSION }}-windows-x86_64.zip
+            artifacts/assemblium-${{ env.VERSION }}-macos-x86_64.tar.gz
+            artifacts/SHA256SUMS
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

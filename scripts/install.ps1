@@ -1,9 +1,9 @@
-# Assemblium v0.10.0 Windows x86-64 Installer
+# Assemblium v0.10.1 Windows x86-64 Installer
 # Usage: irm https://raw.githubusercontent.com/abedelez/assemblium/main/scripts/install.ps1 | iex
 
 $ErrorActionPreference = "Stop"
 
-$Version = "v0.10.0"
+$Version = "v0.10.1"
 $Repo = if ($env:ASSEMBLIUM_REPO) { $env:ASSEMBLIUM_REPO } else { "abedelez/assemblium" }
 $Archive = "assemblium-$Version-windows-x86_64.zip"
 $BaseUrl = "https://github.com/$Repo/releases/download/$Version"
@@ -48,6 +48,20 @@ try {
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     $DestExe = Join-Path $InstallDir "assemblium.exe"
     Copy-Item -Path $ExeFile.FullName -Destination $DestExe -Force
+
+    # Print Authenticode signature status/signer cleanly (non-blocking)
+    try {
+        $sig = Get-AuthenticodeSignature -FilePath $DestExe
+        if ($sig.Status -eq "Valid" -and $sig.SignerCertificate) {
+            Write-Host "  Authenticode verified: $($sig.SignerCertificate.Subject)" -ForegroundColor Green
+        } elseif ($sig.SignerCertificate) {
+            Write-Host "  Authenticode status: $($sig.Status) ($($sig.SignerCertificate.Subject))" -ForegroundColor Yellow
+        } else {
+            Write-Host "  Authenticode status: $($sig.Status)" -ForegroundColor Yellow
+        }
+    } catch {
+        Write-Host "  Authenticode check skipped: $_" -ForegroundColor Yellow
+    }
 
     # Add $InstallDir to current user's PATH if not already present
     $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")

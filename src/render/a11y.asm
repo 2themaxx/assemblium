@@ -1,5 +1,5 @@
 ; src/render/a11y.asm - Compact Accessibility Ref Tree & Set-of-Mark Visual Grounding
-; Assemblium v0.10.0 - 100% Pure x86-64 NASM Assembly (Zero C, Zero libc)
+; Assemblium v0.10.1 - 100% Pure x86-64 NASM Assembly (Zero C, Zero libc)
 
 %include "abi.inc"
 
@@ -108,9 +108,10 @@ section .bss
 alignb 8
 g_a11y_doc:         resq 1
 g_a11y_count:       resd 1
-g_a11y_pad:         resd 1
+g_som_placed_cnt:   resd 1
 alignb 16
 g_a11y_refs:        resb (A11Y_MAX_REFS * AREF_SIZE)
+g_som_placed:       resb (A11Y_MAX_REFS * 16)       ; placed pill rects (x,y,w,h) for collision avoidance
 
 section .text
 
@@ -671,6 +672,71 @@ a11y_walk:
     mov rdx, rsp                ; rect4
     call a11y_find_rect
 
+    ; When a rendered layout exists, filter hidden/zero-area/tiny/off-screen/duplicate boxes
+    ; BEFORE assigning [eN] IDs so visible refs and Set-of-Mark labels are clean & sequential!
+    test r12, r12
+    jz .keep_ref
+    cmp dword [r12 + LAY_ITEM_COUNT], 0
+    jle .keep_ref
+    mov eax, [rsp + 8]          ; w
+    cmp eax, 8
+    jl .walk_kids
+    mov ecx, [rsp + 12]         ; h
+    cmp ecx, 8
+    jl .walk_kids
+    mov edx, [rsp + 0]          ; x
+    lea r8d, [edx + eax]        ; x + w
+    test r8d, r8d
+    jle .walk_kids
+    mov r9d, [r12 + LAY_VIEWPORT_W]
+    test r9d, r9d
+    jle .chk_y_vis
+    cmp edx, r9d
+    jge .walk_kids
+.chk_y_vis:
+    mov r8d, [rsp + 4]          ; y
+    add r8d, ecx                ; y + h
+    test r8d, r8d
+    jle .walk_kids
+    ; Deduplicate overlapping boxes (same x,y,w,h within 4px)
+    mov r9d, [rel g_a11y_count]
+    xor r10d, r10d
+    lea r11, [rel g_a11y_refs]
+.dup_lp:
+    cmp r10d, r9d
+    jae .keep_ref
+    mov rax, r10
+    shl rax, 5
+    mov edx, [rsp + 0]
+    sub edx, [r11 + rax + AREF_X]
+    cmp edx, -4
+    jl .dup_nxt
+    cmp edx, 4
+    jg .dup_nxt
+    mov edx, [rsp + 4]
+    sub edx, [r11 + rax + AREF_Y]
+    cmp edx, -4
+    jl .dup_nxt
+    cmp edx, 4
+    jg .dup_nxt
+    mov edx, [rsp + 8]
+    sub edx, [r11 + rax + AREF_W]
+    cmp edx, -4
+    jl .dup_nxt
+    cmp edx, 4
+    jg .dup_nxt
+    mov edx, [rsp + 12]
+    sub edx, [r11 + rax + AREF_H]
+    cmp edx, -4
+    jl .dup_nxt
+    cmp edx, 4
+    jg .dup_nxt
+    jmp .walk_kids              ; duplicate overlapping rect
+.dup_nxt:
+    inc r10d
+    jmp .dup_lp
+
+.keep_ref:
     ; Append to g_a11y_refs
     mov ecx, [rel g_a11y_count]
     cmp ecx, A11Y_MAX_REFS
@@ -1371,9 +1437,103 @@ a11y_lookup_ref:
     ret
 
 ; ============================================================================
+; Internal: som_rect_overlaps(edi=ax, esi=ay, edx=aw, ecx=ah, r8d=bx, r9d=by, [rsp+8]=bw, [rsp+16]=bh)
+; Helper: som_collides_placed(edi=px, esi=py, edx=pw, ecx=ph) -> eax=1 if collides with g_som_placed
+; ============================================================================
+som_collides_placed:
+    push rbx
+    mov r10d, [rel g_som_placed_cnt]
+    lea r11, [rel g_som_placed]
+    xor ebx, ebx
+.lp:
+    cmp ebx, r10d
+    jae .no
+    mov rax, rbx
+    shl rax, 4
+    ; Check AABB overlap with 2px padding:
+    ; ax + aw + 2 <= bx || bx + bw + 2 <= ax || ay + ah + 2 <= by || by + bh + 2 <= ay
+    mov r8d, [r11 + rax + 0]    ; bx
+    lea r9d, [edi + edx + 2]
+    cmp r9d, r8d
+    jle .nxt
+    add r8d, [r11 + rax + 8]    ; bx + bw
+    add r8d, 2
+    cmp r8d, edi
+    jle .nxt
+    mov r8d, [r11 + rax + 4]    ; by
+    lea r9d, [esi + ecx + 2]
+    cmp r9d, r8d
+    jle .nxt
+    add r8d, [r11 + rax + 12]   ; by + bh
+    add r8d, 2
+    cmp r8d, esi
+    jle .nxt
+    mov eax, 1
+    pop rbx
+    ret
+.nxt:
+    inc ebx
+    jmp .lp
+.no:
+    xor eax, eax
+    pop rbx
+    ret
+
+; som_collides_elems(edi=px, esi=py, edx=pw, ecx=ph, r8d=scroll_y) -> eax=1 if overlaps any visible ref interior
+som_collides_elems:
+    push rbx
+    push r12
+    mov r10d, [rel g_a11y_count]
+    lea r11, [rel g_a11y_refs]
+    xor ebx, ebx
+.lp:
+    cmp ebx, r10d
+    jae .no
+    mov rax, rbx
+    shl rax, 5
+    mov r9d, [r11 + rax + AREF_W]
+    cmp r9d, 8
+    jl .nxt
+    mov r12d, [r11 + rax + AREF_H]
+    cmp r12d, 8
+    jl .nxt
+    ; Element screen box (ex, ey, ew, eh)
+    mov eax, [r11 + rax + AREF_X]
+    ; ax + aw <= ex || ex + ew <= ax
+    lea r9d, [edi + edx]
+    cmp r9d, eax
+    jle .nxt
+    mov r9, rbx
+    shl r9, 5
+    add eax, [r11 + r9 + AREF_W]
+    cmp eax, edi
+    jle .nxt
+    mov eax, [r11 + r9 + AREF_Y]
+    sub eax, r8d                ; ey = doc_y - scroll_y
+    lea r9d, [esi + ecx]
+    cmp r9d, eax
+    jle .nxt
+    add eax, r12d               ; ey + eh
+    cmp eax, esi
+    jle .nxt
+    mov eax, 1
+    pop r12
+    pop rbx
+    ret
+.nxt:
+    inc ebx
+    jmp .lp
+.no:
+    xor eax, eax
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
 ; a11y_paint_som(rdi=fb_ptr, esi=scroll_y)
-; Paints high-contrast Set-of-Mark numbered badges ([1], [2], ...) and outlines
-; directly onto the software framebuffer for vision-language model grounding.
+; Paints clean, non-overlapping Set-of-Mark numbered badges ([1], [2], ...)
+; anchored outside element text (above-left / left / above-right / below / right)
+; with viewport clamping and full badge/text collision avoidance.
 ; ============================================================================
 a11y_paint_som:
     test rdi, rdi
@@ -1386,13 +1546,18 @@ a11y_paint_som:
     push r13
     push r14
     push r15
-    sub rsp, 40                 ; [0..23]=badge_str, [24]=fb_w, [28]=fb_h, [32]=scroll_y
+    ; Frame: 120 bytes (6 pushes + ret = 56; 56 + 120 = 176 -> 16-byte aligned)
+    ; [0..23]=badge_str, [20]=badge_len, [24]=fb_w, [28]=fb_h, [32]=scroll_y
+    ; [36]=elem_x, [40]=elem_y, [44]=elem_w, [48]=elem_h, [52]=pill_w, [56]=pill_h
+    ; [64..111]=6 candidate (px, py) pairs (6 * 8 = 48 bytes)
+    sub rsp, 120
     mov rbx, rdi                ; fb_ptr
     mov [rsp + 32], esi         ; scroll_y
     mov eax, [rbx + FB_WIDTH]
     mov [rsp + 24], eax
     mov eax, [rbx + FB_HEIGHT]
     mov [rsp + 28], eax
+    mov dword [rel g_som_placed_cnt], 0
 
     xor r14d, r14d              ; idx = 0
     mov r15d, [rel g_a11y_count]
@@ -1409,10 +1574,10 @@ a11y_paint_som:
     sub r13d, [rsp + 32]        ; y = doc_y - scroll_y
     mov ecx, [rbp + AREF_W]     ; w
     mov r8d, [rbp + AREF_H]     ; h
-    test ecx, ecx
-    jle .nxt
-    test r8d, r8d
-    jle .nxt
+    cmp ecx, 8
+    jl .nxt
+    cmp r8d, 8
+    jl .nxt
 
     ; Visibility check against framebuffer viewport
     lea eax, [r12d + ecx]
@@ -1426,7 +1591,12 @@ a11y_paint_som:
     cmp r13d, [rsp + 28]
     jge .nxt
 
-    ; 1. Draw subtle high-contrast outline box around the interactive element
+    mov [rsp + 36], r12d        ; elem_x
+    mov [rsp + 40], r13d        ; elem_y
+    mov [rsp + 44], ecx         ; elem_w
+    mov [rsp + 48], r8d         ; elem_h
+
+    ; 1. Draw crisp outline box around the interactive element
     mov rdi, rbx
     mov esi, r12d
     mov edx, r13d
@@ -1441,68 +1611,166 @@ a11y_paint_som:
     call u64_to_dec
     mov byte [rsp + 1 + rax], ']'
     lea r8d, [eax + 2]          ; badge_len = digits + 2
-    mov [rsp + 20], r8d         ; save badge_len
+    mov [rsp + 20], r8d
 
-    ; Compute pill dimensions: pill_w = badge_len * 8 + 6, pill_h = 16
+    ; Compact pill dimensions: pill_w = badge_len * 8 + 6, pill_h = 18
     mov ecx, r8d
     shl ecx, 3
-    add ecx, 6                  ; pill_w
+    add ecx, 6
+    mov [rsp + 52], ecx         ; pill_w
+    mov dword [rsp + 56], 18    ; pill_h
 
-    ; Clamp pill top-left (px, py) inside viewport [0..fb_w-pill_w, 0..fb_h-16]
-    mov esi, r12d               ; px = x
-    test esi, esi
-    jns .px_lo_ok
-    xor esi, esi
-.px_lo_ok:
-    mov eax, [rsp + 24]
-    sub eax, ecx
-    cmp esi, eax
-    jle .px_hi_ok
-    mov esi, eax
-    test esi, esi
-    jns .px_hi_ok
-    xor esi, esi
-.px_hi_ok:
-    mov r12d, esi               ; clamped px
+    ; Build 6 outside-text anchor candidates (px, py) at [rsp + 64..111]:
+    ; Priority: Above-left -> Below-left -> Above-right -> Below-right -> Left-outside -> Right-outside
+    ; (Vertical anchors first so horizontally adjacent navbar links never get touched!)
+    mov r12d, [rsp + 36]        ; ex
+    mov r13d, [rsp + 40]        ; ey
+    mov edx, [rsp + 44]         ; ew
+    mov r8d, [rsp + 48]         ; eh
+    mov r9d, [rsp + 52]         ; pw
 
-    lea edx, [r13d - 2]         ; py = y - 2
-    test edx, edx
-    jns .py_lo_ok
-    xor edx, edx
-.py_lo_ok:
-    mov eax, [rsp + 28]
-    sub eax, 16
-    cmp edx, eax
-    jle .py_hi_ok
-    mov edx, eax
-    test edx, edx
-    jns .py_hi_ok
-    xor edx, edx
-.py_hi_ok:
-    mov r13d, edx               ; clamped py
+    ; Cand 0: Above-left (ex, ey - 19)
+    mov [rsp + 64], r12d
+    lea eax, [r13d - 19]
+    mov [rsp + 68], eax
 
-    ; 3. Draw bright red pill background (#FFDC2626) + crisp white 1px border
-    push rcx                    ; save pill_w (aligned: 40 + 8 = 48? wait: 6 pushes=48+8ret=56 +40=96 -> aligned! push+sub 8)
+    ; Cand 1: Below-left (ex, ey + eh + 2)
+    mov [rsp + 72], r12d
+    lea eax, [r13d + r8d + 2]
+    mov [rsp + 76], eax
+
+    ; Cand 2: Above-right (ex + ew - pw, ey - 19)
+    lea eax, [r12d + edx]
+    sub eax, r9d
+    mov [rsp + 80], eax
+    lea eax, [r13d - 19]
+    mov [rsp + 84], eax
+
+    ; Cand 3: Below-right (ex + ew - pw, ey + eh + 2)
+    lea eax, [r12d + edx]
+    sub eax, r9d
+    mov [rsp + 88], eax
+    lea eax, [r13d + r8d + 2]
+    mov [rsp + 92], eax
+
+    ; Cand 4: Left-outside (ex - pw - 2, ey + (eh - 18)/2)
+    mov eax, r12d
+    sub eax, r9d
+    sub eax, 2
+    mov [rsp + 96], eax
+    mov eax, r8d
+    sub eax, 18
+    sar eax, 1
+    add eax, r13d
+    mov [rsp + 100], eax
+
+    ; Cand 5: Right-outside (ex + ew + 2, ey + (eh - 18)/2)
+    lea eax, [r12d + edx + 2]
+    mov [rsp + 104], eax
+    mov eax, r8d
+    sub eax, 18
+    sar eax, 1
+    add eax, r13d
+    mov [rsp + 108], eax
+
+    ; Pass 0 (strict): inside viewport AND no pill overlap AND no element-text overlap
+    ; Pass 1 (relaxed): inside viewport AND no pill overlap (still outside own element text!)
+    xor ebp, ebp                ; pass = 0
+.pass_lp:
+    xor ecx, ecx                ; ci = 0..5
+.cand_lp:
+    cmp ecx, 6
+    jae .next_pass
+    mov edi, [rsp + 64 + rcx * 8]      ; px
+    mov esi, [rsp + 68 + rcx * 8]      ; py
+    ; Check viewport bounds [1 .. fb_w - pw - 1], [1 .. fb_h - 19]
+    cmp edi, 1
+    jl .cand_nxt
+    cmp esi, 1
+    jl .cand_nxt
+    mov eax, edi
+    add eax, [rsp + 52]
+    cmp eax, [rsp + 24]
+    jge .cand_nxt
+    lea eax, [esi + 18]
+    cmp eax, [rsp + 28]
+    jge .cand_nxt
+
+    push rcx
+    push rdi
+    push rsi
     sub rsp, 8
+    mov edx, [rsp + 52 + 32]    ; pw
+    mov ecx, 18                 ; ph
+    call som_collides_placed
+    test eax, eax
+    jnz .cand_fail
+    test ebp, ebp
+    jnz .cand_ok
+    mov edi, [rsp + 16]         ; px
+    mov esi, [rsp + 8]          ; py
+    mov edx, [rsp + 52 + 32]    ; pw
+    mov ecx, 18                 ; ph
+    mov r8d, [rsp + 32 + 32]    ; scroll_y
+    call som_collides_elems
+    test eax, eax
+    jnz .cand_fail
+.cand_ok:
+    add rsp, 8
+    pop r13                     ; py
+    pop r12                     ; px
+    pop rcx
+    jmp .place_pill
+.cand_fail:
+    add rsp, 8
+    pop rsi
+    pop rdi
+    pop rcx
+.cand_nxt:
+    inc ecx
+    jmp .cand_lp
+
+.next_pass:
+    inc ebp
+    cmp ebp, 2
+    jb .pass_lp
+    ; All outside positions collide with existing pills — skip stamping overlapping badge
+    jmp .nxt
+
+.place_pill:
+    ; Record placed badge rect into g_som_placed
+    mov eax, [rel g_som_placed_cnt]
+    cmp eax, A11Y_MAX_REFS
+    jae .draw_pill
+    mov ecx, eax
+    inc dword [rel g_som_placed_cnt]
+    shl rcx, 4
+    lea rdx, [rel g_som_placed]
+    mov [rdx + rcx + 0], r12d
+    mov [rdx + rcx + 4], r13d
+    mov eax, [rsp + 52]
+    mov [rdx + rcx + 8], eax
+    mov dword [rdx + rcx + 12], 18
+
+.draw_pill:
+    ; 3. Draw high-contrast red pill (#FFDC2626) + crisp 1px white border
     mov rdi, rbx
     mov esi, r12d
     mov edx, r13d
-    ; ecx = pill_w
-    mov r8d, 16
+    mov ecx, [rsp + 52]         ; pill_w
+    mov r8d, 18                 ; pill_h
     mov r9d, 0xFFDC2626
     call fb_fill_rect
 
     mov rdi, rbx
     mov esi, r12d
     mov edx, r13d
-    mov ecx, [rsp + 8]          ; pill_w
-    mov r8d, 16
+    mov ecx, [rsp + 52]         ; pill_w
+    mov r8d, 18                 ; pill_h
     mov r9d, 0xFFFFFFFF
     call fb_draw_rect_outline
-    add rsp, 8
-    pop rcx
 
-    ; 4. Draw crisp bold white label inside pill
+    ; 4. Draw crisp bold white label centered inside pill
     mov rdi, rbx
     lea esi, [r12d + 3]
     lea edx, [r13d + 1]
@@ -1516,7 +1784,7 @@ a11y_paint_som:
     jmp .lp
 
 .done:
-    add rsp, 40
+    add rsp, 120
     pop r15
     pop r14
     pop r13

@@ -64,7 +64,7 @@ extern mcp_serve_loop
 
 section .rodata
 str_version:
-    db "Assemblium 0.10.0 (x86-64, pure NASM assembly, 0 C/libc)", 10, 0
+    db "Assemblium 0.10.1 (x86-64, pure NASM assembly, 0 C/libc)", 10, 0
 str_usage:
     db "Usage: assemblium [OPTIONS] [URL] | assemblium serve --port <N> [--workers <K>]", 10
     db "Options:", 10
@@ -259,7 +259,7 @@ str_post:       db "post"
 str_https_pre:  db "https://"
 str_file_pre:   db "file://"
 str_about_url:  db "assemblium://about", 0
-str_console_wel:db "Assemblium v0.10.0 JS Console (Shadow DOM, Custom Elements, MSE H.264 Main + AAC-LC, W^X JS/WASM/WGSL JIT, Agent MCP/CDP)", 10, 0
+str_console_wel:db "Assemblium v0.10.1 JS Console (Shadow DOM, Custom Elements, MSE H.264 Main + AAC-LC, W^X JS/WASM/WGSL JIT, Agent MCP/CDP)", 10, 0
 str_err_html_1: db "<html><body style='background:#fff;color:#1f2328;padding:32px'><h1>Connection / TLS Error</h1><p>Assemblium could not load: <b>", 0
 str_err_html_2: db "</b></p><p>Possible cause: TLS X.509 certificate verification failed (fail-closed), DNS error, or network unreachable.</p></body></html>", 0
 
@@ -277,7 +277,7 @@ about_html_p1:
     db "a{color:#58a6ff;}"
     db "</style></head><body>"
     db "<div class='hero'><center>"
-    db "<h1>Assemblium v0.10.0</h1>"
+    db "<h1>Assemblium v0.10.1</h1>"
     db "<p class='dim'>100% Pure x86-64 NASM Assembly Web Browser &mdash; Under 1 MB Static ELF, Zero C/Rust, Zero libc, Zero Shared Libraries</p>"
     db "<p class='ok'>Static ELF: ", 0
 about_html_p2:
@@ -296,11 +296,11 @@ about_html_p3c:
     db "<p><span class='pq'>Post-Quantum TLS 1.3:</span> FIPS 203 ML-KEM-768 + X25519 (0x11EC) over QUIC v1 / HTTP/3</p>"
     db "<p><span class='ok'>MV3 Extensions &amp; WebRTC Video:</span> Chrome Manifest V3 DNR (&lt;1 us), 2-Process VP8 + DTLS-SRTP Video Call</p>"
     db "<p><span class='ok'>Site Isolation &amp; Storage:</span> Landlock + seccomp-bpf + memfd SHM, Brotli, WOFF2, ServiceWorker &amp; IndexedDB</p>"
-    db "<p><span class='ok'>Automation &amp; Interactive F12:</span> Box-Model Picker, Live CSS Editor, Perf Flamegraph, Playwright CDP &amp; MCP</p>"
+    db "<p><span class='ok'>AI Agents &amp; Scraping:</span> Set-of-Mark (--screenshot-som), 10-Tool MCP, Playwright CDP, Serve API &amp; Proxies</p>"
     db "</div>"
     db "<div class='card'><h2>JIT Compilers, Media &amp; Web Standards</h2>"
     db "<p><span class='cy'>WebGPU AVX2 + WASI + JS JIT:</span> 3 strict W^X JITs &mdash; WGSL AVX2/FMA 3D, DOOM (1,614 FPS), SQLite 3.55, 99.87% WASM</p>"
-    db "<p><span class='cy'>H.264 MP4 &amp; Native PDF Viewer:</span> Pure-ASM H.264 Baseline (45 dB PSNR) + ALSA Audio + Built-In PDF 1.4-1.7 Renderer</p>"
+    db "<p><span class='cy'>Real Web Media &amp; PDF:</span> H.264 Main CABAC + AAC-LC + fMP4 MSE + Built-In PDF 1.4-1.7 Renderer</p>"
     db "<p><span class='cy'>ES2022+ &amp; Frameworks:</span> 86.5% TC39 Test262 (173/200), unmodified React 18, Preact 10, htmx 2 &amp; live SPAs</p>"
     db "<p><span class='cy'>Chrome-Grade CSS4 &amp; Acid2:</span> @layer/@supports/Nesting/oklch/RTL Arabic BiDi + Canonical Acid2 (0 red px)</p>"
     db "</div></div>"
