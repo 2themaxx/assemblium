@@ -63,8 +63,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: assemblium-linux-x86_64
+          if-no-files-found: error
           path: |
-            dist/assemblium-${VERSION}-linux-x86_64.tar.gz
+            dist/assemblium-${{ env.VERSION }}-linux-x86_64.tar.gz
             dist/SHA256SUMS.linux
 
   windows-x64:
@@ -161,8 +162,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: assemblium-windows-x86_64
+          if-no-files-found: error
           path: |
-            dist/assemblium-${VERSION}-windows-x86_64.zip
+            dist/assemblium-${{ env.VERSION }}-windows-x86_64.zip
             dist/SHA256SUMS.windows
 
   macos-x64:
@@ -212,8 +214,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: assemblium-macos-x86_64
+          if-no-files-found: error
           path: |
-            dist/assemblium-${VERSION}-macos-x86_64.tar.gz
+            dist/assemblium-${{ env.VERSION }}-macos-x86_64.tar.gz
             dist/SHA256SUMS.macos
 
   release:
@@ -227,15 +230,19 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Merge SHA256SUMS
+      - name: Merge SHA256SUMS & Verify All 3 OS Archives
         run: |
+          ls -lh artifacts/
           cat artifacts/SHA256SUMS.linux artifacts/SHA256SUMS.windows artifacts/SHA256SUMS.macos > artifacts/SHA256SUMS
           cat artifacts/SHA256SUMS
+          (cd artifacts && sha256sum -c SHA256SUMS)
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          fail_on_unmatched_files: true
           files: |
-            artifacts/assemblium-*.tar.gz
-            artifacts/assemblium-*.zip
+            artifacts/assemblium-${{ env.VERSION }}-linux-x86_64.tar.gz
+            artifacts/assemblium-${{ env.VERSION }}-windows-x86_64.zip
+            artifacts/assemblium-${{ env.VERSION }}-macos-x86_64.tar.gz
             artifacts/SHA256SUMS
