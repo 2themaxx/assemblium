@@ -15,7 +15,7 @@
 %include "syscall.inc"
 %include "abi.inc"
 
-extern sys_read, sys_write, sys_openat, sys_close, sys_fstat, sys_stat
+extern sys_read, sys_write, sys_openat, sys_close, sys_lseek, sys_fstat, sys_stat
 extern sys_clock_gettime, sys_getrandom, sys_sched_yield, sys_nanosleep, sys_now_us
 extern mem_alloc_pages, mem_copy, mem_zero
 extern str_eq, str_len
@@ -1165,8 +1165,7 @@ wasi_dispatch_import:
 
     mov rsi, [r14 + 8]          ; offset (i64)
     mov edx, [r14 + 16]         ; whence (0=SET, 1=CUR, 2=END)
-    mov eax, SYS_lseek
-    syscall
+    call sys_lseek
     test rax, rax
     js .wasi_ret_einval
 

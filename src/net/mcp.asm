@@ -21,7 +21,7 @@
 %define MCP_TX_OFF          458752      ; 576 KB JSON-RPC response buffer
 %define MCP_TX_CAP          589824
 
-extern sys_read, sys_write_all, sys_close
+extern sys_read, sys_write_all, sys_close, sys_memfd_create, sys_lseek
 extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero
 extern str_len, str_eq, str_eq_ci, u64_to_dec, dec_to_i64
 extern browser_navigate
@@ -70,7 +70,7 @@ t_eval_l            equ $ - t_eval
 
 ; JSON-RPC 2.0 response fragments (all strictly single-line; caller appends '\n')
 j_rpc_pre:          db '{"jsonrpc":"2.0","id":', 0
-j_init_res:         db ',"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"assemblium","version":"0.8.0"}}}', 0
+j_init_res:         db ',"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"assemblium","version":"0.9.0"}}}', 0
 j_ping_res:         db ',"result":{}}', 0
 
 j_tools_list_res:
@@ -719,8 +719,7 @@ mcp_capture_memfd:
 
     lea rdi, [rel mcp_memfd_name]
     xor esi, esi                ; flags = 0
-    mov eax, SYS_memfd_create
-    syscall
+    call sys_memfd_create
     test rax, rax
     js .fail
     mov r12, rax                ; memfd
@@ -733,8 +732,7 @@ mcp_capture_memfd:
     mov rdi, r12
     xor esi, esi
     xor edx, edx
-    mov eax, SYS_lseek
-    syscall
+    call sys_lseek
 
     ; Read captured bytes back into dst_buf
     xor r15, r15                ; total = 0

@@ -58,7 +58,7 @@ extern mcp_serve_loop
 
 section .rodata
 str_version:
-    db "Assemblium 0.8.0 (Linux x86-64, pure NASM assembly, 0 shared libraries)", 10, 0
+    db "Assemblium 0.9.0 (x86-64, pure NASM assembly, 0 C/libc)", 10, 0
 str_usage:
     db "Usage: assemblium [OPTIONS] [URL]", 10
     db "Options:", 10
@@ -213,7 +213,7 @@ str_post:       db "post"
 str_https_pre:  db "https://"
 str_file_pre:   db "file://"
 str_about_url:  db "assemblium://about", 0
-str_console_wel:db "Assemblium v0.8.0 JS Console (CSS4 + ES2022+ 86.5% Test262, W^X JS/WASM/WGSL AVX2 JIT, H.264 MP4, MV3, PDF, WebRTC Video)", 10, 0
+str_console_wel:db "Assemblium v0.9.0 JS Console (CSS4 + ES2022+ 86.5% Test262, W^X JS/WASM/WGSL AVX2 JIT, H.264 MP4, MV3, PDF, WebRTC Video)", 10, 0
 str_err_html_1: db "<html><body style='background:#fff;color:#1f2328;padding:32px'><h1>Connection / TLS Error</h1><p>Assemblium could not load: <b>", 0
 str_err_html_2: db "</b></p><p>Possible cause: TLS X.509 certificate verification failed (fail-closed), DNS error, or network unreachable.</p></body></html>", 0
 
@@ -231,7 +231,7 @@ about_html_p1:
     db "a{color:#58a6ff;}"
     db "</style></head><body>"
     db "<div class='hero'><center>"
-    db "<h1>Assemblium v0.8.0</h1>"
+    db "<h1>Assemblium v0.9.0</h1>"
     db "<p class='dim'>100% Pure x86-64 NASM Assembly Web Browser &mdash; Under 1 MB Static ELF, Zero C/Rust, Zero libc, Zero Shared Libraries</p>"
     db "<p class='ok'>Static ELF: ", 0
 about_html_p2:
@@ -316,19 +316,33 @@ g_sub_map:      resd SUBRES_MAX
 
 section .text
 
+%ifidn __OUTPUT_FORMAT__, elf64
 global _start
+%endif
+global assemblium_main
 global browser_navigate
 global browser_submit_form
 
+%ifidn __OUTPUT_FORMAT__, elf64
 ; ============================================================================
 ; _start - Linux ELF entry point
 ; ============================================================================
 _start:
     xor ebp, ebp
-    mov r12, [rsp]
-    lea r13, [rsp + 8]
-    lea r14, [r13 + r12*8 + 8]
+    mov rdi, [rsp]              ; argc
+    lea rsi, [rsp + 8]          ; argv
+    lea rdx, [rsi + rdi*8 + 8]  ; envp
     and rsp, ~15
+    jmp assemblium_main
+%endif
+
+; ============================================================================
+; assemblium_main(rdi=argc, rsi=argv, rdx=envp) - Cross-OS entry point
+; ============================================================================
+assemblium_main:
+    mov r12, rdi
+    mov r13, rsi
+    mov r14, rdx
 
     call sys_now_us
     mov [rel g_state + BS_BOOT_START_US], rax

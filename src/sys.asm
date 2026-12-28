@@ -87,10 +87,10 @@ g_sys_sandbox_active: resd 1
 
 section .text
 
-global sys_read, sys_write, sys_openat, sys_close
+global sys_read, sys_write, sys_openat, sys_close, sys_lseek
 global sys_mmap, sys_mprotect, sys_munmap, sys_poll
 global sys_socket, sys_connect, sys_accept, sys_sendto, sys_recvfrom
-global sys_bind, sys_listen, sys_setsockopt, sys_shutdown
+global sys_bind, sys_listen, sys_setsockopt, sys_shutdown, sys_getsockname
 global sys_exit, sys_exit_group, sys_clock_gettime, sys_getrandom
 global sys_stat, sys_fstat, sys_fcntl, sys_nanosleep, sys_getpid
 global sys_prctl, sys_seccomp, sys_futex, sys_sched_yield
@@ -131,6 +131,12 @@ sys_openat:
 sys_close:
     lock inc qword [rel g_sys_syscall_count]
     mov eax, SYS_close
+    syscall
+    ret
+
+sys_lseek:
+    lock inc qword [rel g_sys_syscall_count]
+    mov eax, SYS_lseek
     syscall
     ret
 
@@ -213,6 +219,12 @@ sys_setsockopt:
 sys_shutdown:
     lock inc qword [rel g_sys_syscall_count]
     mov eax, SYS_shutdown
+    syscall
+    ret
+
+sys_getsockname:
+    lock inc qword [rel g_sys_syscall_count]
+    mov eax, 51                 ; SYS_getsockname
     syscall
     ret
 

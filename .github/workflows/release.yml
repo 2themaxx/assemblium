@@ -1,0 +1,241 @@
+name: Assemblium 3-OS Native Build & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  VERSION: v0.9.0
+
+jobs:
+  linux-x64:
+    name: Linux x86-64 (Raw Syscalls, 0 Shared Libs)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install NASM & Python test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nasm binutils python3-pil openssl ffmpeg poppler-utils fonts-dejavu-core
+
+      - name: Build static ELF (assemblium)
+        run: |
+          make assemblium
+          make verify
+
+      - name: Enforce < 1.00 MB & 0 dynamic libraries
+        run: |
+          SIZE=$(wc -c < ./assemblium)
+          echo "Linux ELF size: ${SIZE} bytes"
+          test "${SIZE}" -lt 1048576
+          ldd ./assemblium 2>&1 | grep -qi "not a dynamic executable"
+          readelf -d ./assemblium 2>&1 | grep -qi "no dynamic section"
+
+      - name: Run native smoke suite
+        run: python3 tests/test_native_smoke.py --bin ./assemblium
+
+      - name: Run core Linux verification tests & FROM scratch Docker build
+        run: |
+          python3 tests/test_video_mp4.py
+          python3 tests/test_webgpu.py
+          python3 tests/test_extensions.py
+          python3 tests/test_devtools.py
+          python3 tests/test_webrtc_video.py
+          python3 tests/test_pdf_view.py
+          docker build -t assemblium:${VERSION} .
+          docker image inspect assemblium:${VERSION} --format 'FROM scratch image size: {{.Size}} bytes'
+          IMG_SZ=$(docker image inspect assemblium:${VERSION} --format '{{.Size}}')
+          test "${IMG_SZ}" -lt 1048576
+
+      - name: Package Linux x86-64 release archive
+        run: |
+          mkdir -p dist/assemblium-${VERSION}-linux-x86_64
+          cp assemblium LICENSE README.md Dockerfile dist/assemblium-${VERSION}-linux-x86_64/
+          tar -czf dist/assemblium-${VERSION}-linux-x86_64.tar.gz -C dist assemblium-${VERSION}-linux-x86_64
+          (cd dist && sha256sum assemblium-${VERSION}-linux-x86_64.tar.gz > SHA256SUMS.linux)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: assemblium-linux-x86_64
+          path: |
+            dist/assemblium-${VERSION}-linux-x86_64.tar.gz
+            dist/SHA256SUMS.linux
+
+  windows-x64:
+    name: Windows x86-64 (Pure NASM + Win32/Winsock2/Crypt32)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install NASM & LLVM (lld-link / llvm-readobj)
+        shell: pwsh
+        run: |
+          choco install nasm llvm --no-progress -y
+          echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          echo "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Assemble & Link pure NASM assemblium.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          # Locate Windows SDK x64 import libraries (kernel32.lib, ws2_32.lib, etc.)
+          $sdkLibRoot = "C:\Program Files (x86)\Windows Kits\10\Lib"
+          $sdkVer = Get-ChildItem $sdkLibRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          $umLib = Join-Path $sdkVer.FullName "um\x64"
+          Write-Host "Using Windows SDK um\x64 libs: $umLib"
+
+          $common = @(
+            "src/main.asm", "src/sys/extensions.asm", "src/mem.asm", "src/util.asm",
+            "src/net/dns.asm", "src/net/x509.asm", "src/net/mlkem768.asm", "src/net/tls13.asm",
+            "src/net/quic.asm", "src/net/h3.asm", "src/net/h2.asm", "src/net/inflate.asm",
+            "src/net/brotli.asm", "src/net/http.asm", "src/net/vp8_enc.asm", "src/net/webrtc.asm",
+            "src/net/cdp.asm", "src/net/mcp.asm",
+            "src/dom/html.asm", "src/dom/css.asm",
+            "src/js/regex.asm", "src/js/es_std.asm", "src/js/modules.asm", "src/js/sw.asm",
+            "src/js/vm.asm", "src/js/jit.asm", "src/js/wasm.asm", "src/js/wasm_jit.asm", "src/js/wasi.asm",
+            "src/render/png.asm", "src/render/jpeg.asm", "src/render/gif.asm", "src/render/svg.asm",
+            "src/render/vp8.asm", "src/render/h264.asm", "src/render/audio_dec.asm", "src/render/mp4.asm",
+            "src/render/woff.asm", "src/render/woff2.asm", "src/render/font.asm", "src/render/ttf.asm",
+            "src/render/fb.asm", "src/render/canvas.asm", "src/render/webgl.asm", "src/render/webgpu.asm",
+            "src/render/pdf.asm", "src/render/pdf_view.asm", "src/render/layout.asm", "src/render/devtools.asm",
+            "src/media/audio.asm", "src/cli/markdown.asm"
+          )
+          $win64 = @(
+            "src/sys/win64/sys_win64.asm",
+            "src/sys/win64/win32_gui.asm",
+            "src/sys/win64/win64_threads.asm",
+            "src/sys/win64/win64_audio.asm",
+            "src/sys/win64/win64_storage.asm",
+            "src/sys/win64/win64_isolation.asm"
+          )
+
+          $objs = @()
+          foreach ($src in ($common + $win64)) {
+            $obj = Join-Path "build/win64" ($src -replace "^src/", "" -replace "\.asm$", ".obj")
+            $dir = Split-Path $obj -Parent
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            & nasm -f win64 -Iinclude/ $src -o $obj
+            if ($LASTEXITCODE -ne 0) { throw "NASM failed on $src" }
+            $objs += $obj
+          }
+
+          $libs = @(
+            "kernel32.lib", "ws2_32.lib", "user32.lib", "gdi32.lib",
+            "bcrypt.lib", "crypt32.lib", "winmm.lib"
+          )
+          & lld-link "/subsystem:console" "/entry:_start" "/nodefaultlib" "/opt:ref" "/opt:icf" "/libpath:$umLib" "/out:assemblium.exe" @objs @libs
+          if ($LASTEXITCODE -ne 0) { throw "lld-link failed" }
+
+      - name: Enforce < 1.00 MB & zero msvcrt/ucrt imports
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $sz = (Get-Item "assemblium.exe").Length
+          Write-Host "Windows PE size: $sz bytes ($([math]::Round($sz / 1024, 1)) KB)"
+          if ($sz -ge 1048576) { throw "assemblium.exe exceeds 1.00 MB ($sz B)" }
+          $imports = & llvm-readobj --coff-imports assemblium.exe | Out-String
+          Write-Host ($imports | Select-String "Name:")
+          if ($imports -match "msvcrt|ucrt|vcruntime|msvcp") {
+            throw "Forbidden C runtime DLL imported in assemblium.exe!"
+          }
+
+      - name: Run native Windows x64 smoke suite
+        shell: pwsh
+        run: python tests/test_native_smoke.py --bin .\assemblium.exe
+
+      - name: Package Windows x86-64 release archive
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "dist/assemblium-$env:VERSION-windows-x86_64" | Out-Null
+          Copy-Item assemblium.exe, LICENSE, README.md "dist/assemblium-$env:VERSION-windows-x86_64/"
+          Compress-Archive -Path "dist/assemblium-$env:VERSION-windows-x86_64" -DestinationPath "dist/assemblium-$env:VERSION-windows-x86_64.zip" -Force
+          $hash = (Get-FileHash "dist/assemblium-$env:VERSION-windows-x86_64.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  assemblium-$env:VERSION-windows-x86_64.zip" | Out-File -FilePath "dist/SHA256SUMS.windows" -Encoding ascii
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: assemblium-windows-x86_64
+          path: |
+            dist/assemblium-${VERSION}-windows-x86_64.zip
+            dist/SHA256SUMS.windows
+
+  macos-x64:
+    name: macOS x86-64 / Rosetta 2 (Pure NASM + AppKit/CoreGraphics)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install NASM & ensure Rosetta 2
+        run: |
+          brew install nasm
+          if [ "$(uname -m)" = "arm64" ]; then
+            /usr/sbin/softwareupdate --install-rosetta --agree-to-license || true
+          fi
+
+      - name: Assemble, Link & Ad-Hoc Sign pure NASM assemblium-macos-x64
+        run: |
+          make macos
+          ls -lh assemblium-macos-x64
+          wc -c assemblium-macos-x64
+
+      - name: Enforce < 1.00 MB & Apple system dylibs only (otool -L)
+        run: |
+          SIZE=$(wc -c < ./assemblium-macos-x64)
+          echo "macOS Mach-O size: ${SIZE} bytes"
+          test "${SIZE}" -lt 1048576
+          otool -L ./assemblium-macos-x64
+          # Every linked library must be under /usr/lib/ or /System/Library/Frameworks/
+          BAD=$(otool -L ./assemblium-macos-x64 | tail -n +2 | awk '{print $1}' | grep -Ev '^(/usr/lib/libSystem\.B\.dylib|/usr/lib/libobjc\.A\.dylib|/System/Library/Frameworks/)' || true)
+          if [ -n "${BAD}" ]; then
+            echo "Forbidden non-system dylibs: ${BAD}"
+            exit 1
+          fi
+          codesign -dv --entitlements :- ./assemblium-macos-x64
+
+      - name: Run native macOS x64 (Rosetta 2) smoke suite
+        run: python3 tests/test_native_smoke.py --bin ./assemblium-macos-x64
+
+      - name: Package macOS x86-64 release archive
+        run: |
+          mkdir -p dist/assemblium-${VERSION}-macos-x86_64
+          cp assemblium-macos-x64 LICENSE README.md dist/assemblium-${VERSION}-macos-x86_64/
+          mv dist/assemblium-${VERSION}-macos-x86_64/assemblium-macos-x64 dist/assemblium-${VERSION}-macos-x86_64/assemblium
+          tar -czf dist/assemblium-${VERSION}-macos-x86_64.tar.gz -C dist assemblium-${VERSION}-macos-x86_64
+          (cd dist && shasum -a 256 assemblium-${VERSION}-macos-x86_64.tar.gz > SHA256SUMS.macos)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: assemblium-macos-x86_64
+          path: |
+            dist/assemblium-${VERSION}-macos-x86_64.tar.gz
+            dist/SHA256SUMS.macos
+
+  release:
+    name: Combine Checksums & Publish GitHub Release (on v* tag)
+    needs: [linux-x64, windows-x64, macos-x64]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Merge SHA256SUMS
+        run: |
+          cat artifacts/SHA256SUMS.linux artifacts/SHA256SUMS.windows artifacts/SHA256SUMS.macos > artifacts/SHA256SUMS
+          cat artifacts/SHA256SUMS
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/assemblium-*.tar.gz
+            artifacts/assemblium-*.zip
+            artifacts/SHA256SUMS

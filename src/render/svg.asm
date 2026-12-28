@@ -399,8 +399,9 @@ g_svg_elem_budget:  resd 1
 g_svg_init_cc:      resd 1
 g_svg_css_w:        resd 1
 g_svg_css_h:        resd 1
+g_svg_css_h_auto:   resd 1
 g_svg_attr_cnt:     resd 1
-align 16
+alignb 16
 g_svg_stack:        resb (SVG_MAX_DEPTH * SST_SIZE)
 g_svg_attrs:        resb (SVG_MAX_ATTRS * XA_SIZE)
 
@@ -2862,11 +2863,12 @@ _svg_apply_style_str:
     lea rdx, [rel sa_transform]
     mov ecx, 9
     call str_eq_ci
+    mov r9d, eax
     pop rcx
     pop r8
     pop rbx
     pop rax
-    test eax, eax
+    test r9d, r9d
     jz .paint_prop
     lea rdi, [r12 + r8]
     mov rsi, rcx
@@ -5596,6 +5598,8 @@ _svg_setup_canvas:
     call _svg_parse_length
     movsd [rbp - 56], xmm0
 .attr_chk_h:
+    cmp dword [rel g_svg_css_h_auto], 0
+    jne .chk_req
     movsd xmm0, [rbp - 64]
     ucomisd xmm0, [rel svg_d0]
     ja .chk_req
@@ -6443,6 +6447,7 @@ svg_decode_xml:
     mov dword [rel g_svg_init_cc], 0xFF000000
     mov dword [rel g_svg_css_w], 0
     mov dword [rel g_svg_css_h], 0
+    mov dword [rel g_svg_css_h_auto], 0
     movsd xmm0, [rel svg_d16]
     movsd [rel g_svg_em_px], xmm0
 
@@ -7007,6 +7012,7 @@ svg_render_dom_node:
     ; 2. Query css_get_ext(node_idx) for computed CSS width/height/font-size
     mov dword [rel g_svg_css_w], 0
     mov dword [rel g_svg_css_h], 0
+    mov dword [rel g_svg_css_h_auto], 0
     movsd xmm0, [rel svg_d16]
     movsd [rel g_svg_em_px], xmm0
 
@@ -7016,13 +7022,36 @@ svg_render_dom_node:
     jz .css_done
     mov ecx, [rax + CE_WIDTH]
     test ecx, ecx
+    jg .css_w_clamp
+    jns .css_h
+    ; Percentage CSS width (e.g. width: 100%; max-width: 600px) -> honor CE_MAX_W!
+    mov ecx, [rax + CE_MAX_W]
+    test ecx, ecx
     jle .css_h
+.css_w_clamp:
+    mov edx, [rax + CE_MAX_W]
+    test edx, edx
+    jle .css_w_cap
+    cmp ecx, edx
+    jle .css_w_cap
+    mov ecx, edx
+.css_w_cap:
+    cmp ecx, SVG_MAX_W
+    jle .css_w_st
+    mov ecx, SVG_MAX_W
+.css_w_st:
     mov [rel g_svg_css_w], ecx
 .css_h:
     mov ecx, [rax + CE_HEIGHT]
     test ecx, ecx
-    jle .css_fs
+    jle .css_h_auto_chk
     mov [rel g_svg_css_h], ecx
+    jmp .css_fs
+.css_h_auto_chk:
+    ; CSS explicit width (or pct+max-width) with height:auto -> derive height from viewBox
+    cmp dword [rel g_svg_css_w], 0
+    jle .css_fs
+    mov dword [rel g_svg_css_h_auto], 1
 .css_fs:
     mov ecx, [rax + CE_FONT_SIZE]
     cmp ecx, 8

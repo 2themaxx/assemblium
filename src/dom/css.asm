@@ -99,6 +99,7 @@ g_css_cur_parent:   resq 1
 g_css_cur_pext:     resq 1
 g_css_vp_width:     resd 1
 g_css_vp_height:    resd 1
+g_css_root_font_px: resd 1
 g_css_keyframes:    resd 1
 g_cur_layer:        resd 1
 g_layer_count:      resd 1
@@ -112,7 +113,7 @@ g_import_urls:      resb (CSS_MAX_IMPORTS * CSS_IMPORT_STRIDE)
 g_fontface_url_len: resd 1
 g_fontface_url:     resb 512
 g_grid_area_cnt:    resd 1
-align 8
+alignb 8
 g_grid_areas:       resb (64 * 24)      ; (dword node_idx, dword pad, qword ptr, qword len)
 g_content_esc_pos:  resd 1
 g_content_esc_buf:  resb 4096           ; decoded UTF-8 strings for CSS content:"\xxxx" escapes
@@ -402,6 +403,11 @@ cv_relative:        db "relative", 0
 cv_absolute:        db "absolute", 0
 cv_row:             db "row", 0
 cv_column:          db "column", 0
+cv_row_reverse:     db "row-reverse", 0
+cv_col_reverse:     db "column-reverse", 0
+cv_max_content:     db "max-content", 0
+cv_min_content:     db "min-content", 0
+cv_fit_content:     db "fit-content", 0
 cv_flex_start:      db "flex-start", 0
 cv_start:           db "start", 0
 cv_flex_end:        db "flex-end", 0
@@ -3620,7 +3626,12 @@ css_parse_atom_len_ex:
     jmp .inv
 
 .is_rem:
-    imul rax, rbx, 16
+    mov eax, [rel g_css_root_font_px]
+    test eax, eax
+    jg .is_rem_ok
+    mov eax, 16
+.is_rem_ok:
+    imul rax, rbx
     jmp .div1000
 .is_px:
     mov rax, rbx
@@ -5895,6 +5906,9 @@ css_parse_background:
 .clr_grad:
     and byte [r15 + CE_EXTRA_FLAGS], ~(CEEF_GRAD_LINEAR | CEEF_GRAD_RADIAL)
 .bg_col_chk:
+    ; Non-shorthand background-image (is_shorthand == 2): preserve bg color & repeat/attach flags!
+    cmp dword [rsp + 16], 2
+    je .bg_img_only
     cmp dword [rsp + 20], 0
     je .bg_no_col
     mov eax, [rsp + 24]
@@ -5925,6 +5939,15 @@ css_parse_background:
     mov [r15 + CE_BG_POS_X], eax
     mov eax, [rsp + 56]
     mov [r15 + CE_BG_POS_Y], eax
+    jmp .done
+
+.bg_img_only:
+    test r15, r15
+    jz .done
+    mov rax, [rsp + 32]
+    mov [r15 + CE_BG_URL_PTR], rax
+    mov eax, [rsp + 40]
+    mov [r15 + CE_BG_URL_LEN], eax
 
 .done:
     add rsp, 88
@@ -6037,11 +6060,28 @@ css_parse_font_shorthand:
     cmp byte [r12 + r14], ' '
     jbe .tinc
     mov r8, r14
+    xor ecx, ecx                ; paren depth (keep clamp(...)/1.2 as one token!)
 .tscan:
     cmp r14, r13
     jae .tend
-    cmp byte [r12 + r14], ' '
+    movzx eax, byte [r12 + r14]
+    cmp al, '('
+    jne .ts_rp
+    inc ecx
+    jmp .ts_inc
+.ts_rp:
+    cmp al, ')'
+    jne .ts_sp
+    test ecx, ecx
+    jz .ts_inc
+    dec ecx
+    jmp .ts_inc
+.ts_sp:
+    test ecx, ecx
+    jnz .ts_inc
+    cmp al, ' '
     jbe .tend
+.ts_inc:
     inc r14
     jmp .tscan
 .tinc:
@@ -6078,8 +6118,35 @@ css_parse_font_shorthand:
     pop r9
     pop r8
     test eax, eax
-    jz .chk_sz
+    jz .chk_num_wt
     mov byte [rbx + NODE_STYLE_ITALIC], 1
+    jmp .tloop
+
+.chk_num_wt:
+    ; Recognize numeric font-weight tokens (100..900) in font shorthand!
+    cmp r9, 3
+    jne .chk_sz
+    movzx eax, byte [r12 + r8]
+    cmp al, '1'
+    jb .chk_sz
+    cmp al, '9'
+    ja .chk_sz
+    cmp byte [r12 + r8 + 1], '0'
+    jne .chk_sz
+    cmp byte [r12 + r8 + 2], '0'
+    jne .chk_sz
+    sub eax, '0'
+    imul eax, 100
+    test r15, r15
+    jz .cnw_b
+    mov [r15 + CE_FONT_WEIGHT], eax
+.cnw_b:
+    cmp eax, 600
+    jl .cnw_norm
+    mov byte [rbx + NODE_STYLE_WEIGHT], 1
+    jmp .tloop
+.cnw_norm:
+    mov byte [rbx + NODE_STYLE_WEIGHT], 0
     jmp .tloop
 
 .chk_sz:
@@ -6087,17 +6154,42 @@ css_parse_font_shorthand:
     cmp al, '.'
     je .is_sz
     cmp al, '0'
-    jb .tloop
+    jb .chk_math_sz
     cmp al, '9'
-    ja .tloop
+    jbe .is_sz
+.chk_math_sz:
+    ; Accept clamp(...)/min(...)/max(...)/calc(...) font sizes!
+    or al, 0x20
+    cmp al, 'c'
+    je .is_sz
+    cmp al, 'm'
+    jne .tloop
 .is_sz:
+    ; Find top-level '/' (outside parentheses!) for font-size/line-height
     lea rdx, [r12 + r8]
     xor rcx, rcx
+    xor esi, esi                ; paren depth
 .find_sl:
     cmp rcx, r9
     jae .no_sl
-    cmp byte [rdx + rcx], '/'
+    movzx eax, byte [rdx + rcx]
+    cmp al, '('
+    jne .fsl_rp
+    inc esi
+    jmp .fsl_n
+.fsl_rp:
+    cmp al, ')'
+    jne .fsl_sl
+    test esi, esi
+    jz .fsl_n
+    dec esi
+    jmp .fsl_n
+.fsl_sl:
+    test esi, esi
+    jnz .fsl_n
+    cmp al, '/'
     je .has_sl
+.fsl_n:
     inc rcx
     jmp .find_sl
 .no_sl:
@@ -6266,6 +6358,10 @@ css_parse_inline_prop:
 .chk_var_expand:
     cmp r15, 5
     jb .after_var_expand
+    ; Never truncate large data-URI declarations (>= 512 bytes) into the 512-byte stack var_buf
+    ; (also preserves persistent CSS arena pointer for CE_BG_URL_PTR!)
+    cmp r15, 512
+    jae .after_var_expand
     mov rdi, r14
     mov rsi, r15
     lea rdx, [rel cv_var_lp]
@@ -6319,7 +6415,14 @@ css_parse_inline_prop:
     mov ecx, 16
     call str_eq_ci
     test eax, eax
-    jnz .do_bg
+    jnz .do_bg_image
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [rel cp_bg_repeat]
+    mov ecx, 17
+    call str_eq_ci
+    test eax, eax
+    jnz .do_bg_repeat
 
     ; --- display ---
     mov rdi, r12
@@ -7116,6 +7219,34 @@ css_parse_inline_prop:
     call css_parse_background
     jmp .done
 
+.do_bg_image:
+    mov rdi, rbx
+    mov rsi, [rel g_css_cur_ext]
+    mov rdx, r14
+    mov rcx, r15
+    mov r8d, 2
+    call css_parse_background
+    jmp .done
+
+.do_bg_repeat:
+    mov r8, [rel g_css_cur_ext]
+    test r8, r8
+    jz .done
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_no_repeat]
+    mov ecx, 9
+    push r8
+    call str_eq_ci
+    pop r8
+    test eax, eax
+    jz .dbr_clr
+    or dword [r8 + CE_POS_MASK], CEPM_BG_NOREPEAT
+    jmp .done
+.dbr_clr:
+    and dword [r8 + CE_POS_MASK], ~CEPM_BG_NOREPEAT
+    jmp .done
+
 .do_display:
     mov rdi, r14
     mov rsi, r15
@@ -7298,13 +7429,13 @@ css_parse_inline_prop:
     test r8, r8
     jz .done
     and byte [r8 + CE_EXTRA_FLAGS], ~CEEF_ML_AUTO
+    and dword [r8 + CE_POS_MASK], ~CEPM_MARGIN_AUTO
     jmp .done
 .ml_auto:
     mov dword [rbx + NODE_STYLE_M_LEFT], 0
     mov r8, [rel g_css_cur_ext]
     test r8, r8
     jz .done
-    or dword [r8 + CE_POS_MASK], CEPM_MARGIN_AUTO
     or byte [r8 + CE_EXTRA_FLAGS], CEEF_ML_AUTO
     jmp .done
 .do_m_right:
@@ -7325,13 +7456,13 @@ css_parse_inline_prop:
     test r8, r8
     jz .done
     and byte [r8 + CE_EXTRA_FLAGS], ~CEEF_MR_AUTO
+    and dword [r8 + CE_POS_MASK], ~CEPM_MARGIN_AUTO
     jmp .done
 .mr_auto:
     mov dword [rbx + NODE_STYLE_M_RIGHT], 0
     mov r8, [rel g_css_cur_ext]
     test r8, r8
     jz .done
-    or dword [r8 + CE_POS_MASK], CEPM_MARGIN_AUTO
     or byte [r8 + CE_EXTRA_FLAGS], CEEF_MR_AUTO
     jmp .done
 .do_m_inline:
@@ -7493,7 +7624,32 @@ css_parse_inline_prop:
     call css_parse_strict_signed_px
     pop r8
     test edx, edx
-    jz .done
+    jnz .dfs_have_px
+    ; Support percentage font-size (e.g. html { font-size: 62.5%; } -> 10px!)
+    mov rdi, r14
+    mov rsi, r15
+    push r8
+    call css_parse_atom_len_ex
+    pop r8
+    cmp edx, 2
+    jne .done
+    test eax, eax
+    js .done
+    mov ecx, [r8 + CE_FONT_SIZE]
+    test ecx, ecx
+    jg .dfs_pct_base
+    mov ecx, 16
+.dfs_pct_base:
+    imul rax, rcx
+    add rax, 5000
+    xor edx, edx
+    mov rcx, 10000
+    div rcx
+    test eax, eax
+    jnz .dfs_pos
+    mov eax, 1
+    jmp .dfs_pos
+.dfs_have_px:
     test eax, eax
     js .done
     jnz .dfs_pos
@@ -8068,8 +8224,18 @@ css_parse_inline_prop:
     mov ecx, 6
     call str_eq_ci
     test eax, eax
-    jz .fd_row
+    jz .fd_col_rev
     mov byte [rbx + NODE_STYLE_FLEX_DIR], FLEX_DIR_COL
+    jmp .done
+.fd_col_rev:
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_col_reverse]
+    mov ecx, 14
+    call str_eq_ci
+    test eax, eax
+    jz .fd_row
+    mov byte [rbx + NODE_STYLE_FLEX_DIR], (FLEX_DIR_COL | 0x80)
     jmp .done
 .fd_row:
     mov rdi, r14
@@ -8078,8 +8244,18 @@ css_parse_inline_prop:
     mov ecx, 3
     call str_eq_ci
     test eax, eax
-    jz .done
+    jz .fd_row_rev
     mov byte [rbx + NODE_STYLE_FLEX_DIR], FLEX_DIR_ROW
+    jmp .done
+.fd_row_rev:
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_row_reverse]
+    mov ecx, 11
+    call str_eq_ci
+    test eax, eax
+    jz .done
+    mov byte [rbx + NODE_STYLE_FLEX_DIR], (FLEX_DIR_ROW | 0x80)
     jmp .done
 
 .do_just_cont:
@@ -9102,7 +9278,47 @@ css_parse_inline_prop:
     mov [r8 + CE_GRID_COL0_PX], edx
     jmp .gc_store
 .gc_c0_num:
-    ; Only parse fixed length for col0 if it starts with a digit (skips auto/min-content)
+    ; Detect intrinsic first track (auto / min-content / max-content) -> sentinel -1!
+    push rax
+    push rsi
+    push rdi
+    lea rdi, [r14 + rsi]
+    mov rsi, [rsp]              ; tok0_len
+    lea rdx, [rel cv_auto]
+    mov ecx, 4
+    call str_eq_ci
+    test eax, eax
+    jnz .gc_c0_auto_hit
+    mov rsi, [rsp + 8]
+    lea rdi, [r14 + rsi]
+    mov rsi, [rsp]
+    lea rdx, [rel cv_min_content]
+    mov ecx, 11
+    call str_eq_ci
+    test eax, eax
+    jnz .gc_c0_auto_hit
+    mov rsi, [rsp + 8]
+    lea rdi, [r14 + rsi]
+    mov rsi, [rsp]
+    lea rdx, [rel cv_max_content]
+    mov ecx, 11
+    call str_eq_ci
+    test eax, eax
+    jz .gc_c0_not_auto
+.gc_c0_auto_hit:
+    pop rdi
+    pop rsi
+    pop rax
+    mov r8, [rel g_css_cur_ext]
+    test r8, r8
+    jz .gc_store
+    mov dword [r8 + CE_GRID_COL0_PX], -1
+    jmp .gc_store
+.gc_c0_not_auto:
+    pop rdi
+    pop rsi
+    pop rax
+    ; Only parse fixed length for col0 if it starts with a digit
     movzx edx, byte [r14 + rsi]
     sub edx, '0'
     cmp edx, 9
@@ -9739,6 +9955,31 @@ css_parse_inline_prop:
     mov r8, [rel g_css_cur_ext]
     test r8, r8
     jz .done
+    ; Support min-width: max-content / fit-content (never shrink below max-content!)
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_max_content]
+    mov ecx, 11
+    push r8
+    call str_eq_ci
+    pop r8
+    test eax, eax
+    jnz .dmw_maxc
+    mov rdi, r14
+    mov rsi, r15
+    lea rdx, [rel cv_fit_content]
+    mov ecx, 11
+    push r8
+    call str_eq_ci
+    pop r8
+    test eax, eax
+    jz .dmw_px_chk
+.dmw_maxc:
+    or dword [rbx + NODE_FLAGS], NFLAG_NOWRAP
+    or byte [r8 + CE_EXTRA_FLAGS], CEEF_NOWRAP
+    mov byte [r8 + CE_FLEX_SHRINK], 0
+    jmp .done
+.dmw_px_chk:
     mov rdi, r14
     mov rsi, r15
     push r8
@@ -17985,6 +18226,18 @@ css_style_subtree:
     or byte [r14 + NODE_STYLE_FLAGS], SFLAG_HAS_BORDER
 
 .fin_sr_only:
+    ; Update root rem unit from <html> computed font-size (CSS Values Level 3)
+    cmp dword [r14 + NODE_TAG_ID], TAG_HTML
+    jne .fin_chk_sr
+    mov eax, [r8 + CE_FONT_SIZE]
+    cmp eax, 6
+    jl .fin_chk_sr
+    cmp eax, 64
+    jle .fin_set_rem
+    mov eax, 64
+.fin_set_rem:
+    mov [rel g_css_root_font_px], eax
+.fin_chk_sr:
     ; Visually-hidden (sr-only) detection: overflow:hidden AND 0 < width <= 1px AND 0 < height <= 1px
     test dword [r14 + NODE_FLAGS], NFLAG_OVERFLOW_HIDDEN
     jz .fin_disp
@@ -17999,11 +18252,38 @@ css_style_subtree:
 
 .fin_disp:
     ; CSS2.1 §9.7: floated or abs/fixed inline elements compute to block
-    mov eax, [r14 + NODE_FLAGS]
-    test eax, (NFLAG_FLOAT_LEFT | NFLAG_FLOAT_RIGHT | NFLAG_POS_ABS | NFLAG_POS_FIXED)
-    jz .fin_hid
+    ; CSS Display Level 3 §2.7: direct children of flex/grid containers (through display:contents)
+    ; also blockify inline -> block!
     cmp byte [r14 + NODE_STYLE_DISPLAY], DISPLAY_INLINE
     jne .fin_hid
+    mov eax, [r14 + NODE_FLAGS]
+    test eax, (NFLAG_FLOAT_LEFT | NFLAG_FLOAT_RIGHT | NFLAG_POS_ABS | NFLAG_POS_FIXED)
+    jnz .fin_blockify
+    mov rcx, [rel g_css_cur_parent]
+    mov edx, 8
+.fin_blk_anc:
+    test rcx, rcx
+    jz .fin_hid
+    test edx, edx
+    jz .fin_hid
+    movzx eax, byte [rcx + NODE_STYLE_DISPLAY]
+    cmp eax, DISPLAY_FLEX
+    je .fin_blockify
+    cmp eax, DISPLAY_INLINE_FLEX
+    je .fin_blockify
+    cmp eax, DISPLAY_GRID
+    je .fin_blockify
+    cmp eax, DISPLAY_CONTENTS
+    jne .fin_hid
+    mov eax, [rcx + NODE_PARENT]
+    test eax, eax
+    js .fin_hid
+    movsxd rcx, eax
+    shl rcx, 7
+    add rcx, [rbx + DOC_NODES_PTR]
+    dec edx
+    jmp .fin_blk_anc
+.fin_blockify:
     mov byte [r14 + NODE_STYLE_DISPLAY], DISPLAY_BLOCK
 .fin_hid:
     cmp byte [r14 + NODE_STYLE_DISPLAY], DISPLAY_NONE
@@ -18098,6 +18378,7 @@ css_parse_external_sheet:
     mov dword [rel g_import_count], 0
 .ext_keep:
     mov dword [rel g_cur_layer], CSS_LAYER_UNLAYERED
+    mov dword [rel g_css_root_font_px], 16
     mov [rbx + DOC_CSS_RULE_COUNT], ecx
     mov rdi, rbx
     mov rsi, rax
@@ -18142,6 +18423,7 @@ css_apply_document:
     call css_vars_reset
 
     mov dword [rel g_css_keyframes], 0
+    mov dword [rel g_css_root_font_px], 16
     mov dword [rel g_fontface_url_len], 0
     mov dword [rel g_grid_area_cnt], 0
     mov dword [rel g_content_esc_pos], 0

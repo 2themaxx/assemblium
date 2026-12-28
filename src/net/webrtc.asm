@@ -13,7 +13,7 @@
 %include "syscall.inc"
 %include "abi.inc"
 
-extern sys_socket, sys_bind, sys_sendto, sys_recvfrom, sys_poll, sys_close
+extern sys_socket, sys_bind, sys_sendto, sys_recvfrom, sys_poll, sys_close, sys_getsockname
 extern sys_fcntl, sys_getrandom, sys_now_us
 extern mem_copy, mem_zero, mem_cmp
 extern str_casecmp, u64_to_dec, dec_to_i64
@@ -409,9 +409,7 @@ rtc_get_peer:
 
 ; Internal: rtc_getsockname(rdi=fd, rsi=sa, rdx=len_ptr) -> rax
 rtc_getsockname:
-    mov eax, SYS_getsockname
-    syscall
-    ret
+    jmp sys_getsockname
 
 ; Internal: rtc_sha256_snapshot(rdi=ctx112, rsi=out32)
 rtc_sha256_snapshot:
