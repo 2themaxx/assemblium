@@ -25,97 +25,265 @@ function Find-SimplySignExe {
     throw "Could not locate SimplySignDesktop.exe after installation"
 }
 
+function ConvertTo-SendKeysEscaped {
+    param([Parameter(Mandatory)][string]$Text)
+    # Escape System.Windows.Forms.SendKeys metacharacters: + ^ % ~ ( ) { } [ ]
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($ch in $Text.ToCharArray()) {
+        if ("+^%~(){}[]".IndexOf($ch) -ge 0) {
+            [void]$sb.Append("{")
+            [void]$sb.Append($ch)
+            [void]$sb.Append("}")
+        } else {
+            [void]$sb.Append($ch)
+        }
+    }
+    return $sb.ToString()
+}
+
+function Initialize-Win32GuiHelper {
+    if ("Assemblium.Win32Gui" -as [type]) { return }
+    Add-Type -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace Assemblium {
+    public class WinInfo {
+        public IntPtr Hwnd;
+        public int Pid;
+        public string ProcName;
+        public string ClassName;
+        public string Title;
+        public bool Visible;
+        public int Left, Top, Right, Bottom;
+    }
+
+    public static class Win32Gui {
+        public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT { public int Left, Top, Right, Bottom; }
+
+        [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+        [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+        [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+        [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+        [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+        [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+        [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+        [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+        [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, uint dwData, UIntPtr dwExtraInfo);
+
+        public static void ClickAt(int x, int y) {
+            SetCursorPos(x, y);
+            System.Threading.Thread.Sleep(80);
+            mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero); // LEFTDOWN
+            System.Threading.Thread.Sleep(50);
+            mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero); // LEFTUP
+        }
+
+        public static List<WinInfo> FindSimplySignWindows() {
+            var results = new List<WinInfo>();
+            EnumWindows((hWnd, lParam) => {
+                uint pid = 0;
+                GetWindowThreadProcessId(hWnd, out pid);
+                string pname = "";
+                try { pname = Process.GetProcessById((int)pid).ProcessName; } catch {}
+                var tsb = new StringBuilder(256);
+                GetWindowText(hWnd, tsb, 256);
+                string title = tsb.ToString();
+                var csb = new StringBuilder(256);
+                GetClassName(hWnd, csb, 256);
+                string cname = csb.ToString();
+                bool match =
+                    title.IndexOf("SimplySign", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    pname.IndexOf("SimplySign", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    cname.Equals("SunAwtFrame", StringComparison.OrdinalIgnoreCase) ||
+                    cname.Equals("SunAwtDialog", StringComparison.OrdinalIgnoreCase);
+                if (match) {
+                    RECT rc;
+                    GetWindowRect(hWnd, out rc);
+                    results.Add(new WinInfo {
+                        Hwnd = hWnd,
+                        Pid = (int)pid,
+                        ProcName = pname,
+                        ClassName = cname,
+                        Title = title,
+                        Visible = IsWindowVisible(hWnd),
+                        Left = rc.Left, Top = rc.Top, Right = rc.Right, Bottom = rc.Bottom
+                    });
+                }
+                return true;
+            }, IntPtr.Zero);
+            return results;
+        }
+    }
+}
+"@
+}
+
+function Find-MountedCert {
+    param([Parameter(Mandatory)][string]$ExpectedSha1)
+    foreach ($store in @("Cert:\CurrentUser\My", "Cert:\LocalMachine\My")) {
+        $cert = Get-ChildItem -Path $store -ErrorAction SilentlyContinue |
+            Where-Object { $_.Thumbprint -eq $ExpectedSha1 } |
+            Select-Object -First 1
+        if ($cert) { return $cert }
+    }
+    return $null
+}
+
 function Connect-SimplySignDesktop {
     param(
         [Parameter(Mandatory)][string]$Login,
         [Parameter(Mandatory)][string]$OtpSecret,
         [Parameter(Mandatory)][string]$ExpectedSha1
     )
+    Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName UIAutomationClient
     Add-Type -AssemblyName UIAutomationTypes
+    Initialize-Win32GuiHelper
+
+    # Stop any stale instance started by installer so we get a clean login dialog
+    Get-Process -Name "SimplySignDesktop*" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 1
 
     $exe = Find-SimplySignExe
-    Write-Host "[sign] Launching SimplySign Desktop..."
-    $proc = Start-Process -FilePath $exe -PassThru
+    Write-Host "[sign] Launching SimplySign Desktop: $exe"
+    $null = Start-Process -FilePath $exe -PassThru
 
-    # Wait up to 45s for SimplySign Desktop main window to expose login edit fields
-    $root = [System.Windows.Automation.AutomationElement]::RootElement
-    $editCond = New-Object System.Windows.Automation.PropertyCondition(
-        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-        [System.Windows.Automation.ControlType]::Edit
-    )
-    $btnCond = New-Object System.Windows.Automation.PropertyCondition(
-        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-        [System.Windows.Automation.ControlType]::Button
-    )
-
-    $appWin = $null
-    $edits = $null
+    # Wait up to 45s for SimplySign Desktop Java Swing (SunAwtFrame/SunAwtDialog) or native login window
+    $targetWin = $null
+    $relaunched = $false
     $deadline = (Get-Date).AddSeconds(45)
+    $startedAt = Get-Date
     while ((Get-Date) -lt $deadline) {
-        $procCond = New-Object System.Windows.Automation.PropertyCondition(
-            [System.Windows.Automation.AutomationElement]::ProcessIdProperty,
-            $proc.Id
-        )
-        $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $procCond)
-        foreach ($w in $wins) {
-            $e = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $editCond)
-            if ($e.Count -ge 2) {
-                $appWin = $w
-                $edits = $e
-                break
-            }
-        }
-        if ($appWin) { break }
-        Start-Sleep -Milliseconds 500
-    }
-    if (-not $appWin -or -not $edits -or $edits.Count -lt 2) {
-        throw "SimplySign Desktop login window did not expose expected input controls within 45s"
-    }
-
-    # Compute fresh RFC 6238 TOTP (wait across boundary if < 6s left in current 30s window)
-    $otp = Get-FreshTotpCodeFromBase32 -Base32Secret $OtpSecret -MinRemainingSeconds 6
-
-    # Populate Login and OTP via UIA ValuePattern (never log either secret!)
-    $loginPattern = $edits[0].GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
-    $otpPattern = $edits[1].GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
-    $loginPattern.SetValue($Login)
-    $otpPattern.SetValue($otp)
-
-    # Locate and invoke Sign in / Log in button
-    $buttons = $appWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
-    $clicked = $false
-    foreach ($b in $buttons) {
-        $name = $b.Current.Name
-        if ($name -match "(?i)(sign\s*in|log\s*in|zaloguj|connect)") {
-            $inv = $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-            $inv.Invoke()
-            $clicked = $true
+        $wins = [Assemblium.Win32Gui]::FindSimplySignWindows()
+        # Prefer visible window with non-zero area and SimplySign title or SunAwtFrame/Dialog
+        $vis = $wins | Where-Object {
+            $_.Visible -and ($_.Right - $_.Left) -gt 120 -and ($_.Bottom - $_.Top) -gt 80
+        } | Select-Object -First 1
+        if ($vis) {
+            $targetWin = $vis
             break
         }
-    }
-    if (-not $clicked -and $buttons.Count -gt 0) {
-        $inv = $buttons[0].GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-        $inv.Invoke()
-        $clicked = $true
-    }
-    if (-not $clicked) {
-        throw "Could not invoke SimplySign Desktop sign-in button"
+        # If running in tray with hidden window after 12s, re-invoke exe once to raise login dialog
+        if (-not $relaunched -and ((Get-Date) - $startedAt).TotalSeconds -ge 12) {
+            $relaunched = $true
+            Write-Host "[sign] SimplySign window not yet visible after 12s; re-invoking SimplySignDesktop.exe to raise login dialog..."
+            $null = Start-Process -FilePath $exe -PassThru
+        }
+        Start-Sleep -Milliseconds 500
     }
 
-    # Wait up to 60s for Certum cloud code-signing certificate to appear in CurrentUser\My
-    Write-Host "[sign] Waiting for pinned certificate ($ExpectedSha1) in CurrentUser\My..."
-    $certDeadline = (Get-Date).AddSeconds(60)
-    while ((Get-Date) -lt $certDeadline) {
-        $cert = Get-ChildItem -Path "Cert:\CurrentUser\My" -ErrorAction SilentlyContinue |
-            Where-Object { $_.Thumbprint -eq $ExpectedSha1 } |
-            Select-Object -First 1
-        if ($cert) {
-            Write-Host "[sign] Certificate loaded in Windows store."
-            return $cert
+    if (-not $targetWin) {
+        $allWins = [Assemblium.Win32Gui]::FindSimplySignWindows()
+        foreach ($w in $allWins) {
+            Write-Host "[sign] Observed window: pid=$($w.Pid) proc=$($w.ProcName) class=$($w.ClassName) visible=$($w.Visible) rect=$($w.Left),$($w.Top)-$($w.Right),$($w.Bottom) title='$($w.Title)'"
         }
-        Start-Sleep -Seconds 1
+        # Fallback: pick any SimplySign/SunAwt window and restore it
+        $targetWin = $allWins | Where-Object { $_.ClassName -match "SunAwt" -or $_.Title -match "SimplySign" } | Select-Object -First 1
+        if (-not $targetWin) {
+            throw "SimplySign Desktop did not create a login window within 45s"
+        }
     }
+
+    Write-Host "[sign] Found SimplySign window: pid=$($targetWin.Pid) proc=$($targetWin.ProcName) class=$($targetWin.ClassName) rect=$($targetWin.Left),$($targetWin.Top)-$($targetWin.Right),$($targetWin.Bottom) title='$($targetWin.Title)'"
+
+    # Attempt up to 2 login submissions (handles initial focus or boundary rollover)
+    $escapedLogin = ConvertTo-SendKeysEscaped -Text $Login
+    for ($loginAttempt = 1; $loginAttempt -le 2; $loginAttempt++) {
+        [void][Assemblium.Win32Gui]::ShowWindow($targetWin.Hwnd, 9) # SW_RESTORE
+        [void][Assemblium.Win32Gui]::BringWindowToTop($targetWin.Hwnd)
+        [void][Assemblium.Win32Gui]::SetForegroundWindow($targetWin.Hwnd)
+        Start-Sleep -Milliseconds 900
+
+        # Compute fresh RFC 6238 TOTP (wait across boundary if < 8s left in current 30s window)
+        $otp = Get-FreshTotpCodeFromBase32 -Base32Secret $OtpSecret -MinRemainingSeconds 8
+
+        # Try UIA Edit controls first (in case JAB/native controls are exposed), else Java Swing SendKeys
+        $usedUia = $false
+        try {
+            $ae = [System.Windows.Automation.AutomationElement]::FromHandle($targetWin.Hwnd)
+            $editCond = New-Object System.Windows.Automation.PropertyCondition(
+                [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+                [System.Windows.Automation.ControlType]::Edit
+            )
+            $edits = $ae.FindAll([System.Windows.Automation.TreeScope]::Descendants, $editCond)
+            if ($edits -and $edits.Count -ge 2) {
+                Write-Host "[sign] Submitting credentials via UIA ValuePattern (attempt $loginAttempt)..."
+                $edits[0].GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($Login)
+                $edits[1].GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($otp)
+                $btnCond = New-Object System.Windows.Automation.PropertyCondition(
+                    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+                    [System.Windows.Automation.ControlType]::Button
+                )
+                $btns = $ae.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+                $clicked = $false
+                foreach ($b in $btns) {
+                    if ($b.Current.Name -match "(?i)(sign\s*in|log\s*in|zaloguj|connect)") {
+                        $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+                        $clicked = $true
+                        break
+                    }
+                }
+                if (-not $clicked) {
+                    [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
+                }
+                $usedUia = $true
+            }
+        } catch {
+            $usedUia = $false
+        }
+
+        if (-not $usedUia) {
+            Write-Host "[sign] Submitting credentials to Java Swing window via SendKeys (attempt $loginAttempt)..."
+            if ($loginAttempt -eq 2) {
+                # On retry, click near the upper-middle login box area to ensure focus in the first field
+                $cx = [int](($targetWin.Left + $targetWin.Right) / 2)
+                $cy = [int]($targetWin.Top + (($targetWin.Bottom - $targetWin.Top) * 0.42))
+                [Assemblium.Win32Gui]::ClickAt($cx, $cy)
+                Start-Sleep -Milliseconds 300
+            }
+            [System.Windows.Forms.SendKeys]::SendWait("^a{BACKSPACE}")
+            Start-Sleep -Milliseconds 150
+            [System.Windows.Forms.SendKeys]::SendWait($escapedLogin)
+            Start-Sleep -Milliseconds 250
+            [System.Windows.Forms.SendKeys]::SendWait("{TAB}")
+            Start-Sleep -Milliseconds 250
+            [System.Windows.Forms.SendKeys]::SendWait("^a{BACKSPACE}")
+            Start-Sleep -Milliseconds 150
+            [System.Windows.Forms.SendKeys]::SendWait($otp)
+            Start-Sleep -Milliseconds 250
+            [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
+        }
+
+        # Wait up to 35s for Certum cloud certificate to mount into Windows Certificate Store
+        Write-Host "[sign] Waiting for pinned certificate ($ExpectedSha1) in Windows certificate store..."
+        $certDeadline = (Get-Date).AddSeconds(35)
+        while ((Get-Date) -lt $certDeadline) {
+            $cert = Find-MountedCert -ExpectedSha1 $ExpectedSha1
+            if ($cert) {
+                Write-Host "[sign] Certificate loaded in Windows store."
+                return $cert
+            }
+            Start-Sleep -Seconds 1
+        }
+
+        Write-Host "[sign] Certificate not yet mounted after attempt $loginAttempt."
+        $curWins = [Assemblium.Win32Gui]::FindSimplySignWindows()
+        foreach ($w in $curWins) {
+            Write-Host "[sign] Window state: pid=$($w.Pid) class=$($w.ClassName) visible=$($w.Visible) title='$($w.Title)'"
+        }
+    }
+
+    $foundCerts = Get-ChildItem -Path "Cert:\CurrentUser\My" -ErrorAction SilentlyContinue
+    Write-Host "[sign] CurrentUser\My certificate count: $(($foundCerts | Measure-Object).Count)"
     throw "Timed out waiting for certificate $ExpectedSha1 in Cert:\CurrentUser\My"
 }
 
