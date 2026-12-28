@@ -6,8 +6,8 @@
 extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero
 extern str_eq_ci, str_casecmp, str_eq, u64_to_dec, dec_to_i64
 extern fb_clear, fb_fill_rect, fb_fill_rect_clipped, fb_draw_rect_outline
-extern fb_fill_rounded_rect, fb_fill_rounded_rect_r, fb_draw_hline, fb_draw_text
-extern fb_blit_image_scaled, fb_blit_image_tiled, fb_blit_alpha_mask, fb_measure_text
+extern fb_fill_rounded_rect, fb_fill_rounded_rect_r, fb_draw_rounded_rect_outline, fb_draw_hline, fb_draw_slant_line, fb_draw_text
+extern fb_blit_image_scaled, fb_blit_image_scaled_r, fb_blit_image_tiled, fb_blit_alpha_mask, fb_measure_text
 extern fb_set_clip, fb_clear_clip
 extern fb_fill_linear_gradient, fb_fill_radial_gradient, fb_draw_box_shadow
 extern fb_draw_text_styled, fb_measure_text_styled
@@ -38,6 +38,7 @@ extern data_uri_decode, png_decode, gif_decode, inflate_zlib, svg_decode_xml
 %define LKIND_CLIP_PUSH     13              ; push overflow clip rect (X, Y, W, H in doc coords)
 %define LKIND_CLIP_POP      14              ; pop overflow clip rect
 %define LKIND_MASK_IMAGE    15              ; CSS mask-image alpha-tinted icon (FG=tint_argb, LEN=img_idx)
+%define LKIND_SLANT_LINE    16              ; Crisp 1px AA slanted "/" line (W=slant_dx, H=h, FG=col)
 %define COL_FIND_MATCH      0xFFFFEB3B
 %define COL_FIND_ACTIVE     0xFFFF9800
 
@@ -92,6 +93,8 @@ g_flt_left_end_y:   resd 1
 g_flt_right_w:      resd 1
 g_flt_right_end_y:  resd 1
 g_paint_page_bg:    resd 1
+g_tbl_col_cnt:      resd 1
+g_tbl_col_spec:     resd 12     ; CE_WIDTH of visible <th>/<td> in table's first row (0=auto, >0=px, <0=-pct*100)
 
 ; ============================================================================
 ; Color Palette (0xAARRGGBB)
@@ -2234,10 +2237,18 @@ lay_measure_intrinsic_w:
     jle .cm_chk_aft
     mov [rsp + 40], eax
 .cm_chk_aft:
-    ; Account for inline ::after text content (e.g. dropdown caret) in intrinsic width
+    ; Account for inline ::after text content (e.g. dropdown caret) or inline-block pseudo separator
     mov r13, [rsp + 88]
     test r13, r13
     jz .cm_restore_st
+    test dword [r13 + CE_POS_MASK], CEPM_AFT_BOX
+    jz .cm_chk_aft_txt
+    test dword [r13 + CE_AFT_FLAGS], CEPF_INLINE
+    jz .cm_chk_aft_txt
+    add dword [rsp + 40], 15
+    add dword [rsp + 44], 15
+    jmp .cm_restore_st
+.cm_chk_aft_txt:
     mov esi, [r13 + CE_AFTER_LEN]
     test esi, esi
     jle .cm_restore_st
@@ -2469,6 +2480,13 @@ lay_cell_measure:
     je .chk_input
     cmp eax, TAG_IMG
     je .chk_img
+    cmp eax, TAG_SVG
+    je .chk_img
+    test byte [r14 + NODE_STYLE_FLAGS], SFLAG_HAS_BG
+    jz .recurse
+    cmp dword [rsp + 4], 1
+    jge .recurse
+    mov dword [rsp + 4], 1
     jmp .recurse
 
 .chk_input:
@@ -2579,7 +2597,9 @@ lay_layout_tr_row:
     push r13
     push r14
     push r15
-    sub rsp, 512                ; 5 pushes + ret = 48B; 512 % 16 == 0 -> aligned!
+    sub rsp, 768                ; 5 pushes + ret = 48B; 768 % 16 == 0 -> aligned!
+    mov [rbp - 512], edi        ; save tr_node_idx
+    mov dword [rbp - 760], 0    ; tr_min_h = 0
 
     ; Locals:
     ; [rbp - 40]  = n_cells (i32)
@@ -2719,6 +2739,82 @@ lay_layout_tr_row:
     jmp .meas_loop
 
 .meas_done:
+    ; Check CSS table fixed column widths from <thead> / first <tr> (g_tbl_col_cnt == n_cells)
+    mov eax, [rel g_tbl_col_cnt]
+    cmp eax, [rbp - 40]
+    jne .chk_kv_row
+    ; Verify at least one column has an explicit width (>0 px or <0 pct)
+    xor ecx, ecx
+    xor edx, edx
+    lea r8, [rel g_tbl_col_spec]
+.tblc_chk:
+    cmp ecx, eax
+    jge .tblc_chk_done
+    or edx, [r8 + rcx * 4]
+    inc ecx
+    jmp .tblc_chk
+.tblc_chk_done:
+    test edx, edx
+    jz .chk_kv_row
+    ; Use 0 gap so adjacent table cells meet edge-to-edge cleanly (CSS border-spacing: 0)
+    mov dword [rbp - 64], 0
+    mov r10d, [rbp - 56]        ; rem_w = row_w
+    xor r11d, r11d              ; auto_cnt = 0
+    xor ecx, ecx
+    lea r9, [rbp - 352]         ; col_w
+.tblc_res:
+    cmp ecx, [rbp - 40]
+    jge .tblc_auto
+    mov eax, [r8 + rcx * 4]
+    test eax, eax
+    jz .tblc_is_auto
+    jg .tblc_is_px
+    ; Percentage width: -(pct * 100)
+    neg eax
+    imul eax, [rbp - 56]
+    xor edx, edx
+    mov esi, 10000
+    div esi
+.tblc_is_px:
+    cmp eax, 24
+    jge .tblc_st
+    mov eax, 24
+.tblc_st:
+    mov [r9 + rcx * 4], eax
+    sub r10d, eax
+    jmp .tblc_rn
+.tblc_is_auto:
+    mov dword [r9 + rcx * 4], 0
+    inc r11d
+.tblc_rn:
+    inc ecx
+    jmp .tblc_res
+.tblc_auto:
+    test r11d, r11d
+    jz .assign_x
+    cmp r10d, 32
+    jge .tblc_rem_ok
+    mov r10d, 32
+.tblc_rem_ok:
+    mov eax, r10d
+    xor edx, edx
+    div r11d                    ; auto_w = rem_w / auto_cnt
+    cmp eax, 24
+    jge .tblc_aw_ok
+    mov eax, 24
+.tblc_aw_ok:
+    xor ecx, ecx
+.tblc_afill:
+    cmp ecx, [rbp - 40]
+    jge .assign_x
+    cmp dword [r9 + rcx * 4], 0
+    jne .tblc_afn
+    mov [r9 + rcx * 4], eax
+.tblc_afn:
+    inc ecx
+    jmp .tblc_afill
+
+.chk_kv_row:
     ; Special Case 1: 2-column [<th>, <td>] key-value row (Wikipedia infobox etc.) -> 35% / 65%
     cmp dword [rbp - 40], 2
     jne .general_cols
@@ -2921,6 +3017,18 @@ lay_layout_tr_row:
     jmp .ax_loop
 
 .layout_cells:
+    ; Check <tr> explicit height (e.g. .react-directory-row { height: 40px })
+    mov edi, [rbp - 512]
+    call css_get_ext
+    test rax, rax
+    jz .lc_save_ctx
+    mov ecx, [rax + CE_HEIGHT]
+    cmp ecx, 1
+    jl .lc_save_ctx
+    cmp ecx, 256
+    jg .lc_save_ctx
+    mov [rbp - 760], ecx        ; tr_min_h
+.lc_save_ctx:
     ; Save inheritable context once before laying out cells
     lea rdi, [rbp - 504]
     lea rsi, [rbx + LCTX_LEFT_X]
@@ -2963,17 +3071,86 @@ lay_layout_tr_row:
     mov edx, [rbp - 44]
     mov [rbx + LCTX_CUR_Y], edx
     mov dword [rbx + LCTX_LINE_H], 0
-    mov r10, [rbx + LCTX_LAY]
-    mov eax, [r10 + LAY_ITEM_COUNT]
-    mov [rbx + LCTX_LINE_START_I], eax
-    mov eax, [r10 + LAY_HIT_COUNT]
-    mov [rbx + LCTX_LINE_START_H], eax
 
-    ; Apply cell style (align, th bold, fg, weight)
+    ; Emit cell border-top (CSS2.1 table cell divider) spanning full cell + inter-col gap at row_y
+    lea r8, [rbp - 160]
+    mov edi, [r8 + r14 * 4]     ; cell_node_idx
+    call css_get_ext
+    test rax, rax
+    jz .c_apply_pad
+    mov r10, rax                ; cell_ext
+    mov ecx, [r10 + CE_BT_W]
+    test ecx, ecx
+    jle .c_apply_pad
+    mov esi, [r10 + CE_BT_COL]
+    test esi, 0xFF000000
+    jz .c_apply_pad
+    push r10
+    push rcx
+    push rsi
+    call lay_alloc_item
+    pop rsi
+    pop rcx
+    pop r10
+    test rax, rax
+    jz .c_apply_pad
+    mov dword [rax + LITEM_KIND], LKIND_RECT
+    mov edx, [rbx + LCTX_LEFT_X]
+    mov [rax + LITEM_X], edx
+    mov edi, [rbp - 44]
+    mov [rax + LITEM_Y], edi
+    mov edi, [rbx + LCTX_RIGHT_X]
+    add edi, [rbp - 64]         ; bridge inter-col gap cleanly!
+    cmp edi, [rbp - 52]
+    jle .cb_w_ok
+    mov edi, [rbp - 52]
+.cb_w_ok:
+    sub edi, edx
+    mov [rax + LITEM_W], edi
+    mov [rax + LITEM_H], ecx
+    mov [rax + LITEM_BG], esi
+    lea r8, [rbp - 160]
+    mov edi, [r8 + r14 * 4]
+    mov [rax + LITEM_NODE_IDX], edi
+    add [rbx + LCTX_CUR_Y], ecx
+
+.c_apply_pad:
+    ; Apply cell CSS padding (p_left, p_right, p_top) & style (align, th bold, fg, weight)
     lea r8, [rbp - 160]
     mov eax, [r8 + r14 * 4]     ; cell_node_idx
     shl rax, 7
     add rax, [rbx + LCTX_NODES] ; cell DomNode*
+    mov edx, [rax + NODE_STYLE_P_LEFT]
+    mov ecx, [rax + NODE_STYLE_P_RIGHT]
+    mov esi, [rbx + LCTX_LEFT_X]
+    add esi, edx
+    mov edi, [rbx + LCTX_RIGHT_X]
+    sub edi, ecx
+    lea r9d, [esi + 16]
+    cmp r9d, edi
+    jg .c_pad_y
+    mov [rbx + LCTX_LEFT_X], esi
+    mov [rbx + LCTX_CUR_X], esi
+    mov [rbx + LCTX_LINE_MAX_X], esi
+    mov [rbx + LCTX_RIGHT_X], edi
+.c_pad_y:
+    mov edx, [rax + NODE_STYLE_P_TOP]
+    test edx, edx
+    jle .c_rec_start
+    add [rbx + LCTX_CUR_Y], edx
+
+.c_rec_start:
+    ; Snapshot istart/hstart AFTER cell border-top so vertical-align:middle only shifts cell content!
+    mov r10, [rbx + LCTX_LAY]
+    mov edx, [r10 + LAY_ITEM_COUNT]
+    mov [rbx + LCTX_LINE_START_I], edx
+    lea r8, [rbp - 560]
+    mov [r8 + r14 * 4], edx
+    mov edx, [r10 + LAY_HIT_COUNT]
+    mov [rbx + LCTX_LINE_START_H], edx
+    lea r8, [rbp - 656]
+    mov [r8 + r14 * 4], edx
+
     movzx ecx, byte [rax + NODE_STYLE_ALIGN]
     mov [rbx + LCTX_ALIGN], ecx
     cmp dword [rax + NODE_TAG_ID], TAG_TH
@@ -3005,7 +3182,28 @@ lay_layout_tr_row:
 .c_done:
     xor edi, edi
     call lay_flush_line
+    ; Add cell p_bot
+    lea r8, [rbp - 160]
+    mov eax, [r8 + r14 * 4]
+    shl rax, 7
+    add rax, [rbx + LCTX_NODES]
+    mov edx, [rax + NODE_STYLE_P_BOT]
+    test edx, edx
+    jle .c_rec_end
+    add [rbx + LCTX_CUR_Y], edx
+.c_rec_end:
+    mov r10, [rbx + LCTX_LAY]
+    mov edx, [r10 + LAY_ITEM_COUNT]
+    lea r8, [rbp - 608]
+    mov [r8 + r14 * 4], edx
+    mov edx, [r10 + LAY_HIT_COUNT]
+    lea r8, [rbp - 704]
+    mov [r8 + r14 * 4], edx
     mov eax, [rbx + LCTX_CUR_Y]
+    mov edx, eax
+    sub edx, [rbp - 44]         ; cell_h = cur_y - row_y
+    lea r8, [rbp - 752]
+    mov [r8 + r14 * 4], edx
     cmp eax, [rbp - 60]
     jle .c_next
     mov [rbp - 60], eax
@@ -3014,6 +3212,42 @@ lay_layout_tr_row:
     jmp .cell_loop
 
 .cells_done:
+    ; Honor <tr> explicit height (e.g. 40px) if taller than natural max_y
+    mov eax, [rbp - 44]
+    add eax, [rbp - 760]
+    cmp eax, [rbp - 60]
+    jle .c_valign
+    mov [rbp - 60], eax
+.c_valign:
+    ; CSS2.1 §17.5.3: default vertical-align: middle on table cells!
+    mov r15d, [rbp - 60]
+    sub r15d, [rbp - 44]        ; row_h
+    xor r14d, r14d
+.c_va_loop:
+    cmp r14d, [rbp - 40]
+    jge .c_restore
+    lea r8, [rbp - 752]
+    mov eax, r15d
+    sub eax, [r8 + r14 * 4]     ; diff = row_h - cell_h[k]
+    cmp eax, 2
+    jl .c_va_next
+    shr eax, 1                  ; dy = diff / 2
+    mov r9d, eax
+    xor r8d, r8d                ; dx = 0
+    lea rax, [rbp - 560]
+    mov edi, [rax + r14 * 4]    ; istart
+    lea rax, [rbp - 608]
+    mov esi, [rax + r14 * 4]    ; iend
+    lea rax, [rbp - 656]
+    mov edx, [rax + r14 * 4]    ; hstart
+    lea rax, [rbp - 704]
+    mov ecx, [rax + r14 * 4]    ; hend
+    call lay_shift_range
+.c_va_next:
+    inc r14d
+    jmp .c_va_loop
+
+.c_restore:
     ; Restore row context and advance cur_y to max_y
     lea rdi, [rbx + LCTX_LEFT_X]
     lea rsi, [rbp - 504]
@@ -3045,7 +3279,7 @@ lay_layout_tr_row:
 .fallback:
     xor eax, eax
 .ret:
-    add rsp, 512
+    add rsp, 768
     pop r15
     pop r14
     pop r13
@@ -4372,7 +4606,7 @@ lay_layout_grid:
     push r13
     push r14
     push r15
-    sub rsp, 464                ; 5 pushes + ret = 48B; 464 % 16 == 0 -> aligned!
+    sub rsp, 800                ; 5 pushes + ret = 48B; 800 % 16 == 0 -> aligned!
 
     ; Locals:
     ; [rbp-40]  = cols (i32)
@@ -4391,6 +4625,21 @@ lay_layout_grid:
     ; [rbp-92]  = grid_col0_px (i32) (fixed col 0 track width for mixed tracks like 15.5rem 1fr)
     ; [rbp-352..rbp-97]  = child_idx[64] (256 bytes)
     ; [rbp-416..rbp-353] = abs_idx[16] (64 bytes)
+    ; [rbp-420] = g_align (NODE_STYLE_FLEX_ALIGN)
+    ; [rbp-424] = row_item_cnt (0..16)
+    ; [rbp-428] = orig_y (initial cur_y)
+    ; [rbp-496..rbp-433] = r_istart[16]
+    ; [rbp-560..rbp-497] = r_iend[16]
+    ; [rbp-624..rbp-561] = r_hstart[16]
+    ; [rbp-688..rbp-625] = r_hend[16]
+    ; [rbp-752..rbp-689] = r_item_h[16]
+    ; [rbp-760] = container_node_ptr (qword)
+    mov [rbp - 760], rdi
+    movzx eax, byte [rdi + NODE_STYLE_FLEX_ALIGN]
+    mov [rbp - 420], eax
+    mov dword [rbp - 424], 0
+    mov eax, [rbx + LCTX_CUR_Y]
+    mov [rbp - 428], eax
     mov rax, rdi
     sub rax, [rbx + LCTX_NODES]
     shr rax, 7
@@ -5099,9 +5348,20 @@ lay_layout_grid:
     mov r10, [rbx + LCTX_LAY]
     mov eax, [r10 + LAY_ITEM_COUNT]
     mov [rbx + LCTX_LINE_START_I], eax
+    mov ecx, [rbp - 424]
+    cmp ecx, 16
+    jae .g_rec_h
+    lea r8, [rbp - 496]
+    mov [r8 + rcx * 4], eax     ; r_istart
+.g_rec_h:
     mov eax, [r10 + LAY_HIT_COUNT]
     mov [rbx + LCTX_LINE_START_H], eax
-
+    mov ecx, [rbp - 424]
+    cmp ecx, 16
+    jae .g_do_walk
+    lea r8, [rbp - 624]
+    mov [r8 + rcx * 4], eax     ; r_hstart
+.g_do_walk:
     mov edi, r13d
     call lay_walk_node
     xor edi, edi
@@ -5109,6 +5369,20 @@ lay_layout_grid:
 
     mov eax, [rbx + LCTX_CUR_Y]
     sub eax, [rbp - 64]
+    mov ecx, [rbp - 424]
+    cmp ecx, 16
+    jae .g_chk_mh
+    mov r10, [rbx + LCTX_LAY]
+    mov edx, [r10 + LAY_ITEM_COUNT]
+    lea r8, [rbp - 560]
+    mov [r8 + rcx * 4], edx     ; r_iend
+    mov edx, [r10 + LAY_HIT_COUNT]
+    lea r8, [rbp - 688]
+    mov [r8 + rcx * 4], edx     ; r_hend
+    lea r8, [rbp - 752]
+    mov [r8 + rcx * 4], eax     ; r_item_h
+    inc dword [rbp - 424]
+.g_chk_mh:
     cmp eax, [rbp - 68]
     jle .g_adv_col
     mov [rbp - 68], eax
@@ -5116,6 +5390,73 @@ lay_layout_grid:
     add r15d, r14d
     cmp r15d, [rbp - 40]
     jl .g_store_col
+    ; Completed row -> apply align-items: center / end on this grid row!
+    cmp dword [rbp - 420], FLEX_ALIGN_CENTER
+    je .g_row_al
+    cmp dword [rbp - 420], FLEX_ALIGN_END
+    jne .g_row_al_done
+.g_row_al:
+    ; For single-row grids, also honor container explicit height/min-height!
+    lea edx, [r12d + 1]
+    cmp edx, [rbp - 48]
+    jl .g_ra_go
+    mov eax, [rbp - 64]
+    cmp eax, [rbp - 428]
+    jne .g_ra_go
+    mov edi, [rbp - 80]
+    call css_get_ext
+    test rax, rax
+    jz .g_ra_go
+    mov ecx, [rax + CE_HEIGHT]
+    cmp ecx, 0
+    jg .g_ra_ch
+    mov ecx, [rax + CE_MIN_H]
+    cmp ecx, 0
+    jle .g_ra_go
+.g_ra_ch:
+    mov r8, [rbp - 760]
+    test dword [r8 + NODE_FLAGS], NFLAG_BOX_BORDER
+    jz .g_ra_cmp
+    sub ecx, [r8 + NODE_STYLE_P_TOP]
+    sub ecx, [r8 + NODE_STYLE_P_BOT]
+    sub ecx, [rax + CE_BT_W]
+    sub ecx, [rax + CE_BB_W]
+.g_ra_cmp:
+    cmp ecx, [rbp - 68]
+    jle .g_ra_go
+    mov [rbp - 68], ecx
+.g_ra_go:
+    xor r14d, r14d
+.g_ra_loop:
+    cmp r14d, [rbp - 424]
+    jge .g_row_al_done
+    lea rax, [rbp - 752]
+    mov edx, [rbp - 68]
+    sub edx, [rax + r14 * 4]
+    test edx, edx
+    jle .g_ra_next
+    cmp dword [rbp - 420], FLEX_ALIGN_CENTER
+    jne .g_ra_sh
+    shr edx, 1
+.g_ra_sh:
+    test edx, edx
+    jle .g_ra_next
+    mov r9d, edx
+    xor r8d, r8d
+    lea rax, [rbp - 496]
+    mov edi, [rax + r14 * 4]
+    lea rax, [rbp - 560]
+    mov esi, [rax + r14 * 4]
+    lea rax, [rbp - 624]
+    mov edx, [rax + r14 * 4]
+    lea rax, [rbp - 688]
+    mov ecx, [rax + r14 * 4]
+    call lay_shift_range
+.g_ra_next:
+    inc r14d
+    jmp .g_ra_loop
+.g_row_al_done:
+    mov dword [rbp - 424], 0
     ; Completed row!
     mov eax, [rbp - 64]
     add eax, [rbp - 68]
@@ -5133,6 +5474,70 @@ lay_layout_grid:
     jmp .gitem_loop
 
 .g_finish_last_row:
+    cmp dword [rbp - 72], 0
+    je .g_flr_y
+    ; Apply align-items on partial final row!
+    cmp dword [rbp - 420], FLEX_ALIGN_CENTER
+    je .g_flr_al
+    cmp dword [rbp - 420], FLEX_ALIGN_END
+    jne .g_flr_y
+.g_flr_al:
+    mov eax, [rbp - 64]
+    cmp eax, [rbp - 428]
+    jne .g_flr_go
+    mov edi, [rbp - 80]
+    call css_get_ext
+    test rax, rax
+    jz .g_flr_go
+    mov ecx, [rax + CE_HEIGHT]
+    cmp ecx, 0
+    jg .g_flr_ch
+    mov ecx, [rax + CE_MIN_H]
+    cmp ecx, 0
+    jle .g_flr_go
+.g_flr_ch:
+    mov r8, [rbp - 760]
+    test dword [r8 + NODE_FLAGS], NFLAG_BOX_BORDER
+    jz .g_flr_cmp
+    sub ecx, [r8 + NODE_STYLE_P_TOP]
+    sub ecx, [r8 + NODE_STYLE_P_BOT]
+    sub ecx, [rax + CE_BT_W]
+    sub ecx, [rax + CE_BB_W]
+.g_flr_cmp:
+    cmp ecx, [rbp - 68]
+    jle .g_flr_go
+    mov [rbp - 68], ecx
+.g_flr_go:
+    xor r14d, r14d
+.g_flr_loop:
+    cmp r14d, [rbp - 424]
+    jge .g_flr_y
+    lea rax, [rbp - 752]
+    mov edx, [rbp - 68]
+    sub edx, [rax + r14 * 4]
+    test edx, edx
+    jle .g_flr_next
+    cmp dword [rbp - 420], FLEX_ALIGN_CENTER
+    jne .g_flr_sh
+    shr edx, 1
+.g_flr_sh:
+    test edx, edx
+    jle .g_flr_next
+    mov r9d, edx
+    xor r8d, r8d
+    lea rax, [rbp - 496]
+    mov edi, [rax + r14 * 4]
+    lea rax, [rbp - 560]
+    mov esi, [rax + r14 * 4]
+    lea rax, [rbp - 624]
+    mov edx, [rax + r14 * 4]
+    lea rax, [rbp - 688]
+    mov ecx, [rax + r14 * 4]
+    call lay_shift_range
+.g_flr_next:
+    inc r14d
+    jmp .g_flr_loop
+.g_flr_y:
     mov eax, [rbp - 64]
     cmp dword [rbp - 72], 0
     je .g_set_cur_y
@@ -5165,7 +5570,7 @@ lay_layout_grid:
     mov ecx, [rax + LAY_HIT_COUNT]
     mov [rbx + LCTX_LINE_START_H], ecx
 .done:
-    add rsp, 464
+    add rsp, 800
     pop r15
     pop r14
     pop r13
@@ -6764,6 +7169,8 @@ lay_walk_node:
     mov dword [rsp + 324], 0    ; container_mode = 0
     mov dword [rsp + 332], 0    ; is_details_closed = 0
     mov dword [rsp + 336], 0    ; is_unstyled_text_btn = 0
+    mov dword [rsp + 340], -1   ; bef_box_idx = -1
+    mov dword [rsp + 344], 0    ; saved_tbl_col_cnt = 0 (bit31 = active flag)
 
     ; Save containing block, font/line-height, text style, and shrink-to-fit tracking state
     mov eax, [rbx + LCTX_TSTYLE]
@@ -7493,6 +7900,9 @@ lay_walk_node:
 
     ; --- CSS display: table (for ANY element, e.g. <ul> in Acid2!) ---
 .tag_css_table:
+    ; Real HTML <table> elements always use .tag_table (extracts <thead> column widths!)
+    cmp r14d, TAG_TABLE
+    je .tag_table
     ; CSS2.1 §17.2.1: if display:table has NO table-row/table-cell children (e.g. <figure> with <a> + <figcaption>),
     ; treat children as stacked anonymous rows via .generic_block (preserves shrink-to-fit float:right!)
     mov edx, [r13 + NODE_FIRST_CHILD]
@@ -8026,19 +8436,6 @@ lay_walk_node:
     mov dword [rbx + LCTX_SCALE], 1
 .h1_wt:
     movzx eax, byte [r13 + NODE_STYLE_WEIGHT]
-    test eax, eax
-    jnz .h1_wt_set
-    mov r8, [rsp + 144]
-    test r8, r8
-    jz .h1_wt_set
-    test dword [r8 + CE_POS_MASK], CEPM_SERIF
-    jz .h1_wt_set
-    cmp dword [r8 + CE_FONT_SIZE], 36
-    jl .h1_wt_set
-    cmp dword [r8 + CE_FONT_WEIGHT], 500
-    jl .h1_wt_set
-    mov eax, 1
-.h1_wt_set:
     mov [rbx + LCTX_BOLD], eax
     mov dword [rsp + 60], 1
     jmp .gb_flt_check
@@ -8374,6 +8771,17 @@ lay_walk_node:
     test dword [r8 + CE_POS_MASK], CEPM_MT_SET
     jnz .tbl_mt_ok
 .tbl_def_mt:
+    ; Only add legacy 2px top margin on unstyled borderless HTML tables
+    xor eax, eax
+    test r8, r8
+    jz .tbl_m2
+    mov ecx, [r8 + CE_BT_W]
+    or ecx, [r8 + CE_BR_W]
+    or ecx, [r8 + CE_BB_W]
+    or ecx, [r8 + CE_BL_W]
+    test ecx, ecx
+    jnz .tbl_mt_ok
+.tbl_m2:
     mov eax, 2
 .tbl_mt_ok:
     mov edi, eax
@@ -8407,12 +8815,105 @@ lay_walk_node:
     mov eax, 4
 .tbl_mb_ok:
     mov [rsp + 64], eax
+    ; Extract column widths from table's first <tr> (inside <thead> or direct child) for CSS table-layout:fixed!
+    mov eax, [rel g_tbl_col_cnt]
+    or eax, 0x80000000          ; mark that this <table> node owns g_tbl_col_cnt restore
+    mov [rsp + 344], eax
+    mov dword [rel g_tbl_col_cnt], 0
+    mov edx, [r13 + NODE_FIRST_CHILD]
+.tbl_find_tr:
+    test edx, edx
+    js .check_box_bg
+    movsxd rax, edx
+    shl rax, 7
+    add rax, [rbx + LCTX_NODES]
+    cmp dword [rax + NODE_TYPE], NODE_ELEMENT
+    jne .tbl_ft_next
+    cmp dword [rax + NODE_TAG_ID], TAG_TR
+    je .tbl_got_tr
+    ; Descend 1 level into <thead> / <tbody> (TAG_UNKNOWN)
+    mov ecx, [rax + NODE_FIRST_CHILD]
+.tbl_sub_tr:
+    test ecx, ecx
+    js .tbl_ft_next
+    movsxd r8, ecx
+    shl r8, 7
+    add r8, [rbx + LCTX_NODES]
+    cmp dword [r8 + NODE_TYPE], NODE_ELEMENT
+    jne .tbl_st_n
+    cmp dword [r8 + NODE_TAG_ID], TAG_TR
+    je .tbl_got_tr_sub
+.tbl_st_n:
+    mov ecx, [r8 + NODE_NEXT_SIBLING]
+    jmp .tbl_sub_tr
+.tbl_got_tr_sub:
+    mov rax, r8
+.tbl_got_tr:
+    ; Collect CE_WIDTH of visible <th>/<td> children of first <tr> into g_tbl_col_spec[]
+    mov ecx, [rax + NODE_FIRST_CHILD]
+    xor esi, esi                ; col_i = 0
+.tbl_col_loop:
+    test ecx, ecx
+    js .tbl_col_done
+    cmp esi, 12
+    jge .tbl_col_done
+    movsxd r8, ecx
+    shl r8, 7
+    add r8, [rbx + LCTX_NODES]
+    cmp dword [r8 + NODE_TYPE], NODE_ELEMENT
+    jne .tbl_cn
+    cmp byte [r8 + NODE_STYLE_DISPLAY], DISPLAY_NONE
+    je .tbl_cn
+    test dword [r8 + NODE_FLAGS], NFLAG_HIDDEN
+    jnz .tbl_cn
+    mov edi, [r8 + NODE_TAG_ID]
+    cmp edi, TAG_TH
+    je .tbl_c_add
+    cmp edi, TAG_TD
+    jne .tbl_cn
+.tbl_c_add:
+    push rcx
+    push rsi
+    push r8
+    mov edi, ecx
+    call css_get_ext
+    pop r8
+    pop rsi
+    pop rcx
+    xor edx, edx
+    test rax, rax
+    jz .tbl_c_st
+    mov edx, [rax + CE_WIDTH]
+.tbl_c_st:
+    lea r9, [rel g_tbl_col_spec]
+    mov [r9 + rsi * 4], edx
+    inc esi
+.tbl_cn:
+    mov ecx, [r8 + NODE_NEXT_SIBLING]
+    jmp .tbl_col_loop
+.tbl_col_done:
+    mov [rel g_tbl_col_cnt], esi
     jmp .check_box_bg
+.tbl_ft_next:
+    mov edx, [rax + NODE_NEXT_SIBLING]
+    jmp .tbl_find_tr
 
     ; --- <tr> ---
 .tag_tr:
     xor edi, edi
     call lay_flush_line
+    ; CSS2.1 §17.5: table-row with height:0 !important collapses cleanly with zero visual output!
+    mov r8, [rsp + 144]
+    test r8, r8
+    jz .tr_vis
+    test dword [r8 + CE_POS_MASK], CEPM_HEIGHT_ZERO
+    jnz .restore_ctx
+.tr_vis:
+    ; CSS2.1 §17.5.1: padding does not apply to table-row (<tr>)!
+    mov dword [r13 + NODE_STYLE_P_TOP], 0
+    mov dword [r13 + NODE_STYLE_P_BOT], 0
+    mov dword [r13 + NODE_STYLE_P_LEFT], 0
+    mov dword [r13 + NODE_STYLE_P_RIGHT], 0
     mov dword [rsp + 60], 1
     mov dword [rsp + 64], 0
     ; Propagate bgcolor from first <td> child if <tr> itself has no bg (e.g. HN orange header)
@@ -8966,10 +9467,28 @@ lay_walk_node:
     jz .img_chk_vp
     mov ecx, [r10 + CE_WIDTH]
     mov esi, [r10 + CE_HEIGHT]
-    test ecx, ecx
+    cmp ecx, 0
     jg .img_css_w
+    jl .img_css_wpct
     test esi, esi
     jle .img_chk_vp
+    jmp .img_css_honly
+.img_css_wpct:
+    ; Negative CE_WIDTH = percentage * -100 (e.g. -10000 = 100% of containing width)
+    neg ecx
+    mov eax, [rbx + LCTX_RIGHT_X]
+    sub eax, [rbx + LCTX_LEFT_X]
+    imul eax, ecx
+    mov ecx, 10000
+    xor edx, edx
+    div ecx
+    cmp eax, 1
+    jge .img_wp_ok
+    mov eax, 1
+.img_wp_ok:
+    mov ecx, eax
+    jmp .img_css_w
+.img_css_honly:
     ; width: auto, height: explicit -> iw = max(1, iw * CE_HEIGHT / ih), ih = CE_HEIGHT
     mov eax, r8d
     imul eax, esi
@@ -9072,7 +9591,14 @@ lay_walk_node:
     mov [rax + LITEM_H], r9d
     mov [rax + LITEM_LEN], r15d     ; image index
     mov [rax + LITEM_NODE_IDX], r12d
+    movzx ecx, byte [r13 + NODE_STYLE_RADIUS]
+    test ecx, ecx
+    jz .img_chk_link
+    shl ecx, 8
+    or ecx, LFLAG_ROUNDED
+    mov [rax + LITEM_FLAGS], ecx
 
+.img_chk_link:
     ; Register HKIND_LINK if inside <a>
     mov ecx, [rbx + LCTX_LINK_NODE]
     test ecx, ecx
@@ -9619,15 +10145,43 @@ lay_walk_node:
     mov r15d, r14d
 
 .itb_height:
-    mov r10d, 34                ; default height
+    mov r10d, 32                ; default bordered input height
     mov r8, [rsp + 144]
     test r8, r8
     jz .itb_blk_chk
     mov eax, [r8 + CE_HEIGHT]
-    cmp eax, 22
-    jl .itb_blk_chk
+    cmp eax, 18
+    jl .itb_nat_h
     cmp eax, 64
-    jg .itb_blk_chk
+    jg .itb_nat_h
+    mov r10d, eax
+    jmp .itb_blk_chk
+.itb_nat_h:
+    ; Borderless <input> inside styled wrapper (e.g. Go to file): size to line-height + padding (26..30px)!
+    mov ecx, [r8 + CE_BT_W]
+    or ecx, [r8 + CE_BB_W]
+    test ecx, ecx
+    jnz .itb_blk_chk
+    mov eax, [r8 + CE_LINE_HEIGHT]
+    test eax, eax
+    jg .itb_nh_add
+    mov eax, [r8 + CE_FONT_SIZE]
+    test eax, eax
+    jg .itb_nh_fs
+    mov eax, 14
+.itb_nh_fs:
+    add eax, 6
+.itb_nh_add:
+    add eax, [r13 + NODE_STYLE_P_TOP]
+    add eax, [r13 + NODE_STYLE_P_BOT]
+    cmp eax, 24
+    jge .itb_nh_max
+    mov eax, 24
+.itb_nh_max:
+    cmp eax, 32
+    jle .itb_nh_set
+    mov eax, 32
+.itb_nh_set:
     mov r10d, eax
 .itb_blk_chk:
     mov [rsp + 116], r10d       ; save inp_h
@@ -9725,7 +10279,6 @@ lay_walk_node:
     add eax, ecx
     mov [rbx + LCTX_CUR_X], eax
     mov eax, [rsp + 116]
-    add eax, 8
     cmp eax, [rbx + LCTX_LINE_H]
     jle .itb_after_blk
     mov [rbx + LCTX_LINE_H], eax
@@ -10634,6 +11187,62 @@ lay_walk_node:
     test ecx, ecx
     jz .legacy_bdr
 
+    ; Uniform 4-side rounded border (border-radius > 0): emit crisp LKIND_RECT_OUTLINE with LFLAG_ROUNDED!
+    movzx esi, byte [r13 + NODE_STYLE_RADIUS]
+    test esi, esi
+    jz .per_side_bdr
+    mov ecx, [r9 + CE_BT_W]
+    test ecx, ecx
+    jle .per_side_bdr
+    cmp ecx, [r9 + CE_BR_W]
+    jne .per_side_bdr
+    cmp ecx, [r9 + CE_BB_W]
+    jne .per_side_bdr
+    cmp ecx, [r9 + CE_BL_W]
+    jne .per_side_bdr
+    mov edi, [r9 + CE_BT_COL]
+    test edi, 0xFF000000
+    jz .per_side_bdr
+    cmp edi, [r9 + CE_BR_COL]
+    jne .per_side_bdr
+    cmp edi, [r9 + CE_BB_COL]
+    jne .per_side_bdr
+    cmp edi, [r9 + CE_BL_COL]
+    jne .per_side_bdr
+    push r9
+    push rcx
+    push rdi
+    push rsi
+    call lay_alloc_item
+    pop rsi                     ; radius
+    pop rdi                     ; border_col
+    pop rcx                     ; border_w
+    pop r9
+    test rax, rax
+    jz .box_pad
+    mov [rsp + 52], edx         ; border_item_idx (height/width patched cleanly in .ac_block!)
+    mov dword [rax + LITEM_KIND], LKIND_RECT_OUTLINE
+    mov edx, [rsp + 192]
+    mov [rax + LITEM_X], edx
+    mov edx, [rsp + 56]
+    mov [rax + LITEM_Y], edx
+    mov edx, [rsp + 196]
+    mov [rax + LITEM_W], edx
+    mov dword [rax + LITEM_H], 0
+    mov [rax + LITEM_FG], edi
+    mov [rax + LITEM_NODE_IDX], r12d
+    cmp ecx, 15
+    jle .rbw_ok
+    mov ecx, 15
+.rbw_ok:
+    shl ecx, 16
+    shl esi, 8
+    or ecx, esi
+    or ecx, LFLAG_ROUNDED
+    mov [rax + LITEM_FLAGS], ecx
+    jmp .box_pad
+
+.per_side_bdr:
     ; Emit up to 4 per-side border rects (heights/bottom-Y patched in .ac_block!)
     ; Top border
     mov ecx, [r9 + CE_BT_W]
@@ -10802,7 +11411,12 @@ lay_walk_node:
     mov eax, 4
     jmp .bp_t
 .bp_pt_leg:
-    ; Default 6px padding ONLY if node had no explicit border-width/height/padding
+    ; Only inject legacy default 6px vertical padding for <pre>/<blockquote> without explicit CSS padding
+    cmp r14d, TAG_PRE
+    je .bp_pt_chk
+    cmp r14d, TAG_BLOCKQUOTE
+    jne .bp_t
+.bp_pt_chk:
     test r9, r9
     jz .bp_t6
     mov ecx, [r9 + CE_HEIGHT]
@@ -10847,6 +11461,11 @@ lay_walk_node:
     mov eax, 4
     jmp .bp_b
 .bp_pb_leg:
+    cmp r14d, TAG_PRE
+    je .bp_pb_chk
+    cmp r14d, TAG_BLOCKQUOTE
+    jne .bp_b
+.bp_pb_chk:
     test r9, r9
     jz .bp_b6
     mov ecx, [r9 + CE_HEIGHT]
@@ -10972,6 +11591,32 @@ lay_walk_node:
     ; Inline Horizontal Margin/Padding Helper (<a>, <b>, <span>, inline divs)
     ; ------------------------------------------------------------------------
 .inline_walk:
+    ; Inline background pill (e.g. <span style="background: #262626; padding: 2px 6px; border-radius: 4px">)
+    test byte [r13 + NODE_STYLE_FLAGS], SFLAG_HAS_BG
+    jz .iw_ml
+    mov ecx, [r13 + NODE_STYLE_BG]
+    test ecx, 0xFF000000
+    jz .iw_ml
+    push rcx
+    call lay_alloc_item
+    pop rcx
+    test rax, rax
+    jz .iw_ml
+    mov [rsp + 48], edx         ; box_item_idx (patched tightly around inline text in .after_children!)
+    mov dword [rax + LITEM_KIND], LKIND_RECT
+    mov dword [rax + LITEM_X], 0
+    mov dword [rax + LITEM_Y], 0
+    mov dword [rax + LITEM_W], 0
+    mov dword [rax + LITEM_H], 0
+    mov [rax + LITEM_BG], ecx
+    mov [rax + LITEM_NODE_IDX], r12d
+    movzx ecx, byte [r13 + NODE_STYLE_RADIUS]
+    test ecx, ecx
+    jz .iw_ml
+    shl ecx, 8
+    or ecx, LFLAG_ROUNDED
+    mov [rax + LITEM_FLAGS], ecx
+.iw_ml:
     mov eax, [r13 + NODE_STYLE_M_LEFT]
     add eax, [r13 + NODE_STYLE_P_LEFT]
     test eax, eax
@@ -11035,16 +11680,49 @@ lay_walk_node:
     mov dword [rel g_flt_right_end_y], 0
 
 .wc_before_pseudo:
-    ; Emit optional ::before pseudo-element (styled box and/or text content)
+    ; Emit optional ::before pseudo-element!
+    ; CEPF_ABS ::before boxes are allocated BEFORE children (painting BEHIND them per CSS Appendix E!)
+    ; and patched with finalized box geometry in .ac_block!
     mov r8, [rsp + 144]
     test r8, r8
     jz .wc_dispatch
     test dword [r8 + CE_POS_MASK], CEPM_BEF_BOX
     jz .wc_bef_txt
+    test dword [r8 + CE_BEF_FLAGS], CEPF_ABS
+    jnz .wc_bef_abs
     lea rdi, [r8 + CE_BEF_BT_W]
     mov esi, r12d
     call lay_emit_pseudo_box
     mov r8, [rsp + 144]
+    jmp .wc_bef_txt
+.wc_bef_abs:
+    mov edi, [r8 + CE_BEF_BG]
+    test edi, 0xFF000000
+    jz .wc_bef_txt
+    push r8
+    push rdi
+    call lay_alloc_item
+    pop rdi                     ; bg_col
+    pop r8
+    test rax, rax
+    jz .wc_bef_txt
+    mov [rsp + 340], edx        ; bef_box_idx (patched in .ac_block!)
+    mov dword [rax + LITEM_KIND], LKIND_RECT
+    mov ecx, [rsp + 192]        ; box_x0
+    mov [rax + LITEM_X], ecx
+    mov ecx, [rsp + 56]         ; box_start_y
+    mov [rax + LITEM_Y], ecx
+    mov ecx, [rsp + 196]        ; box_w
+    mov [rax + LITEM_W], ecx
+    mov dword [rax + LITEM_H], 0
+    mov [rax + LITEM_BG], edi
+    mov [rax + LITEM_NODE_IDX], r12d
+    movzx ecx, byte [r13 + NODE_STYLE_RADIUS]
+    test ecx, ecx
+    jz .wc_bef_txt
+    shl ecx, 8
+    or ecx, LFLAG_ROUNDED
+    mov [rax + LITEM_FLAGS], ecx
 .wc_bef_txt:
     mov esi, [r8 + CE_BEFORE_LEN]
     test esi, esi
@@ -11099,12 +11777,14 @@ lay_walk_node:
     jmp .ch_loop
 
 .wc_after_pseudo:
-    ; Emit optional ::after pseudo-element (styled box and/or text content)
+    ; Emit optional ::after pseudo-element (defer CEPF_ABS and CEPF_INLINE boxes to .ac_block!)
     mov r8, [rsp + 144]
     test r8, r8
     jz .after_children
     test dword [r8 + CE_POS_MASK], CEPM_AFT_BOX
     jz .wc_aft_txt
+    test dword [r8 + CE_AFT_FLAGS], (CEPF_ABS | CEPF_INLINE)
+    jnz .wc_aft_txt             ; deferred to .ac_block!
     lea rdi, [r8 + CE_AFT_BT_W]
     mov esi, r12d
     call lay_emit_pseudo_box
@@ -11130,6 +11810,65 @@ lay_walk_node:
 .after_children:
     cmp dword [rsp + 60], 0     ; is_block?
     jne .ac_block
+    ; Patch inline background pill rect (if allocated in .inline_walk) to wrap emitted inline text!
+    mov edx, [rsp + 48]
+    test edx, edx
+    js .ac_inl_mr
+    mov r9, [rbx + LCTX_LAY]
+    mov r10, [r9 + LAY_ITEMS_PTR]
+    mov ecx, [rsp + 284]        ; children_istart
+    mov r11d, [r9 + LAY_ITEM_COUNT]
+    mov r14d, 0x7FFFFFFF        ; min_x
+    mov r15d, -0x7FFFFFFF       ; max_r
+    mov esi, 0x7FFFFFFF         ; min_y
+    mov edi, -0x7FFFFFFF        ; max_b
+.ibp_scan:
+    cmp ecx, r11d
+    jge .ibp_done
+    movsxd rax, ecx
+    shl rax, 6
+    cmp dword [r10 + rax + LITEM_KIND], LKIND_TEXT
+    jne .ibp_next
+    mov r8d, [r10 + rax + LITEM_X]
+    cmp r8d, r14d
+    cmovl r14d, r8d
+    add r8d, [r10 + rax + LITEM_W]
+    cmp r8d, r15d
+    cmovg r15d, r8d
+    mov r8d, [r10 + rax + LITEM_Y]
+    cmp r8d, esi
+    cmovl esi, r8d
+    add r8d, [r10 + rax + LITEM_H]
+    cmp r8d, edi
+    cmovg edi, r8d
+.ibp_next:
+    inc ecx
+    jmp .ibp_scan
+.ibp_done:
+    cmp r14d, r15d
+    jge .ibp_kill
+    movsxd rdx, edx
+    shl rdx, 6
+    mov eax, [r13 + NODE_STYLE_P_LEFT]
+    sub r14d, eax
+    mov ecx, [r13 + NODE_STYLE_P_RIGHT]
+    add r15d, ecx
+    sub r15d, r14d              ; pill_w
+    mov eax, [r13 + NODE_STYLE_P_TOP]
+    sub esi, eax
+    mov ecx, [r13 + NODE_STYLE_P_BOT]
+    add edi, ecx
+    sub edi, esi                ; pill_h
+    mov [r10 + rdx + LITEM_X], r14d
+    mov [r10 + rdx + LITEM_Y], esi
+    mov [r10 + rdx + LITEM_W], r15d
+    mov [r10 + rdx + LITEM_H], edi
+    jmp .ac_inl_mr
+.ibp_kill:
+    movsxd rdx, edx
+    shl rdx, 6
+    mov dword [r10 + rdx + LITEM_KIND], 0
+.ac_inl_mr:
     ; Apply trailing inline margin-right + padding-right
     mov eax, [rsp + 108]
     test eax, eax
@@ -11604,7 +12343,21 @@ lay_walk_node:
     js .patch_bg_img
     movsxd rdx, edx
     shl rdx, 6
-    mov [rsi + rdx + LITEM_H], ecx
+    mov eax, ecx                ; total_h
+    ; Honor CSS clip-path: inset(Ypx ... round Rpx) on background rect!
+    mov r8, [rsp + 144]
+    test r8, r8
+    jz .pbg_st
+    mov edi, [r8 + CE_CLIP_INSET_Y]
+    test edi, edi
+    jle .pbg_st
+    lea r9d, [edi + edi]
+    cmp eax, r9d
+    jle .pbg_st
+    add [rsi + rdx + LITEM_Y], edi
+    sub eax, r9d
+.pbg_st:
+    mov [rsi + rdx + LITEM_H], eax
 .patch_bg_img:
     mov edx, [rsp + 188]        ; bg_img_idx
     test edx, edx
@@ -11661,10 +12414,202 @@ lay_walk_node:
 .patch_bdr:
     mov edx, [rsp + 52]         ; border_item_idx
     test edx, edx
-    js .patch_abs_h100
+    js .emit_deferred_pseudo
     movsxd rdx, edx
     shl rdx, 6
     mov [rsi + rdx + LITEM_H], ecx
+
+.emit_deferred_pseudo:
+    ; Patch pre-allocated CEPF_ABS ::before box (painted BEHIND children!) and emit deferred ::after!
+    mov r8, [rsp + 144]
+    test r8, r8
+    jz .patch_abs_h100
+
+    ; --- Patch pre-allocated ::before (CEPF_ABS) ---
+    mov edx, [rsp + 340]        ; bef_box_idx
+    test edx, edx
+    js .edp_aft
+    mov r9, [rbx + LCTX_LAY]
+    mov r10, [r9 + LAY_ITEMS_PTR]
+    movsxd rdx, edx
+    shl rdx, 6
+    add r10, rdx                ; LayoutItem* for ::before
+    mov eax, [rsp + 192]        ; box_x0
+    mov [r10 + LITEM_X], eax
+    mov eax, [rsp + 196]        ; box_w
+    mov [r10 + LITEM_W], eax
+    mov esi, [r8 + CE_BEF_H]
+    test esi, esi
+    jg .edpb_h_ok
+    mov esi, ecx                ; top:0; bottom:0 -> fill full box_total_h!
+.edpb_h_ok:
+    mov [r10 + LITEM_H], esi
+    mov r9d, [r8 + CE_BEF_FLAGS]
+    mov edx, [rsp + 56]         ; box_start_y
+    test r9d, CEPF_TOP
+    jnz .edpb_top
+    test r9d, CEPF_BOT
+    jz .edpb_y_ok
+    add edx, ecx
+    sub edx, esi
+    sub edx, [r8 + CE_BEF_OFF_Y]
+    jmp .edpb_y_ok
+.edpb_top:
+    test r9d, CEPF_BOT
+    jnz .edpb_y_ok
+    add edx, [r8 + CE_BEF_OFF_Y]
+.edpb_y_ok:
+    mov [r10 + LITEM_Y], edx
+
+.edp_aft:
+    test dword [r8 + CE_POS_MASK], CEPM_AFT_BOX
+    jz .patch_abs_h100
+    mov eax, [r8 + CE_AFT_FLAGS]
+    test eax, CEPF_ABS
+    jnz .edpa_abs
+    test eax, CEPF_INLINE
+    jz .patch_abs_h100
+
+    ; --- Deferred inline-block ::after separator (e.g. rotated 1px border-right "/") ---
+    mov edi, [r8 + CE_AFT_BR_COL]
+    mov esi, [r8 + CE_AFT_BR_W]
+    test esi, esi
+    jg .edpa_i_col
+    mov edi, [r8 + CE_AFT_BL_COL]
+    mov esi, [r8 + CE_AFT_BL_W]
+.edpa_i_col:
+    test esi, esi
+    jle .patch_abs_h100
+    test edi, 0xFF000000
+    jz .patch_abs_h100
+    ; Compute max child right X inside [children_istart .. LAY_ITEM_COUNT)
+    mov r9, [rbx + LCTX_LAY]
+    mov r10, [r9 + LAY_ITEMS_PTR]
+    mov edx, [rsp + 284]        ; children_istart
+    mov r11d, [r9 + LAY_ITEM_COUNT]
+    mov r15d, [rsp + 192]       ; fallback box_x0
+.edpa_mr_loop:
+    cmp edx, r11d
+    jge .edpa_mr_done
+    movsxd rax, edx
+    shl rax, 6
+    cmp dword [r10 + rax + LITEM_KIND], 0
+    je .edpa_mr_n
+    mov esi, [r10 + rax + LITEM_X]
+    add esi, [r10 + rax + LITEM_W]
+    cmp esi, r15d
+    cmovg r15d, esi
+.edpa_mr_n:
+    inc edx
+    jmp .edpa_mr_loop
+.edpa_mr_done:
+    mov esi, [r8 + CE_AFT_H]
+    cmp esi, 4
+    jge .edpa_ih_ok
+    mov esi, 11
+.edpa_ih_ok:
+    push rcx
+    push r8
+    push rdi
+    push rsi
+    push r15
+    call lay_alloc_item
+    pop r15                     ; max_r
+    pop rsi                     ; sep_h
+    pop rdi                     ; col
+    pop r8                      ; ext
+    pop rcx                     ; box_total_h
+    test rax, rax
+    jz .patch_abs_h100
+    ; Vertically center sep_h inside box_total_h
+    mov edx, ecx
+    sub edx, esi
+    sar edx, 1
+    add edx, [rsp + 56]         ; y_top
+    add r15d, 6                 ; 6px leading gap
+    test dword [r8 + CE_AFT_FLAGS], CEPF_ROTATED
+    jz .edpa_vert
+    mov dword [rax + LITEM_KIND], LKIND_SLANT_LINE
+    mov [rax + LITEM_X], r15d
+    mov [rax + LITEM_Y], edx
+    mov dword [rax + LITEM_W], 3 ; 15-deg slant over ~11px
+    mov [rax + LITEM_H], esi
+    mov [rax + LITEM_FG], edi
+    mov [rax + LITEM_NODE_IDX], r12d
+    jmp .patch_abs_h100
+.edpa_vert:
+    mov dword [rax + LITEM_KIND], LKIND_RECT
+    mov [rax + LITEM_X], r15d
+    mov [rax + LITEM_Y], edx
+    mov dword [rax + LITEM_W], 1
+    mov [rax + LITEM_H], esi
+    mov [rax + LITEM_BG], edi
+    mov [rax + LITEM_NODE_IDX], r12d
+    jmp .patch_abs_h100
+
+.edpa_abs:
+    ; --- Deferred position:absolute ::after (e.g. active tab #fd8c73 underline!) ---
+    mov edi, [r8 + CE_AFT_BG]
+    test edi, 0xFF000000
+    jz .patch_abs_h100
+    push rcx
+    push r8
+    push rdi
+    push rax
+    call lay_alloc_item
+    pop r9                      ; aft_flags
+    pop rdi                     ; bg_col
+    pop r8                      ; ext
+    pop rcx                     ; box_total_h
+    test rax, rax
+    jz .patch_abs_h100
+    mov dword [rax + LITEM_KIND], LKIND_RECT
+    mov edx, [rsp + 192]        ; box_x0
+    mov [rax + LITEM_X], edx
+    mov edx, [rsp + 196]        ; box_w
+    mov [rax + LITEM_W], edx
+    mov esi, [r8 + CE_AFT_H]
+    test esi, esi
+    jg .edpaa_h_ok
+    mov esi, ecx
+.edpaa_h_ok:
+    mov edx, [rsp + 56]         ; box_start_y
+    test r9d, CEPF_TOP
+    jnz .edpaa_top
+    test r9d, CEPF_BOT
+    jz .edpaa_y_ok
+    add edx, ecx
+    sub edx, esi
+    sub edx, [r8 + CE_AFT_OFF_Y]
+    jmp .edpaa_y_ok
+.edpaa_top:
+    test r9d, CEPF_BOT
+    jnz .edpaa_y_ok
+    add edx, [r8 + CE_AFT_OFF_Y]
+.edpaa_y_ok:
+    ; Honor host CE_CLIP_INSET_Y & border-radius on full-box ::after overlays (e.g. skeleton shimmer)
+    cmp dword [r8 + CE_AFT_H], 0
+    jg .edpaa_st
+    mov r10d, [r8 + CE_CLIP_INSET_Y]
+    test r10d, r10d
+    jle .edpaa_rad
+    lea r11d, [r10d + r10d]
+    cmp esi, r11d
+    jle .edpaa_rad
+    add edx, r10d
+    sub esi, r11d
+.edpaa_rad:
+    movzx r10d, byte [r13 + NODE_STYLE_RADIUS]
+    test r10d, r10d
+    jz .edpaa_st
+    shl r10d, 8
+    or r10d, LFLAG_ROUNDED
+    mov [rax + LITEM_FLAGS], r10d
+.edpaa_st:
+    mov [rax + LITEM_H], esi
+    mov [rax + LITEM_Y], edx
+    mov [rax + LITEM_BG], edi
+    mov [rax + LITEM_NODE_IDX], r12d
 
 .patch_abs_h100:
     ; CSS2.1 §10.6.4: if this is a positioned containing block, resolve any deferred abs height:100% backdrops!
@@ -12067,6 +13012,13 @@ lay_walk_node:
     mov [rbx + LCTX_LINE_MAX_X], eax
 
 .epilogue:
+    ; Restore outer table fixed column count if this node was a <table>
+    mov eax, [rsp + 344]
+    test eax, 0x80000000
+    jz .ep_dec
+    and eax, 0x7FFFFFFF
+    mov [rel g_tbl_col_cnt], eax
+.ep_dec:
     dec dword [rbx + LCTX_DEPTH]
     add rsp, 368
     pop r15
@@ -12878,6 +13830,8 @@ layout_paint:
     je .paint_bg_image
     cmp eax, LKIND_MASK_IMAGE
     je .paint_mask_image
+    cmp eax, LKIND_SLANT_LINE
+    je .paint_slant_line
     cmp eax, LKIND_CANVAS
     je .paint_canvas
     cmp eax, LKIND_INPUT
@@ -13158,7 +14112,7 @@ layout_paint:
     jmp .next_item
 
 .paint_outline:
-    ; Support multi-pixel CSS border-width (bits 16..22 of LITEM_FLAGS) + opacity
+    ; Support rounded outline (LFLAG_ROUNDED + radius in bits 8..15), multi-pixel border-width (bits 16..19) + opacity
     mov eax, [rcx + LITEM_FG]
     push rcx
     mov ecx, [rcx + LITEM_FLAGS]
@@ -13166,6 +14120,29 @@ layout_paint:
     pop rcx
     mov r9d, eax                ; blended border color
     mov eax, [rcx + LITEM_FLAGS]
+    test eax, LFLAG_ROUNDED
+    jz .po_sharp
+    mov r10d, eax
+    shr r10d, 8
+    and r10d, 0xFF              ; radius
+    mov r11d, eax
+    shr r11d, 16
+    and r11d, 0x0F              ; border_w
+    test r11d, r11d
+    jnz .po_r_go
+    mov r11d, 1
+.po_r_go:
+    sub rsp, 16
+    mov [rsp + 0], r10          ; radius
+    mov [rsp + 8], r11          ; thickness
+    mov rdi, r12
+    mov esi, [rcx + LITEM_X]
+    mov r8d, [rcx + LITEM_H]
+    mov ecx, [rcx + LITEM_W]
+    call fb_draw_rounded_rect_outline
+    add rsp, 16
+    jmp .next_item
+.po_sharp:
     shr eax, 16
     and eax, 0x0F               ; border_w (0 or 1 = 1px, 2..15 = thick border)
     cmp eax, 1
@@ -13376,6 +14353,9 @@ layout_paint:
     mov esi, [rcx + LITEM_X]
     mov r8d, [rcx + LITEM_H]
     mov r9, [r10 + IMG_PIXELS]
+    mov eax, [rcx + LITEM_FLAGS]
+    test eax, LFLAG_ROUNDED
+    jnz .pimg_rounded
     mov ecx, [rcx + LITEM_W]
     mov eax, [r10 + IMG_HEIGHT]
     push rax                    ; [rsp+16] = src_h
@@ -13383,6 +14363,34 @@ layout_paint:
     push rax                    ; [rsp+8] = src_w
     call fb_blit_image_scaled
     add rsp, 16
+    jmp .next_item
+.pimg_rounded:
+    shr eax, 8
+    and eax, 0xFF               ; radius
+    sub rsp, 32                 ; 16-byte aligned!
+    mov r11d, [r10 + IMG_WIDTH]
+    mov [rsp + 0], r11          ; [rsp+8] at callee = src_w
+    mov r11d, [r10 + IMG_HEIGHT]
+    mov [rsp + 8], r11          ; [rsp+16] at callee = src_h
+    mov [rsp + 16], rax         ; [rsp+24] at callee = radius
+    mov ecx, [rcx + LITEM_W]
+    call fb_blit_image_scaled_r
+    add rsp, 32
+    jmp .next_item
+
+.paint_slant_line:
+    mov eax, [rcx + LITEM_FG]
+    push rcx
+    mov ecx, [rcx + LITEM_FLAGS]
+    call lay_blend_opacity
+    pop rcx
+    mov r9d, eax                ; color
+    mov rdi, r12
+    mov esi, [rcx + LITEM_X]
+    ; edx = screen_y
+    mov r8d, [rcx + LITEM_W]    ; slant_dx
+    mov ecx, [rcx + LITEM_H]    ; h
+    call fb_draw_slant_line
     jmp .next_item
 
 .paint_bg_image:
@@ -13427,8 +14435,39 @@ layout_paint:
     cmp r9d, [rcx + LITEM_H]
     jle .pbi_nr_tile
 .pbi_scale_fit:
-    ; Compute contain box (dst_w, dst_h) inside (LITEM_W, LITEM_H)
+    ; Compute contain box (dst_w, dst_h) inside (LITEM_W, LITEM_H), honoring CE_BG_SIZE_W!
     mov eax, [rcx + LITEM_W]
+    mov edi, [rcx + LITEM_NODE_IDX]
+    test edi, edi
+    js .pbi_w_ready
+    push rax
+    push rcx
+    push rdx
+    push r8
+    push r9
+    push r10
+    call css_get_ext
+    mov r11, rax
+    pop r10
+    pop r9
+    pop r8
+    pop rdx
+    pop rcx
+    pop rax
+    test r11, r11
+    jz .pbi_w_ready
+    mov esi, [r11 + CE_BG_SIZE_W]
+    test esi, esi
+    jz .pbi_w_ready
+    jg .pbi_bgsz_pos
+    ; Negative CE_BG_SIZE_W: calc(100% - Xpx) -> subtract -esi from box_w!
+    add eax, esi
+    jmp .pbi_w_ready
+.pbi_bgsz_pos:
+    cmp esi, eax
+    jge .pbi_w_ready
+    mov eax, esi
+.pbi_w_ready:
     cmp eax, 8
     jl .pbi_nr_tile
     mov esi, [rcx + LITEM_H]

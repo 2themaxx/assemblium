@@ -205,9 +205,15 @@ attr_method:    db "method"
 attr_name:      db "name"
 attr_type:      db "type"
 attr_value:     db "value"
+attr_srcset:    db "srcset"
 str_stylesheet: db "stylesheet"
 str_print:      db "print"
 str_dark_media: db "dark"
+str_picture:    db "picture"
+str_source:     db "source"
+str_img_png:    db "image/png"
+str_img_jpeg:   db "image/jpeg"
+str_max_width:  db "max-width"
 str_submit:     db "submit"
 str_post:       db "post"
 str_https_pre:  db "https://"
@@ -2568,6 +2574,151 @@ browser_load_subresources:
 .is_img:
     cmp dword [rsp + URL_SIZE + 20], 64
     jae .scan_next
+
+    ; HTML5 <picture><source srcset="..." type="image/png|jpeg" media="..."> selection
+    mov eax, [r14 + NODE_PARENT]
+    test eax, eax
+    js .img_plain_src
+    cmp eax, [r12 + DOC_NODE_COUNT]
+    jae .img_plain_src
+    mov rdx, rax
+    shl rdx, 7
+    add rdx, [r12 + DOC_NODES_PTR]
+    cmp dword [rdx + NODE_TYPE], NODE_ELEMENT
+    jne .img_plain_src
+    cmp dword [rdx + NODE_TAG_ID], TAG_PICTURE
+    jne .img_plain_src
+
+    ; Walk children of <picture> looking for first matching <source> (PNG/JPEG, light/desktop media)
+    mov r15d, [rdx + NODE_FIRST_CHILD]
+.pic_src_lp:
+    test r15d, r15d
+    js .img_plain_src
+    cmp r15d, r13d
+    je .img_plain_src
+    cmp r15d, [r12 + DOC_NODE_COUNT]
+    jae .img_plain_src
+    mov rax, r15
+    shl rax, 7
+    add rax, [r12 + DOC_NODES_PTR]
+    mov edx, [rax + NODE_NEXT_SIBLING]
+    push rdx                        ; save next_sib
+    cmp dword [rax + NODE_TYPE], NODE_ELEMENT
+    jne .pic_src_next
+    cmp dword [rax + NODE_TAG_ID], TAG_SOURCE
+    jne .pic_src_next
+
+    ; Check type attr (if present, accept image/png or image/jpeg only)
+    mov rdi, r12
+    mov esi, r15d
+    lea rdx, [rel attr_type]
+    mov ecx, 4
+    lea r8, [rsp + URL_SIZE + 8]
+    lea r9, [rsp + URL_SIZE + 16]
+    call dom_get_attr
+    test rax, rax
+    jz .pic_chk_media
+    mov rdi, [rsp + URL_SIZE + 8]
+    mov rsi, [rsp + URL_SIZE + 16]
+    lea rdx, [rel str_img_png]
+    mov ecx, 9
+    call str_eq_ci
+    test rax, rax
+    jnz .pic_chk_media
+    mov rdi, [rsp + URL_SIZE + 8]
+    mov rsi, [rsp + URL_SIZE + 16]
+    lea rdx, [rel str_img_jpeg]
+    mov ecx, 10
+    call str_eq_ci
+    test rax, rax
+    jz .pic_src_next
+
+.pic_chk_media:
+    ; Check media attr: skip dark-scheme or narrow max-width sources on desktop viewport
+    mov rdi, r12
+    mov esi, r15d
+    lea rdx, [rel attr_media]
+    mov ecx, 5
+    lea r8, [rsp + URL_SIZE + 8]
+    lea r9, [rsp + URL_SIZE + 16]
+    call dom_get_attr
+    test rax, rax
+    jz .pic_get_srcset
+    mov rdi, [rsp + URL_SIZE + 8]
+    mov rsi, [rsp + URL_SIZE + 16]
+    lea rdx, [rel str_dark_media]
+    mov ecx, 4
+    call str_find_substr_ci
+    test rax, rax
+    jns .pic_src_next
+    mov rdi, [rsp + URL_SIZE + 8]
+    mov rsi, [rsp + URL_SIZE + 16]
+    lea rdx, [rel str_max_width]
+    mov ecx, 9
+    call str_find_substr_ci
+    test rax, rax
+    jns .pic_src_next
+
+.pic_get_srcset:
+    mov rdi, r12
+    mov esi, r15d
+    lea rdx, [rel attr_srcset]
+    mov ecx, 6
+    lea r8, [rsp + URL_SIZE + 8]
+    lea r9, [rsp + URL_SIZE + 16]
+    call dom_get_attr
+    test rax, rax
+    jz .pic_src_next
+    mov rsi, [rsp + URL_SIZE + 8]
+    mov rcx, [rsp + URL_SIZE + 16]
+.ps_trim:
+    test rcx, rcx
+    jz .pic_src_next
+    movzx eax, byte [rsi]
+    cmp al, ' '
+    je .ps_tadv
+    cmp al, 9
+    je .ps_tadv
+    cmp al, 10
+    je .ps_tadv
+    cmp al, 13
+    jne .ps_tok
+.ps_tadv:
+    inc rsi
+    dec rcx
+    jmp .ps_trim
+.ps_tok:
+    xor edx, edx
+.ps_scan:
+    cmp rdx, rcx
+    jae .ps_done
+    movzx eax, byte [rsi + rdx]
+    cmp al, ' '
+    je .ps_done
+    cmp al, 9
+    je .ps_done
+    cmp al, 10
+    je .ps_done
+    cmp al, 13
+    je .ps_done
+    cmp al, ','
+    je .ps_done
+    inc rdx
+    jmp .ps_scan
+.ps_done:
+    test rdx, rdx
+    jz .pic_src_next
+    pop rax                         ; discard saved next_sib
+    mov [rsp + URL_SIZE], rsi
+    mov [rsp + URL_SIZE + 8], rdx
+    mov r15d, 2
+    jmp .queue_res
+
+.pic_src_next:
+    pop r15                         ; next_sib
+    jmp .pic_src_lp
+
+.img_plain_src:
     mov rdi, r12
     mov esi, r13d
     lea rdx, [rel attr_src]

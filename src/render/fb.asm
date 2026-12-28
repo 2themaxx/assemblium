@@ -45,11 +45,11 @@ section .text
 global fb_init, fb_resize, fb_free, fb_clear
 global fb_set_clip, fb_clear_clip
 global fb_fill_rect, fb_fill_rect_clipped, fb_draw_rect_outline
-global fb_fill_rounded_rect, fb_fill_rounded_rect_r, fb_draw_hline
+global fb_fill_rounded_rect, fb_fill_rounded_rect_r, fb_draw_rounded_rect_outline, fb_draw_hline, fb_draw_slant_line
 global fb_fill_linear_gradient, fb_fill_radial_gradient, fb_draw_box_shadow
 global fb_draw_char, fb_draw_text, fb_draw_text_bold, fb_draw_text_scaled, fb_draw_text_mono
 global fb_draw_text_styled, fb_measure_text_styled
-global fb_measure_text, fb_measure_text_scaled, fb_blit_image_scaled, fb_blit_image_tiled, fb_blit_alpha_mask
+global fb_measure_text, fb_measure_text_scaled, fb_blit_image_scaled, fb_blit_image_scaled_r, fb_blit_image_tiled, fb_blit_alpha_mask
 
 ; ----------------------------------------------------------------------------
 ; fb_init(rdi=fb_ptr, rsi=width, rdx=height) -> rax (0 ok, -1 err)
@@ -652,9 +652,9 @@ _fb_fill_rounded_core:
     shr eax, 1
     cmp r10d, eax
     cmovg r10d, eax
-    cmp r10d, 64
+    cmp r10d, 127
     jle .r_clamped
-    mov r10d, 64
+    mov r10d, 127
 .r_clamped:
     test r10d, r10d
     jle fb_fill_rect
@@ -4044,5 +4044,672 @@ fb_draw_text_styled:
     ret
 .ret_zero:
     xor eax, eax
+    ret
+
+; ----------------------------------------------------------------------------
+; fb_draw_rounded_rect_outline(rdi=fb_ptr, rsi=x, rdx=y, rcx=w, r8=h,
+;                              r9=color_argb, [rsp+8]=radius, [rsp+16]=thickness)
+; Crisp circular rounded-rectangle border with full clip & alpha blending.
+; Matches fb_fill_rounded_rect_r's exact circle chord geometry.
+; ----------------------------------------------------------------------------
+fb_draw_rounded_rect_outline:
+    mov r10d, [rsp + 8]         ; radius
+    mov r11d, [rsp + 16]        ; thickness
+    test ecx, ecx
+    jle .drro_ret
+    test r8d, r8d
+    jle .drro_ret
+    cmp r11d, 1
+    jge .drro_t_ok
+    mov r11d, 1
+.drro_t_ok:
+    cmp r11d, 15
+    jle .drro_t_cap
+    mov r11d, 15
+.drro_t_cap:
+    ; Clamp radius to min(w/2, h/2, 127)
+    mov eax, ecx
+    shr eax, 1
+    cmp r10d, eax
+    cmovg r10d, eax
+    mov eax, r8d
+    shr eax, 1
+    cmp r10d, eax
+    cmovg r10d, eax
+    cmp r10d, 127
+    jle .drro_r_cap
+    mov r10d, 127
+.drro_r_cap:
+    cmp r10d, 1
+    jle fb_draw_rect_outline
+
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    push rbp
+    sub rsp, 56                 ; 6 pushes + ret + 56 = 112 (16-byte aligned!)
+
+    ; [rsp+0]  = r
+    ; [rsp+4]  = t (thickness)
+    ; [rsp+8]  = two_r
+    ; [rsp+12] = four_r2
+    ; [rsp+16] = ri = max(0, r - t)
+    ; [rsp+20] = two_ri
+    ; [rsp+24] = four_ri2
+    ; [rsp+28] = i
+    ; [rsp+32] = out_dx
+    ; [rsp+36] = in_dx
+    mov rbx, rdi                ; fb
+    mov r12d, esi               ; x
+    mov r13d, edx               ; y
+    mov r14d, ecx               ; w
+    mov r15d, r8d               ; h
+    mov ebp, r9d                ; color
+    mov [rsp + 0], r10d         ; r
+    mov [rsp + 4], r11d         ; t
+    lea eax, [r10d + r10d]
+    mov [rsp + 8], eax          ; 2*r
+    imul eax, eax
+    mov [rsp + 12], eax         ; 4*r^2
+    mov eax, r10d
+    sub eax, r11d
+    test eax, eax
+    jns .drro_ri_ok
+    xor eax, eax
+.drro_ri_ok:
+    mov [rsp + 16], eax         ; ri
+    add eax, eax
+    mov [rsp + 20], eax         ; 2*ri
+    imul eax, eax
+    mov [rsp + 24], eax         ; 4*ri^2
+    mov dword [rsp + 28], 0     ; i = 0
+
+.drro_loop:
+    mov eax, [rsp + 28]
+    cmp eax, [rsp + 0]
+    jge .drro_sides
+
+    ; out_dx = (2*r - isqrt(4*r^2 - (2*r - 2*i - 1)^2)) >> 1
+    mov edx, [rsp + 8]
+    lea ecx, [eax + eax + 1]
+    sub edx, ecx
+    imul edx, edx
+    mov ecx, [rsp + 12]
+    sub ecx, edx
+    cvtsi2sd xmm0, ecx
+    sqrtsd xmm0, xmm0
+    cvttsd2si ecx, xmm0
+    mov edx, [rsp + 8]
+    sub edx, ecx
+    shr edx, 1
+    mov [rsp + 32], edx         ; out_dx
+
+    ; If i < t: draw full horizontal top & bottom span [x + out_dx .. x + w - out_dx)
+    cmp eax, [rsp + 4]
+    jge .drro_arc
+    lea ecx, [edx + edx]
+    mov eax, r14d
+    sub eax, ecx                ; span_w
+    jle .drro_next
+    push rax
+    mov rdi, rbx
+    lea esi, [r12d + edx]
+    mov edx, r13d
+    add edx, [rsp + 28 + 8]
+    mov ecx, eax
+    mov r8d, 1
+    mov r9d, ebp
+    call fb_fill_rect
+    pop rax
+    mov edx, [rsp + 32]
+    mov rdi, rbx
+    lea esi, [r12d + edx]
+    lea edx, [r13d + r15d - 1]
+    sub edx, [rsp + 28]
+    mov ecx, eax
+    mov r8d, 1
+    mov r9d, ebp
+    call fb_fill_rect
+    jmp .drro_next
+
+.drro_arc:
+    ; Compute inner_dx for row j = i - t on inner circle of radius ri
+    mov eax, [rsp + 28]
+    sub eax, [rsp + 4]          ; j = i - t
+    mov ecx, [rsp + 16]         ; ri
+    test ecx, ecx
+    jle .drro_in_flat
+    cmp eax, ecx
+    jge .drro_in_flat
+    mov edx, [rsp + 20]         ; 2*ri
+    lea ecx, [eax + eax + 1]
+    sub edx, ecx
+    imul edx, edx
+    mov ecx, [rsp + 24]         ; 4*ri^2
+    sub ecx, edx
+    cvtsi2sd xmm0, ecx
+    sqrtsd xmm0, xmm0
+    cvttsd2si ecx, xmm0
+    mov edx, [rsp + 20]
+    sub edx, ecx
+    shr edx, 1
+    add edx, [rsp + 4]          ; in_dx = t + inner_chord_dx
+    jmp .drro_in_ok
+.drro_in_flat:
+    mov edx, [rsp + 4]          ; in_dx = t
+.drro_in_ok:
+    ; Ensure at least t pixels wide (seg_w = max(t, in_dx - out_dx))
+    mov eax, edx
+    sub eax, [rsp + 32]
+    cmp eax, [rsp + 4]
+    jge .drro_sw_ok
+    mov eax, [rsp + 4]
+.drro_sw_ok:
+    ; Clamp seg_w so left & right don't overlap past center
+    mov ecx, r14d
+    shr ecx, 1
+    sub ecx, [rsp + 32]
+    cmp eax, ecx
+    jle .drro_sw_c
+    mov eax, ecx
+.drro_sw_c:
+    test eax, eax
+    jle .drro_next
+    mov [rsp + 36], eax         ; seg_w
+
+    ; Top-left arc pixel(s)
+    mov rdi, rbx
+    mov esi, r12d
+    add esi, [rsp + 32]
+    mov edx, r13d
+    add edx, [rsp + 28]
+    mov ecx, eax
+    mov r8d, 1
+    mov r9d, ebp
+    call fb_fill_rect
+
+    ; Top-right arc pixel(s)
+    mov rdi, rbx
+    mov esi, r12d
+    add esi, r14d
+    sub esi, [rsp + 32]
+    sub esi, [rsp + 36]
+    mov edx, r13d
+    add edx, [rsp + 28]
+    mov ecx, [rsp + 36]
+    mov r8d, 1
+    mov r9d, ebp
+    call fb_fill_rect
+
+    ; Bottom-left arc pixel(s)
+    mov rdi, rbx
+    mov esi, r12d
+    add esi, [rsp + 32]
+    lea edx, [r13d + r15d - 1]
+    sub edx, [rsp + 28]
+    mov ecx, [rsp + 36]
+    mov r8d, 1
+    mov r9d, ebp
+    call fb_fill_rect
+
+    ; Bottom-right arc pixel(s)
+    mov rdi, rbx
+    mov esi, r12d
+    add esi, r14d
+    sub esi, [rsp + 32]
+    sub esi, [rsp + 36]
+    lea edx, [r13d + r15d - 1]
+    sub edx, [rsp + 28]
+    mov ecx, [rsp + 36]
+    mov r8d, 1
+    mov r9d, ebp
+    call fb_fill_rect
+
+.drro_next:
+    inc dword [rsp + 28]
+    jmp .drro_loop
+
+.drro_sides:
+    ; Left & right vertical straight edges between y+r and y+h-r
+    mov eax, [rsp + 8]          ; 2*r
+    mov r8d, r15d
+    sub r8d, eax                ; mid_h = h - 2*r
+    jle .drro_done
+    push r8
+    mov rdi, rbx
+    mov esi, r12d
+    mov edx, r13d
+    add edx, [rsp + 0 + 8]
+    mov ecx, [rsp + 4 + 8]      ; t
+    mov r9d, ebp
+    call fb_fill_rect
+    pop r8
+    mov rdi, rbx
+    mov esi, r12d
+    add esi, r14d
+    sub esi, [rsp + 4]          ; x + w - t
+    mov edx, r13d
+    add edx, [rsp + 0]
+    mov ecx, [rsp + 4]          ; t
+    mov r9d, ebp
+    call fb_fill_rect
+
+.drro_done:
+    add rsp, 56
+    pop rbp
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+.drro_ret:
+    ret
+
+; ----------------------------------------------------------------------------
+; fb_blit_image_scaled_r(rdi=fb_ptr, rsi=dst_x, rdx=dst_y, rcx=dst_w, r8=dst_h,
+;                        r9=src_pixels, [rsp+8]=src_w, [rsp+16]=src_h, [rsp+24]=radius)
+; Scaled image blit with anti-aliased SDF rounded-corner / circular clipping!
+; ----------------------------------------------------------------------------
+fb_blit_image_scaled_r:
+    mov eax, [rsp + 24]         ; radius
+    test eax, eax
+    jle fb_blit_image_scaled
+    mov r10d, [rsp + 8]         ; src_w
+    mov r11d, [rsp + 16]        ; src_h
+    cmp qword [rdi + FB_PIXELS], 0
+    je .bir_ret
+    test r9, r9
+    jz .bir_ret
+    test ecx, ecx
+    jle .bir_ret
+    test r8d, r8d
+    jle .bir_ret
+    test r10d, r10d
+    jle .bir_ret
+    test r11d, r11d
+    jle .bir_ret
+
+    ; Clamp radius to min(dst_w/2, dst_h/2, 127)
+    push rdx
+    mov edx, ecx
+    shr edx, 1
+    cmp eax, edx
+    cmovg eax, edx
+    mov edx, r8d
+    shr edx, 1
+    cmp eax, edx
+    cmovg eax, edx
+    pop rdx
+    cmp eax, 127
+    jle .bir_r_ok
+    mov eax, 127
+.bir_r_ok:
+    test eax, eax
+    jle fb_blit_image_scaled
+
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    push rbp
+    sub rsp, 72                 ; 6 pushes + ret + 72 = 128 (16-byte aligned!)
+
+    ; [rsp+0]  = fb_ptr
+    ; [rsp+8]  = src_pixels
+    ; [rsp+16] = dst_x
+    ; [rsp+20] = dst_y
+    ; [rsp+24] = dst_w
+    ; [rsp+28] = dst_h
+    ; [rsp+32] = src_w
+    ; [rsp+36] = src_h
+    ; [rsp+40] = eff_x0
+    ; [rsp+44] = eff_x1
+    ; [rsp+48] = eff_y0
+    ; [rsp+52] = eff_y1
+    ; [rsp+56] = radius (i32)
+    ; [rsp+64] = r_dbl (f64)
+    mov [rsp + 0], rdi
+    mov [rsp + 8], r9
+    mov [rsp + 16], esi
+    mov [rsp + 20], edx
+    mov [rsp + 24], ecx
+    mov [rsp + 28], r8d
+    mov [rsp + 32], r10d
+    mov [rsp + 36], r11d
+    mov [rsp + 56], eax
+    cvtsi2sd xmm0, eax
+    movsd [rsp + 64], xmm0
+
+    call _fb_get_clip
+    cmp eax, r10d
+    jge .bir_done
+    cmp edx, r11d
+    jge .bir_done
+    mov [rsp + 40], eax
+    mov [rsp + 44], r10d
+    mov [rsp + 48], edx
+    mov [rsp + 52], r11d
+
+    xor r12d, r12d              ; dy = 0
+.bir_yloop:
+    cmp r12d, [rsp + 28]
+    jge .bir_done
+    mov eax, [rsp + 20]
+    add eax, r12d               ; py
+    cmp eax, [rsp + 48]
+    jl .bir_next_y
+    cmp eax, [rsp + 52]
+    jge .bir_done
+
+    mov rbx, [rsp + 0]
+    movsxd rdx, dword [rbx + FB_STRIDE]
+    movsxd r13, eax
+    imul r13, rdx
+    add r13, [rbx + FB_PIXELS]  ; dst_row
+
+    mov eax, r12d
+    imul eax, [rsp + 36]
+    xor edx, edx
+    div dword [rsp + 28]
+    mov ecx, [rsp + 32]
+    imul rax, rcx
+    shl rax, 2
+    add rax, [rsp + 8]
+    mov r14, rax                ; src_row
+
+    xor r15d, r15d              ; dx = 0
+.bir_xloop:
+    cmp r15d, [rsp + 24]
+    jge .bir_next_y
+    mov ebx, [rsp + 16]
+    add ebx, r15d               ; px
+    cmp ebx, [rsp + 40]
+    jl .bir_next_x
+    cmp ebx, [rsp + 44]
+    jge .bir_next_y
+
+    ; Compute SDF corner coverage (255 = inside, 0 = outside, 1..254 = AA edge)
+    mov eax, [rsp + 56]         ; r
+    mov r8d, 255                ; cov = 255
+    ; Check vertical corner zone: dy < r or dy >= dst_h - r
+    xor edx, edx                ; fy_mode (0=none, 1=top, 2=bot)
+    cmp r12d, eax
+    jl .bir_cy_top
+    mov ecx, [rsp + 28]
+    sub ecx, eax
+    cmp r12d, ecx
+    jl .bir_cov_ready           ; middle vertical band -> inside!
+    ; bottom corner: cy = dst_h - r, fy = (dy + 0.5) - (dst_h - r)
+    mov edx, r12d
+    sub edx, ecx
+    cvtsi2sd xmm1, edx
+    addsd xmm1, [rel fb_dbl_half]
+    jmp .bir_chk_cx
+.bir_cy_top:
+    ; top corner: cy = r, fy = r - (dy + 0.5)
+    mov edx, eax
+    sub edx, r12d
+    cvtsi2sd xmm1, edx
+    subsd xmm1, [rel fb_dbl_half]
+.bir_chk_cx:
+    ; Check horizontal corner zone: dx < r or dx >= dst_w - r
+    cmp r15d, eax
+    jl .bir_cx_left
+    mov ecx, [rsp + 24]
+    sub ecx, eax
+    cmp r15d, ecx
+    jl .bir_cov_ready           ; middle horizontal band -> inside!
+    mov edx, r15d
+    sub edx, ecx
+    cvtsi2sd xmm0, edx
+    addsd xmm0, [rel fb_dbl_half]
+    jmp .bir_sdf
+.bir_cx_left:
+    mov edx, eax
+    sub edx, r15d
+    cvtsi2sd xmm0, edx
+    subsd xmm0, [rel fb_dbl_half]
+.bir_sdf:
+    ; d = sqrt(fx*fx + fy*fy); cov_f = r - d + 0.5
+    mulsd xmm0, xmm0
+    mulsd xmm1, xmm1
+    addsd xmm0, xmm1
+    sqrtsd xmm0, xmm0
+    movsd xmm2, [rsp + 64]      ; r
+    subsd xmm2, xmm0
+    addsd xmm2, [rel fb_dbl_half]
+    xorpd xmm3, xmm3
+    ucomisd xmm2, xmm3
+    jbe .bir_next_x             ; completely outside corner circle!
+    ucomisd xmm2, [rel fb_dbl_one]
+    jae .bir_cov_ready          ; completely inside!
+    mulsd xmm2, [rel fb_dbl_256]
+    cvttsd2si r8d, xmm2
+    cmp r8d, 255
+    jle .bir_cov_min
+    mov r8d, 255
+.bir_cov_min:
+    test r8d, r8d
+    jle .bir_next_x
+
+.bir_cov_ready:
+    ; Sample source pixel: sx = (dx * src_w) / dst_w
+    mov eax, r15d
+    imul eax, [rsp + 32]
+    xor edx, edx
+    div dword [rsp + 24]
+    mov esi, [r14 + rax * 4]
+    mov ecx, esi
+    shr ecx, 24                 ; src_a
+    test ecx, ecx
+    jz .bir_next_x
+    cmp r8d, 255
+    je .bir_a_ok
+    imul ecx, r8d
+    add ecx, 127
+    mov eax, ecx
+    shr eax, 8
+    lea ecx, [ecx + eax + 1]
+    shr ecx, 8                  ; eff_a = (src_a * cov) / 255
+    test ecx, ecx
+    jz .bir_next_x
+.bir_a_ok:
+    cmp ecx, 255
+    je .bir_opaque
+
+    ; Alpha blend src (esi) with eff_a (ecx) over dst_row[ebx]
+    mov ebp, 255
+    sub ebp, ecx
+    movsxd rbx, ebx
+    mov edi, [r13 + rbx * 4]
+
+    mov eax, esi
+    and eax, 0xFF
+    imul eax, ecx
+    mov edx, edi
+    and edx, 0xFF
+    imul edx, ebp
+    add eax, edx
+    add eax, 127
+    mov r8d, eax
+    shr r8d, 8
+    lea eax, [eax + r8d + 1]
+    shr eax, 8
+    mov r9d, eax
+
+    mov eax, esi
+    shr eax, 8
+    and eax, 0xFF
+    imul eax, ecx
+    mov edx, edi
+    shr edx, 8
+    and edx, 0xFF
+    imul edx, ebp
+    add eax, edx
+    add eax, 127
+    mov r8d, eax
+    shr r8d, 8
+    lea eax, [eax + r8d + 1]
+    shr eax, 8
+    shl eax, 8
+    or r9d, eax
+
+    mov eax, esi
+    shr eax, 16
+    and eax, 0xFF
+    imul eax, ecx
+    mov edx, edi
+    shr edx, 16
+    and edx, 0xFF
+    imul edx, ebp
+    add eax, edx
+    add eax, 127
+    mov r8d, eax
+    shr r8d, 8
+    lea eax, [eax + r8d + 1]
+    shr eax, 8
+    shl eax, 16
+    or r9d, eax
+    or r9d, 0xFF000000
+    mov [r13 + rbx * 4], r9d
+    jmp .bir_next_x
+
+.bir_opaque:
+    movsxd rbx, ebx
+    mov [r13 + rbx * 4], esi
+
+.bir_next_x:
+    inc r15d
+    jmp .bir_xloop
+
+.bir_next_y:
+    inc r12d
+    jmp .bir_yloop
+
+.bir_done:
+    add rsp, 72
+    pop rbp
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+.bir_ret:
+    ret
+
+; ----------------------------------------------------------------------------
+; fb_draw_slant_line(rdi=fb_ptr, rsi=x, rdx=y, rcx=h, r8=slant_dx, r9=color_argb)
+; Draws a crisp 1px anti-aliased slanted "/" line from (x+slant_dx, y) to (x, y+h-1).
+; ----------------------------------------------------------------------------
+fb_draw_slant_line:
+    test ecx, ecx
+    jle .sl_ret
+    cmp qword [rdi + FB_PIXELS], 0
+    je .sl_ret
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    push rbp
+    sub rsp, 24                 ; 6 pushes + ret + 24 = 80 (16-byte aligned!)
+
+    mov rbx, rdi                ; fb
+    mov r12d, esi               ; x_bot (leftmost at bottom)
+    mov r13d, edx               ; y_top
+    mov r14d, ecx               ; h
+    mov r15d, r8d               ; slant_dx (e.g. 3)
+    mov ebp, r9d                ; color_argb
+    mov eax, r9d
+    shr eax, 24
+    mov [rsp + 0], eax          ; base_alpha
+    mov eax, r14d
+    dec eax
+    cmp eax, 1
+    jge .sl_den_ok
+    mov eax, 1
+.sl_den_ok:
+    mov [rsp + 4], eax          ; denom = max(1, h - 1)
+    mov dword [rsp + 8], 0      ; i = 0
+
+.sl_loop:
+    mov eax, [rsp + 8]
+    cmp eax, r14d
+    jge .sl_done
+    ; x_fp = ((h - 1 - i) * slant_dx * 256) / denom
+    mov ecx, [rsp + 4]
+    sub ecx, eax
+    test ecx, ecx
+    jns .sl_c_ok
+    xor ecx, ecx
+.sl_c_ok:
+    imul ecx, r15d
+    shl ecx, 8
+    mov eax, ecx
+    xor edx, edx
+    div dword [rsp + 4]         ; eax = x_fp (8.8 fixed)
+    mov ecx, eax
+    shr ecx, 8                  ; ix
+    and eax, 0xFF               ; frac (0..255)
+    mov [rsp + 12], ecx         ; save ix
+    mov [rsp + 16], eax         ; save frac
+
+    ; Left pixel at (x_bot + ix, y_top + i) with alpha = base_a * (255 - frac) / 255
+    mov edx, 255
+    sub edx, eax
+    imul edx, [rsp + 0]
+    shr edx, 8
+    test edx, edx
+    jz .sl_p2
+    shl edx, 24
+    mov r9d, ebp
+    and r9d, 0x00FFFFFF
+    or r9d, edx
+    mov rdi, rbx
+    mov esi, r12d
+    add esi, [rsp + 12]
+    mov edx, r13d
+    add edx, [rsp + 8]
+    mov ecx, 1
+    mov r8d, 1
+    call fb_fill_rect
+
+.sl_p2:
+    ; Right pixel at (x_bot + ix + 1, y_top + i) with alpha = base_a * frac / 255
+    mov edx, [rsp + 16]
+    imul edx, [rsp + 0]
+    shr edx, 8
+    test edx, edx
+    jz .sl_next
+    shl edx, 24
+    mov r9d, ebp
+    and r9d, 0x00FFFFFF
+    or r9d, edx
+    mov rdi, rbx
+    mov esi, r12d
+    add esi, [rsp + 12]
+    inc esi
+    mov edx, r13d
+    add edx, [rsp + 8]
+    mov ecx, 1
+    mov r8d, 1
+    call fb_fill_rect
+
+.sl_next:
+    inc dword [rsp + 8]
+    jmp .sl_loop
+
+.sl_done:
+    add rsp, 24
+    pop rbp
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+.sl_ret:
     ret
 

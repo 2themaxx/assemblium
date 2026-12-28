@@ -351,7 +351,21 @@
 %define CE_MASK_URL_PTR         320     ; qword (CSS mask-image / -webkit-mask-image url(...) string)
 %define CE_MASK_URL_LEN         328     ; dword (length of mask URL string)
 %define CE_MASK_IMG_IDX         332     ; dword (0=unloaded, img_idx+1=loaded ImageAsset slot)
-%define CE_SIZE                 336
+%define CE_BEF_FLAGS            336     ; dword (CEPF_* pseudo-element flags for ::before)
+%define CE_BEF_OFF_Y            340     ; dword (signed px vertical offset for ::before)
+%define CE_AFT_FLAGS            344     ; dword (CEPF_* pseudo-element flags for ::after)
+%define CE_AFT_OFF_Y            348     ; dword (signed px vertical offset for ::after)
+%define CE_CLIP_INSET_Y         352     ; dword (clip-path: inset(Ypx ...) top/bottom clip inset)
+%define CE_BG_SIZE_W            356     ; dword (>0 = explicit px, <0 = -(inset_px from 100%))
+%define CE_SIZE                 368
+
+; Pseudo-element box flags (CE_BEF_FLAGS / CE_AFT_FLAGS)
+%define CEPF_ABS                0x01
+%define CEPF_TOP                0x02
+%define CEPF_BOT                0x04
+%define CEPF_INLINE             0x08
+%define CEPF_ROTATED            0x10
+%define CEPF_HAS_CONTENT        0x20
 
 ; CE_EXTRA_FLAGS bits
 %define CEEF_ML_AUTO            0x01
