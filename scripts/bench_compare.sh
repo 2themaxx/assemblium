@@ -1,107 +1,57 @@
 #!/usr/bin/env bash
 # scripts/bench_compare.sh
-# Reproducible comparison benchmark for Assemblium v0.9.1 (measured live on this host)
-# vs. Chromium, Lightpanda, Obscura, and Blood Browser (clearly labeling live host
-# measurements vs. published/cited upstream reference metrics).
+# Reproducible live head-to-head comparison: Assemblium vs. Headless Chromium
+# Reports ONLY live-measured results from benchmarks/results.json (zero guesses or cited estimates).
+# Run `make bench-chromium` to refresh benchmarks/results.json on this machine.
 
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BIN="${ROOT_DIR}/assemblium"
+RESULTS="${ROOT_DIR}/benchmarks/results.json"
 
-if [ ! -x "${BIN}" ]; then
-    echo "Error: ${BIN} not built. Run 'make assemblium' first." >&2
-    exit 1
+if [ ! -f "${RESULTS}" ] || [ "${1:-}" = "--run" ]; then
+    echo "Running live head-to-head benchmark (make bench-chromium)..."
+    python3 "${ROOT_DIR}/benchmarks/run_chromium_bench.py"
 fi
 
-SIZE_BYTES=$(wc -c < "${BIN}")
-SIZE_KB=$(awk "BEGIN {printf \"%.1f\", ${SIZE_BYTES}/1024}")
-ASM_LINES=$(wc -l "${ROOT_DIR}"/include/*.inc "${ROOT_DIR}"/src/*.asm "${ROOT_DIR}"/src/*/*.asm 2>/dev/null | tail -n 1 | awk '{print $1}')
+python3 - "${RESULTS}" <<'PY'
+import json, sys
 
-echo "================================================================================"
-echo " Assemblium v0.9.1 — Reproducible Comparison Benchmark"
-echo "================================================================================"
-echo "Host CPU : $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs)"
-echo "Kernel   : $(uname -srm)"
-echo "Binary   : ${SIZE_BYTES} bytes (${SIZE_KB} KB) static ELF | 0 shared libraries | ${ASM_LINES} NASM lines"
-echo ""
+with open(sys.argv[1], "r") as f:
+    d = json.load(f)
 
-# 1. Cold launch p50 (50 runs)
-COLD_P50=$(python3 - "${BIN}" <<'PY'
-import statistics, subprocess, sys, time
-b = sys.argv[1]
-ts = []
-for _ in range(50):
-    t0 = time.perf_counter()
-    subprocess.run([b, "--version"], stdout=subprocess.DEVNULL, check=True)
-    ts.append((time.perf_counter() - t0) * 1000.0)
-print(f"{statistics.median(ts):.3f}")
+m = d["meta"]
+s1 = d["suite1_footprint"]
+s2 = d["suite2_cold_start"]
+s3 = d["suite3_crawl_1000"]
+s4 = d["suite4_cdp_loop"]
+s5 = d["suite5_dom_12k"]
+s6 = d["suite6_concurrency"]
+s7 = d["suite7_live_sites"]
+s8 = d["suite8_compute"]
+
+print("=" * 84)
+print(" Assemblium vs. Headless Chromium — Live Head-to-Head Summary")
+print("=" * 84)
+print(f" Assemblium : {m['assemblium_version']}")
+print(f" Chromium   : {m['chromium_version']}")
+print(f" Host       : {m['cpu']} ({m['logical_cores']} cores, {m['ram_gb']} GB RAM) | {m['kernel']}")
+print(f" Measured   : {m['timestamp_utc']} (100% live, zero cited estimates)")
+print("")
+print("| Benchmark | Assemblium (Pure ASM) | Headless Chromium | Advantage |")
+print("|---|---:|---:|---:|")
+print(f"| Binary Size (ELF / Runtime Dir) | {s1['assemblium_binary_kb']:.1f} KB (0 .so) | {s1['chrome_binary_mb']:.1f} MB ({s1['chrome_payload_dir_mb']:.1f} MB dir, {s1['chrome_shared_libs']} .so) | {s1['ratio_binary']}x / {s1['ratio_payload']}x smaller |")
+print(f"| Cold Start (`--version`, p50) | {s2['cold_version_ms']['assemblium']['p50']:.2f} ms | {s2['cold_version_ms']['chromium']['p50']:.2f} ms | {s2['cold_version_ms']['speedup_p50']}x faster |")
+print(f"| Cold-Start -> 1280x800 PNG (p50) | {s2['cold_to_png']['assemblium_wall_ms']['p50']:.2f} ms ({s2['cold_to_png']['assemblium_rss_mb']['p50']:.1f} MB) | {s2['cold_to_png']['chromium_wall_ms']['p50']:.1f} ms ({s2['cold_to_png']['chromium_rss_mb']['p50']:.1f} MB) | {s2['cold_to_png']['wall_speedup_p50']}x faster, {s2['cold_to_png']['rss_ratio_p50']}x less RAM |")
+c1a, c1c = s3["single_worker"]["assemblium"], s3["single_worker"]["chromium"]
+print(f"| 1,000-Page Warm CDP Crawl (1w) | {c1a['wall_s']:.2f} s ({c1a['pages_per_sec']:.0f} p/s, {c1a['peak_rss_mb']:.1f} MB) | {c1c['wall_s']:.2f} s ({c1c['pages_per_sec']:.1f} p/s, {c1c['peak_rss_mb']:.1f} MB) | {s3['single_worker']['wall_speedup']}x faster, {s3['single_worker']['rss_ratio']}x less RAM |")
+c4a, c4c = s3["four_workers"]["assemblium"], s3["four_workers"]["chromium"]
+print(f"| 1,000-Page Warm CDP Crawl (4w) | {c4a['wall_s']:.2f} s ({c4a['pages_per_sec']:.0f} p/s, {c4a['peak_rss_mb']:.1f} MB) | {c4c['wall_s']:.2f} s ({c4c['pages_per_sec']:.1f} p/s, {c4c['peak_rss_mb']:.1f} MB) | {s3['four_workers']['wall_speedup']}x faster, {s3['four_workers']['rss_ratio']}x less RAM |")
+print(f"| 50-Step Warm CDP + PNG Loop | {s4['assemblium']['wall_s']:.2f} s ({s4['assemblium']['cycle_ms']['p50']:.1f} ms/op, {s4['assemblium']['peak_rss_mb']:.1f} MB) | {s4['chromium']['wall_s']:.2f} s ({s4['chromium']['cycle_ms']['p50']:.1f} ms/op, {s4['chromium']['peak_rss_mb']:.1f} MB) | {s4['wall_speedup']}x faster, {s4['rss_ratio']}x less RAM |")
+print(f"| 12,000-Row DOM Extract (Cold p50) | {s5['cold']['assemblium_wall_ms']['p50']:.1f} ms ({s5['cold']['assemblium_rss_mb']['p50']:.1f} MB) | {s5['cold']['chromium_wall_ms']['p50']:.1f} ms ({s5['cold']['chromium_rss_mb']['p50']:.1f} MB) | {s5['cold']['wall_speedup_p50']}x faster, {s5['cold']['rss_ratio_p50']}x less RAM |")
+cap = s6["derived_capacity"]
+print(f"| Concurrent Agents / 16 GB RAM | ~{cap['assemblium_per_16gb']:,} ({cap['assemblium_mb_per_instance']:.2f} MB/inst) | ~{cap['chromium_per_16gb']:,} ({cap['chromium_mb_per_instance']:.1f} MB/inst) | {cap['density_multiplier']}x density |")
+print(f"| WASM Mandelbrot Warm (Honest) | {s8['wasm_mandelbrot_480x300']['assemblium_wasm_jit_warm_ms']:.1f} ms (W^X baseline JIT) | {s8['wasm_mandelbrot_480x300']['chromium_v8_wasm_warm_ms']['p50']:.1f} ms (V8 TurboFan) | V8 {s8['wasm_mandelbrot_480x300']['v8_warm_speedup_over_asm_jit']}x faster warm |")
+print("")
+print("Full breakdown & charts: BENCHMARKS.md | Raw data: benchmarks/results.json")
 PY
-)
-
-# 2. Headless 1280x800 PNG screenshot p50 (10 runs)
-SHOT_P50=$(python3 - "${BIN}" "${ROOT_DIR}/demo/interactive.html" <<'PY'
-import os, statistics, subprocess, sys, tempfile, time
-b, html = sys.argv[1], sys.argv[2]
-ts = []
-with tempfile.TemporaryDirectory() as td:
-    out = os.path.join(td, "shot.png")
-    for _ in range(10):
-        t0 = time.perf_counter()
-        subprocess.run([b, "--headless", "--width", "1280", "--height", "800", "--screenshot", out, f"file://{html}"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-        ts.append((time.perf_counter() - t0) * 1000.0)
-print(f"{statistics.median(ts):.2f}")
-PY
-)
-
-# 3. 12,000-row HTML table extraction p50
-EX12K_P50=$(bash "${ROOT_DIR}/scripts/bench_12k.sh" | awk '/p50 =/{print $3; exit}')
-
-# 4. Pure-ASM JS JIT speedup
-JIT_SPEEDUP=$("${BIN}" --js-bench | awk '/Speedup:/{print $2; exit}')
-
-# 5. Live Peak RSS on Google, Wikipedia, and PreactJS SPA (fresh cache dir)
-TMP_CACHE=$(mktemp -d)
-trap 'rm -rf "${TMP_CACHE}"' EXIT
-RSS_GOOGLE=$("${BIN}" --headless --data-dir "${TMP_CACHE}" --stats "https://www.google.com/?hl=en" | awk '/Peak RSS:/{printf "%.1f", $3/1024; exit}')
-RSS_WIKI=$("${BIN}" --headless --data-dir "${TMP_CACHE}" --stats "https://en.wikipedia.org/wiki/X86-64" | awk '/Peak RSS:/{printf "%.1f", $3/1024; exit}')
-RSS_SPA=$("${BIN}" --headless --data-dir "${TMP_CACHE}" --stats "https://preactjs.com/" | awk '/Peak RSS:/{printf "%.1f", $3/1024; exit}')
-
-# 6. Real unmodified DOOM WASM JIT FPS (if build/third_party/doomgeneric.wasm exists)
-DOOM_FPS="n/a (run scripts/fetch_third_party.sh)"
-if [ -f "${ROOT_DIR}/build/third_party/doomgeneric.wasm" ] && [ -f "${ROOT_DIR}/build/third_party/freedoom1.wad" ]; then
-    DOOM_FPS=$(python3 "${ROOT_DIR}/tests/test_wasm_real.py" 2>/dev/null | grep -oE '[0-9]+\.[0-9]+ FPS' | head -n 1 || echo "verified")
-fi
-
-# 7. Probe local Chromium if installed on this host (live measurement if present, else cited)
-CHROMIUM_BIN=$(command -v chromium || command -v chromium-browser || command -v google-chrome || true)
-CHROMIUM_SRC="Cited reference (Linux x86-64)"
-CHROMIUM_COLD="~180–450 ms"
-if [ -n "${CHROMIUM_BIN}" ]; then
-    CHROMIUM_COLD=$(python3 - "${CHROMIUM_BIN}" <<'PY' 2>/dev/null || echo "~180–450 ms"
-import statistics, subprocess, sys, time
-ts = []
-for _ in range(5):
-    t0 = time.perf_counter()
-    subprocess.run([sys.argv[1], "--version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-    ts.append((time.perf_counter() - t0) * 1000.0)
-print(f"{statistics.median(ts):.1f} ms (live)")
-PY
-)
-    CHROMIUM_SRC="Live (--version) + Cited"
-fi
-
-echo "| Engine | Language / Runtime | Binary / Image Size | Shared Libs | Cold Launch (p50) | 12k-Row Extract | Peak RSS (Real Pages) | Source |"
-echo "|---|---|---:|---:|---:|---:|---:|---|"
-echo "| **Assemblium v0.9.1** | **100% Pure x86-64 NASM ASM** | **${SIZE_KB} KB** (static ELF & \`FROM scratch\`) | **0** | **${COLD_P50} ms** | **${EX12K_P50} ms** | **${RSS_GOOGLE}–${RSS_WIKI} MB** (Google/Wiki/SPA: ${RSS_SPA} MB) | **Measured live (this host)** |"
-echo "| Chromium (Blink + V8) | C++ / Rust | ~250–350 MB (~1.2 GB container) | ~60+ .so | ${CHROMIUM_COLD} | ~150–400 ms | ~150–450 MB | ${CHROMIUM_SRC} |"
-echo "| Lightpanda (Headless) | Zig + V8 | ~70–90 MB | glibc/sys | ~15–40 ms | ~20–45 ms | ~25–60 MB | Cited upstream reference |"
-echo "| Obscura / Servo-class | Rust / C++ | ~40–120 MB | glibc/sys | ~40–120 ms | ~40–100 ms | ~50–150 MB | Cited reference range |"
-echo "| Blood Browser (Minimal) | C / minimal | ~1–15 MB | libc/TLS | ~5–25 ms | n/a | ~10–30 MB | Cited reference range |"
-echo ""
-echo "Additional Live Assemblium v0.9.1 Metrics:"
-echo "  - 1280x800 headless --screenshot p50 : ${SHOT_P50} ms"
-echo "  - Pure-ASM JS W^X x86-64 JIT speedup : ${JIT_SPEEDUP}"
-echo "  - Unmodified doomgeneric WASM JIT    : ${DOOM_FPS}"
-echo "  - Note: Assemblium implements an ES2022+/CSS2.1+CSS3 subset (not full Blink/V8 parity)."

@@ -12777,27 +12777,44 @@ js_parse_postfix:
     call str_eq
     test eax, eax
     jz .mc_create_el
+    ; Allocate temporary 256 KB buffer (65,536 node IDs) so large DOMs (>256 matches) never truncate
+    mov edi, 262144
+    call mem_alloc_pages
+    mov r13, rax                ; temp_buf (or 0 on OOM -> fallback to PF_SCRATCH)
     mov rdi, [rbx + VM_DOC]
     mov rsi, [rsp + PF_P1]
     mov rdx, [rsp + PF_L1]
+    test r13, r13
+    jz .qsa_fallback_buf
+    mov rcx, r13
+    mov r8d, 65536
+    jmp .qsa_call_split
+.qsa_fallback_buf:
     lea rcx, [rsp + PF_SCRATCH]
     mov r8d, 256
+.qsa_call_split:
     call es_qsa_split
     mov r15, rax                ; match count
     mov rdi, rbx
     mov esi, r15d
     call vm_harr_new
     test eax, eax
-    js .loop
+    js .qsa_cleanup
     mov r14d, eax               ; arr_id
     mov dword [r12 + VAL_TYPE], JVT_ARR
     mov [r12 + VAL_DATA], rax
     xor ecx, ecx
 .qsa_l:
     cmp rcx, r15
-    jae .loop
+    jae .qsa_cleanup
     push rcx
+    test r13, r13
+    jz .qsa_load_fb
+    mov eax, [r13 + rcx * 4]
+    jmp .qsa_do_push
+.qsa_load_fb:
     mov eax, [rsp + 8 + PF_SCRATCH + rcx * 4]
+.qsa_do_push:
     sub rsp, 32
     mov dword [rsp + VAL_TYPE], JVT_NODE
     mov [rsp + VAL_DATA], rax
@@ -12810,6 +12827,13 @@ js_parse_postfix:
     pop rcx
     inc rcx
     jmp .qsa_l
+.qsa_cleanup:
+    test r13, r13
+    jz .loop
+    mov rdi, r13
+    mov esi, 262144
+    call mem_free_pages
+    jmp .loop
 
 .mc_create_el:
     mov rdi, r13

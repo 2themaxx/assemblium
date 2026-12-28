@@ -14836,6 +14836,18 @@ es_qsa_split:
     test rdx, rdx
     jz .qs_adv
     lea rsi, [rbx + rsi]
+    ; Fast-path: single selector (no comma) -> write directly into out_ids up to full max_ids!
+    test r13, r13
+    jnz .qs_multi
+    cmp r14, r12
+    jb .qs_multi
+    mov rdi, [rsp + 1024]
+    mov rcx, [rsp + 1032]       ; out_ids
+    mov r8d, [rsp + 1040]       ; max_ids
+    call dom_query_selector_all
+    mov r15, rax
+    jmp .qs_done
+.qs_multi:
     mov rdi, [rsp + 1024]
     mov rcx, rsp                ; tmp_ids[256]
     mov r8d, 256

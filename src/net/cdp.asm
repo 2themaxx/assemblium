@@ -1377,6 +1377,15 @@ cdp_init:
     mov r8d, 4
     call sys_setsockopt
 
+    ; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &1, 4) to prevent Nagle+Delayed-ACK stalls
+    mov dword [rsp + 16], 1
+    mov edi, r13d
+    mov esi, IPPROTO_TCP
+    mov edx, TCP_NODELAY
+    lea rcx, [rsp + 16]
+    mov r8d, 4
+    call sys_setsockopt
+
     ; sockaddr_in for 127.0.0.1:port
     mov qword [rsp], 0
     mov qword [rsp + 8], 0
@@ -1523,9 +1532,17 @@ cdp_serve_once:
     call sys_accept
     test rax, rax
     js .chk_client
+    mov r14d, eax               ; save accepted new_fd
+    mov dword [rsp + 16], 1     ; reuse 4 bytes of stack scratch for optval=1
+    mov edi, r14d
+    mov esi, IPPROTO_TCP
+    mov edx, TCP_NODELAY
+    lea rcx, [rsp + 16]
+    mov r8d, 4
+    call sys_setsockopt
     mov rdi, rbx
     mov rsi, r12
-    mov edx, eax                ; new_fd
+    mov edx, r14d               ; new_fd
     call cdp_handle_new_conn
     mov r14d, 1
 

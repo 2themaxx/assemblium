@@ -105,7 +105,7 @@ MACOS_LD_FLAGS := -arch x86_64 -platform_version macos 13.0 13.0 -e _main -dead_
 	$(if $(MACOS_SDK),-syslibroot $(MACOS_SDK)) \
 	-lSystem -lobjc -framework AppKit -framework CoreGraphics -framework Foundation -framework AudioToolbox
 
-.PHONY: all clean distclean test bench verify release windows macos
+.PHONY: all clean distclean test bench bench-chromium verify release windows macos
 
 all: assemblium assemblium-debug
 
@@ -158,6 +158,9 @@ test: assemblium
 
 bench: assemblium
 	@bash scripts/bench.sh
+
+bench-chromium: assemblium
+	@python3 benchmarks/run_chromium_bench.py
 
 release: assemblium
 	@mkdir -p build/release/assemblium-v0.9.1-linux-x86_64
