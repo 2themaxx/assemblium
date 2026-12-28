@@ -221,8 +221,8 @@ function Open-SimplySignLoginDialog {
             $children = [Assemblium.Win32Sign]::EnumVisibleChildren($hwnd)
             $edits = @($children | Where-Object { $_.IsEdit } | Sort-Object Top, Left)
             $buttons = @($children | Where-Object { $_.IsButton })
-            $okBtn = $buttons | Where-Object { $_.Text.Trim() -match "^(?i)(ok|sign\s*in|log\s*in|zaloguj)$" } | Select-Object -First 1
-            $cancelBtn = $buttons | Where-Object { $_.Text.Trim() -match "^(?i)(cancel|anuluj)$" } | Select-Object -First 1
+            $okBtn = $buttons | Where-Object { $_.Text.Replace("&", "").Trim() -match "^(?i)(ok|sign\s*in|log\s*in|zaloguj)$" } | Select-Object -First 1
+            $cancelBtn = $buttons | Where-Object { $_.Text.Replace("&", "").Trim() -match "^(?i)(cancel|anuluj)$" } | Select-Object -First 1
             if ($edits.Count -ge 2 -and $okBtn) {
                 $winTitle = [Assemblium.Win32Sign]::GetNonSecretText($hwnd)
                 $winClass = [Assemblium.Win32Sign]::GetClass($hwnd)
