@@ -1,6 +1,11 @@
 // Shared by arm64/android.S (browser side) and arm64/android/host.S (app side).
 .set MAX_DIM, 4096
 .set FRAME_MAX, MAX_DIM * MAX_DIM * 4   // bytes of one frame in the memfd
+.set SHM_CTL, FRAME_MAX * 3             // after the three frames:
+.set CTL_FREE, 0                        // the frame neither side owns, plus CTL_NEW if unseen
+.set CTL_NEW, 4
+.set CTL_HDR, 16                        // 16 bytes per frame: width, height, FLAG_*, unused
+.set SHM_SIZE, SHM_CTL + 0x4000
 .set FLAG_TEXT, 1                       // a text field has the focus
 .set FLAG_BACK, 2                       // the history has a previous page
 
@@ -37,6 +42,13 @@
 .set BS_CONSOLE_FOCUSED, 3504
 .set BS_FIND_OPEN, 3820
 .set BS_STYLE_EDIT_FOCUSED, 4060
+
+// swap_free own, new, addr, status: hand over frame \new, get the free one in \own
+.macro swap_free own, new, addr, status
+9999: ldaxr \own, [\addr]
+    stlxr \status, \new, [\addr]
+    cbnz \status, 9999b
+.endm
 
 .macro adr_l reg, sym
     adrp \reg, \sym

@@ -7,9 +7,11 @@
 //
 // Display protocol, spoken with arm64/android/host.S:
 //   fd 3  SOCK_SEQPACKET. Host to browser: 32-byte EV_* records from include/abi.inc.
-//         Browser to host: 16 bytes { half, width, height, flags } for each finished frame.
+//         Browser to host: one byte for each finished frame.
 //         End of file on either side means "quit".
-//   fd 4  memfd with two frames of FRAME_MAX bytes, RGBA, rows packed.
+//   fd 4  memfd with three frames of FRAME_MAX bytes (RGBA, rows packed) and a control page.
+//         Each side owns one frame and exchanges it for the free one in a single atomic step,
+//         so neither waits and no frame is written while the other side reads it.
 
 .include "macros.inc"
 .include "android.inc"
@@ -35,9 +37,10 @@
 .section .bss, "aw", %nobits
 .balign 8
 frames:     .skip 8             // mapping of fd 4
-half:       .skip 4             // frame to write next, 0 or 1
+back:       .skip 4             // frame we own; the free one is 0, the host starts with 2
 fling_v:    .skip 4             // kinetic scroll speed, 1/256 px per 16 ms
 fling_acc:  .skip 4             // fraction of a pixel carried over
+fling_pos:  .skip 8             // where the finger left the screen
 old_len:    .skip 4             // address bar text set aside by android_url_tap
 old_url:    .skip URL_MAX_LEN
 
@@ -103,7 +106,10 @@ on_sigsys:                          // C ABI: x2 = ucontext, regs[0] at 184
 .global android_connect
 android_connect:
     mov x0, #0
-    mov x1, #FRAME_MAX * 2
+    adr_l x9, back
+    mov w10, #1
+    str w10, [x9]
+    ldr x1, =SHM_SIZE
     mov x2, #3                      // PROT_READ | PROT_WRITE
     mov x3, #1                      // MAP_SHARED
     mov x4, #4
@@ -138,12 +144,12 @@ android_present:
     csel w13, w13, w10, lo
     adrp x10, frames
     ldr x10, [x10, :lo12:frames]
-    adrp x15, half
-    ldr w11, [x15, :lo12:half]
-    eor w16, w11, #1
-    str w16, [x15, :lo12:half]
+    adrp x15, back
+    ldr w11, [x15, :lo12:back]
+    mov x16, #SHM_CTL
+    add x5, x10, x16                // control page
     mov x16, #FRAME_MAX
-    madd x10, x11, x16, x10         // destination half
+    madd x10, x11, x16, x10
 
     sub x0, x0, #BS_X11             // g_state
     mov w17, #0
@@ -165,9 +171,10 @@ android_present:
     cmp w16, #0
     b.le 1f
     orr w17, w17, #FLAG_BACK
-1:  sub x28, x28, #16
-    stp w11, w12, [x28]
-    stp w13, w17, [x28, #8]
+1:  add x16, x5, #CTL_HDR
+    add x16, x16, x11, lsl #4
+    stp w12, w13, [x16]
+    str w17, [x16, #8]
 
     cbz w12, 8f
     cbz w13, 8f
@@ -194,12 +201,16 @@ android_present:
 6:  add x9, x9, x14
     subs w13, w13, #1
     b.ne 2b
-8:  mov x0, #3
-    mov x1, x28
-    mov x2, #16
+8:  orr w11, w11, #CTL_NEW
+    swap_free w12, w11, x5, w13
+    and w12, w12, #3
+    adrp x15, back
+    str w12, [x15, :lo12:back]
+    mov x0, #3
+    sub x1, x28, #8
+    mov x2, #1
     sys SYS_write
-    add x28, x28, #16
-    cmp x0, #16
+    cmp x0, #1
     csetm x8, ne
     return
 9:  mov x8, #-1
@@ -260,6 +271,8 @@ android_poll_event:
     b.ne 1f
     ldr w9, [x14, #EV_H]
     stp w9, wzr, [x15]
+    ldur x9, [x14, #EV_X]
+    stur x9, [x15, #8]
     b .Lagain
 1:  cmp w9, #EV_RESIZE              // anything else the user does ends the fling
     b.eq 2f
@@ -282,6 +295,8 @@ android_poll_event:
     stp xzr, xzr, [x14, #16]
     mov w9, #EV_SCROLL
     str w9, [x14, #EV_TYPE]
+    ldur x9, [x15, #8]              // DevTools scrolls if the finger was over it
+    stur x9, [x14, #EV_X]
     str w11, [x14, #EV_H]
     mov x8, #1
     b .Ldone

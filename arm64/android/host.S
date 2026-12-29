@@ -53,7 +53,7 @@
 .set S_W, 60
 .set S_H, 64
 .set S_HAVE, 68                     // a frame has arrived
-.set S_MSG, 72                      // last frame message: half, w, h, flags
+.set S_MSG, 72                      // the frame we own: number, w, h, flags
 .set S_RECT, 88                     // ARect of the content, screen pixels
 .set S_DOWNX, 104
 .set S_DOWNY, 108
@@ -337,7 +337,7 @@ fn draw, 64
     csel w23, w15, w22, lo          // pixels to copy
     ldr w22, [sp, #64]
     umull x9, w12, w13
-    ldr w12, [x19, #S_MSG]          // half
+    ldr w12, [x19, #S_MSG]          // frame number
     mov x14, #FRAME_MAX
     mul x12, x12, x14
     add x9, x12, x9, lsl #2
@@ -487,10 +487,10 @@ fn start_browser, 1216
     svc #0
     tbnz x0, #63, 8f
     mov w20, w0
-    mov x1, #FRAME_MAX * 2
+    ldr x1, =SHM_SIZE
     bl ftruncate
     mov x0, #0
-    mov x1, #FRAME_MAX * 2
+    ldr x1, =SHM_SIZE
     mov w2, #3
     mov w3, #1
     mov w4, w20
@@ -571,6 +571,34 @@ fn start_browser, 1216
     mov w0, #127
     bl _exit
 
+// take_frame() -> w0 = 1 if there was a new one
+fn take_frame
+    ldr x9, [x19, #S_FRAMES]
+    mov x10, #SHM_CTL
+    add x9, x9, x10
+    ldar w10, [x9]
+    mov w0, #0
+    tbz w10, #2, 9f                 // only we clear CTL_NEW, so it stays set until the swap
+    ldr w11, [x19, #S_MSG]
+    swap_free w10, w11, x9, w12
+    and w10, w10, #3
+    cmp w10, #2                     // never index past the mapping
+    b.hi 9f
+    add x11, x9, #CTL_HDR
+    add x11, x11, x10, lsl #4
+    ldp w12, w13, [x11]
+    ldr w14, [x11, #8]
+    mov w15, #MAX_DIM
+    cmp w12, w15
+    csel w12, w12, w15, lo
+    cmp w13, w15
+    csel w13, w13, w15, lo
+    stp w10, w12, [x19, #S_MSG]
+    stp w13, w14, [x19, #S_MSG + 8]
+    mov w0, #1
+    str w0, [x19, #S_HAVE]
+9:  end
+
 // on_browser(fd, events, state): frames from the browser -> 1 to stay registered
 fn on_browser, 16
     mov x19, x2
@@ -580,27 +608,18 @@ fn on_browser, 16
     mov x2, #16
     mov w3, #0x40                   // MSG_DONTWAIT
     bl recv
-    cmp x0, #16
-    b.ne 2f
-    ldp x9, x10, [sp, #64]
-    and x9, x9, #~0xfffffffe        // half is 0 or 1
-    ubfx x11, x9, #32, #32
-    mov w12, #MAX_DIM
-    cmp w11, w12
-    b.hi 1b
-    cmp w10, w12
-    b.hi 1b
-    stp x9, x10, [x19, #S_MSG]
+    cmp x0, #0
+    b.le 2f
     mov w21, #1
-    str w21, [x19, #S_HAVE]
     b 1b                            // only the newest frame counts
 2:  cbz x0, 5f
-    tbz x0, #63, 1b
     bl __errno
     ldr w0, [x0]
     cmp w0, #11                     // EAGAIN
     b.ne 5f
     cbz w21, 4f
+    bl take_frame
+    cbz w0, 4f
     bl draw
     bl update_ime
 4:  mov w0, #1
@@ -1001,7 +1020,7 @@ fn on_destroy
     bl close
 1:  ldr x0, [x19, #S_FRAMES]
     cbz x0, 2f
-    mov x1, #FRAME_MAX * 2
+    ldr x1, =SHM_SIZE
     bl munmap
 2:  mov x0, x19
     bl free
@@ -1019,6 +1038,8 @@ fn ANativeActivity_onCreate         // (activity, saved state, size)
     str x20, [x19, #S_ACT]
     mov w9, #-1
     str w9, [x19, #S_SOCK]
+    mov w9, #2
+    str w9, [x19, #S_MSG]
     ldr x9, [x20]
     adr_l x10, on_destroy
     str x10, [x9, #CB_DESTROY]
