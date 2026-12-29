@@ -1627,6 +1627,21 @@ ce_b4.err:
     str w14, [x19, #28]
     return
 
+// arm64 shader code: 4 lanes in v0-v3 (r0-r3), v16 is scratch, slots at
+// [x28 + slot*16], x21 = RunCtx, x22 = uniforms, x23 = storage, x24 = constants.
+
+// ce_words(rsi=code, ecx=bytes): append whole instructions
+ce_words:
+    lsr w3, w3, #2
+    mov w0, w3
+ce_words.next:
+    ldr w8, [x1]
+    add x1, x1, #4
+    call ce_b4
+    subs w0, w0, #1
+    b.ne ce_words.next
+    return
+
 // alloc_slots(edi=count) -> eax=base_slot
 alloc_slots:
     ldr w8, [x19, #92]    // mov eax, [rbx + CTX_NEXT_SLOT]
@@ -1676,524 +1691,500 @@ add_const_f32.full:
     return
 
 // emit_load_slot(edi=slot, esi=reg 0..3): vmovups ymm_reg, [rsp + slot*stride]
+// ldr qR, [x28, #slot*16]
 emit_load_slot:
-    stp x22, x21, [x28, #-16]!
-    mov w21, w0
-    ldr w14, [x19, #76]    // imul r12d, [rbx + CTX_STRIDE]
-    mul w21, w14, w21
-    mov w22, w1
-    lsl w22, w22, #3
-    mov w13, #132    // ModRM: mod=10 (disp32), reg=r, rm=100 (SIB)
-    orr w22, w22, w13
-    // cmp dword [rbx + CTX_USE_AVX2], 0
-    ldr w14, [x19, #68]
-    cbz w14, emit_load_slot.sse2
-    movz w8, #0xfcc5    // C5 FC 10
-    movk w8, #0x10, lsl #16
-    call ce_b2
-    mov w14, #16
-    bfi x8, x14, #0, #8
-    call ce_b1
-    b emit_load_slot.tail
-emit_load_slot.sse2:
-    mov w14, #4111    // 0F 10
-    bfi x8, x14, #0, #16
-    call ce_b2
-emit_load_slot.tail:
-    bfi x8, x22, #0, #8
-    call ce_b1
-    mov w14, #36    // SIB: [rsp + disp32]
-    bfi x8, x14, #0, #8
-    call ce_b1
-    mov w8, w21
-    call ce_b4
-    ldp x22, x21, [x28], #16
-    return
+    lsl w0, w0, #10
+    add w8, w0, w1
+    movz w13, #0x380
+    movk w13, #0x3dc0, lsl #16
+    orr w8, w8, w13
+    b ce_b4
 
 // emit_store_slot(edi=slot, esi=reg 0..3): vmovups [rsp + slot*stride], ymm_reg
+// str qR, [x28, #slot*16]
 emit_store_slot:
-    stp x22, x21, [x28, #-16]!
-    mov w21, w0
-    ldr w14, [x19, #76]    // imul r12d, [rbx + CTX_STRIDE]
-    mul w21, w14, w21
-    mov w22, w1
-    lsl w22, w22, #3
-    mov w13, #132
-    orr w22, w22, w13
-    // cmp dword [rbx + CTX_USE_AVX2], 0
-    ldr w14, [x19, #68]
-    cbz w14, emit_store_slot.sse2
-    mov w14, #64709
-    bfi x8, x14, #0, #16
-    call ce_b2
-    mov w14, #17
-    bfi x8, x14, #0, #8
-    call ce_b1
-    b emit_store_slot.tail
-emit_store_slot.sse2:
-    mov w14, #4367
-    bfi x8, x14, #0, #16
-    call ce_b2
-emit_store_slot.tail:
-    bfi x8, x22, #0, #8
-    call ce_b1
-    mov w14, #36
-    bfi x8, x14, #0, #8
-    call ce_b1
-    mov w8, w21
-    call ce_b4
-    ldp x22, x21, [x28], #16
-    return
+    lsl w0, w0, #10
+    add w8, w0, w1
+    movz w13, #0x380
+    movk w13, #0x3d80, lsl #16
+    orr w8, w8, w13
+    b ce_b4
 
 // emit_bcast_const(edi=f32_bits, esi=dst_slot): broadcast float constant into dst_slot
 emit_bcast_const:
-    stp x22, x21, [x28, #-16]!
-    mov w22, w1
-    call add_const_f32    // eax = byte offset in [r15 + off]
-    mov w21, w8
-    // cmp dword [rbx + CTX_USE_AVX2], 0
-    ldr w14, [x19, #68]
-    cbz w14, emit_bcast_const.sse2
-// vbroadcastss ymm0, [r15 + disp32]: C4 C2 7D 18 87 <disp32>
-    movz w8, #0xc2c4
-    movk w8, #0x187d, lsl #16
+    str x1, [x28, #-8]!
+    call add_const_f32
+    lsl w8, w8, #8    // offset/4 in bits 10-21
+    movz w13, #0x300    // ldr s0, [x24, #offset]
+    movk w13, #0xbd40, lsl #16
+    orr w8, w8, w13
     call ce_b4
-    mov w14, #135
-    bfi x8, x14, #0, #8
-    call ce_b1
-    mov w8, w21
-    call ce_b4
-    b emit_bcast_const.store
-emit_bcast_const.sse2:
-// movss xmm0, [r15 + disp32]: F3 41 0F 10 87 <disp32>; shufps xmm0, xmm0, 0: 0F C6 C0 00
-    movz w8, #0x41f3
-    movk w8, #0x100f, lsl #16
-    call ce_b4
-    mov w14, #135
-    bfi x8, x14, #0, #8
-    call ce_b1
-    mov w8, w21
-    call ce_b4
-    movz w8, #0xc60f
-    movk w8, #0xc0, lsl #16
-    call ce_b4
-emit_bcast_const.store:
-    mov w0, w22
+    .pushsection .rodata
+    .balign 4
+    .word .La64_1_end - .La64_1
+.La64_1:
+      dup v0.4s, v0.s[0]
+.La64_1_end:
+    .popsection
+    adrp x1, .La64_1
+    add x1, x1, :lo12:.La64_1
+    ldr w3, [x1, #-4]
+    call ce_words    // %define WP_BUILTIN              28  ; dword
+    ldr x0, [x28], #8
     mov w1, #0
-    call emit_store_slot
-    ldp x22, x21, [x28], #16
-    return
+    b emit_store_slot
+// vbroadcastss ymm0, [r15 + disp32]: C4 C2 7D 18 87 <disp32>
+// movss xmm0, [r15 + disp32]: F3 41 0F 10 87 <disp32>; shufps xmm0, xmm0, 0: 0F C6 C0 00
 
 // emit_bcast_uniform(edi=byte_off, esi=dst_slot): broadcast float [r13 + off] -> dst_slot
 emit_bcast_uniform:
-    stp x22, x21, [x28, #-16]!
-    mov w21, w0
-    mov w22, w1
-    // cmp dword [rbx + CTX_USE_AVX2], 0
-    ldr w14, [x19, #68]
-    cbz w14, emit_bcast_uniform.sse2
-// vbroadcastss ymm0, [r13 + disp32]: C4 C2 7D 18 85 <disp32>
-    movz w8, #0xc2c4
-    movk w8, #0x187d, lsl #16
+    str x1, [x28, #-8]!
+    mov w8, w0
+    lsl w8, w8, #8    // offset/4 in bits 10-21
+    movz w13, #0x2c0    // ldr s0, [x22, #offset]
+    movk w13, #0xbd40, lsl #16
+    orr w8, w8, w13
     call ce_b4
-    mov w14, #133
-    bfi x8, x14, #0, #8
-    call ce_b1
-    mov w8, w21
-    call ce_b4
-    b emit_bcast_uniform.store
-emit_bcast_uniform.sse2:
-// movss xmm0, [r13 + disp32]: F3 41 0F 10 85 <disp32>; shufps xmm0, xmm0, 0
-    movz w8, #0x41f3
-    movk w8, #0x100f, lsl #16
-    call ce_b4
-    mov w14, #133
-    bfi x8, x14, #0, #8
-    call ce_b1
-    mov w8, w21
-    call ce_b4
-    movz w8, #0xc60f
-    movk w8, #0xc0, lsl #16
-    call ce_b4
-emit_bcast_uniform.store:
-    mov w0, w22
+    .pushsection .rodata
+    .balign 4
+    .word .La64_2_end - .La64_2
+.La64_2:
+      dup v0.4s, v0.s[0]
+.La64_2_end:
+    .popsection
+    adrp x1, .La64_2
+    add x1, x1, :lo12:.La64_2
+    ldr w3, [x1, #-4]
+    call ce_words    // %define WP_BUILTIN              28  ; dword
+    ldr x0, [x28], #8
     mov w1, #0
-    call emit_store_slot
-    ldp x22, x21, [x28], #16
-    return
+    b emit_store_slot
+// vbroadcastss ymm0, [r13 + disp32]: C4 C2 7D 18 85 <disp32>
+// movss xmm0, [r13 + disp32]: F3 41 0F 10 85 <disp32>; shufps xmm0, xmm0, 0
 
 // emit_alu_r0_r1(dil=opcode): 0x58=add, 0x5C=sub, 0x59=mul, 0x5E=div,
 //   0x5F=max, 0x5D=min, 0x54=and, 0x55=andn, 0x56=or, 0x57=xor
+// r1 when either lane is NaN, like maxps/minps
 emit_alu_r0_r1:
-    str x21, [x28, #-8]!
-    bfi x21, x0, #0, #8
-    // cmp dword [rbx + CTX_USE_AVX2], 0
-    ldr w14, [x19, #68]
-    cbz w14, emit_alu_r0_r1.sse2
-    mov w14, #64709
-    bfi x8, x14, #0, #16
-    call ce_b2
-    bfi x8, x21, #0, #8
-    call ce_b1
-    mov w14, #193
-    bfi x8, x14, #0, #8
-    call ce_b1
-    ldr x21, [x28], #8
+    and w14, w0, #0xff
+    cmp w14, #95
+    b.eq emit_alu_r0_r1.max
+    and w14, w0, #0xff
+    cmp w14, #93
+    b.eq emit_alu_r0_r1.min
+    movz w8, #0xd400    // fadd v0.4s, v0.4s, v1.4s
+    movk w8, #0x4e21, lsl #16
+    and w14, w0, #0xff
+    cmp w14, #88
+    b.eq emit_alu_r0_r1.op
+    movz w8, #0xd400    // fsub v0.4s, v0.4s, v1.4s
+    movk w8, #0x4ea1, lsl #16
+    and w14, w0, #0xff
+    cmp w14, #92
+    b.eq emit_alu_r0_r1.op
+    movz w8, #0xdc00    // fmul v0.4s, v0.4s, v1.4s
+    movk w8, #0x6e21, lsl #16
+    and w14, w0, #0xff
+    cmp w14, #89
+    b.eq emit_alu_r0_r1.op
+    movz w8, #0xfc00    // fdiv v0.4s, v0.4s, v1.4s
+    movk w8, #0x6e21, lsl #16
+    and w14, w0, #0xff
+    cmp w14, #94
+    b.eq emit_alu_r0_r1.op
+    movz w8, #0x1c00    // and v0.16b, v0.16b, v1.16b
+    movk w8, #0x4e21, lsl #16
+    and w14, w0, #0xff
+    cmp w14, #84
+    b.eq emit_alu_r0_r1.op
+    movz w8, #0x1c20    // bic v0.16b, v1.16b, v0.16b
+    movk w8, #0x4e60, lsl #16
+    and w14, w0, #0xff
+    cmp w14, #85
+    b.eq emit_alu_r0_r1.op
+    movz w8, #0x1c00    // orr v0.16b, v0.16b, v1.16b
+    movk w8, #0x4ea1, lsl #16
+    and w14, w0, #0xff
+    cmp w14, #86
+    b.eq emit_alu_r0_r1.op
+    movz w8, #0x1c00    // eor v0.16b, v0.16b, v1.16b
+    movk w8, #0x6e21, lsl #16
+emit_alu_r0_r1.op:
+    b ce_b4
+emit_alu_r0_r1.max:
+    .pushsection .rodata
+    .balign 4
+    .word .La64_3_end - .La64_3
+.La64_3:
+      fcmgt v16.4s, v0.4s, v1.4s
+      bif v0.16b, v1.16b, v16.16b
+.La64_3_end:
+    .popsection
+    adrp x1, .La64_3
+    add x1, x1, :lo12:.La64_3
+    ldr w3, [x1, #-4]
+    call ce_words    // %define WP_BUILTIN              28  ; dword
     return
-emit_alu_r0_r1.sse2:
-    mov w14, #15
-    bfi x8, x14, #0, #8
-    call ce_b1
-    bfi x8, x21, #0, #8
-    call ce_b1
-    mov w14, #193
-    bfi x8, x14, #0, #8
-    call ce_b1
-    ldr x21, [x28], #8
+emit_alu_r0_r1.min:
+    .pushsection .rodata
+    .balign 4
+    .word .La64_4_end - .La64_4
+.La64_4:
+      fcmgt v16.4s, v1.4s, v0.4s
+      bif v0.16b, v1.16b, v16.16b
+.La64_4_end:
+    .popsection
+    adrp x1, .La64_4
+    add x1, x1, :lo12:.La64_4
+    ldr w3, [x1, #-4]
+    call ce_words    // %define WP_BUILTIN              28  ; dword
     return
 
 // emit_sqrt_r0(): vsqrtps ymm0, ymm0 / sqrtps xmm0, xmm0
 emit_sqrt_r0:
-    // cmp dword [rbx + CTX_USE_AVX2], 0
-    ldr w14, [x19, #68]
-    cbz w14, emit_sqrt_r0.sse2
-    movz w8, #0xfcc5
-    movk w8, #0xc051, lsl #16
-    b ce_b4
-emit_sqrt_r0.sse2:
-    mov w14, #20751
-    bfi x8, x14, #0, #16
-    call ce_b2
-    mov w14, #192
-    bfi x8, x14, #0, #8
-    b ce_b1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_5_end - .La64_5
+.La64_5:
+      fsqrt v0.4s, v0.4s
+.La64_5_end:
+    .popsection
+    adrp x1, .La64_5
+    add x1, x1, :lo12:.La64_5
+    ldr w3, [x1, #-4]
+    call ce_words    // %define WP_BUILTIN              28  ; dword
+    return
 
 // emit_fma_r0_r1_r2(): r0 = r1 * r2 + r0
 emit_fma_r0_r1_r2:
-    // cmp dword [rbx + CTX_USE_AVX2], 0
-    ldr w14, [x19, #68]
-    cbz w14, emit_fma_r0_r1_r2.sse2
+    .pushsection .rodata
+    .balign 4
+    .word .La64_6_end - .La64_6
+.La64_6:
+      fmla v0.4s, v1.4s, v2.4s
+.La64_6_end:
+    .popsection
+    adrp x1, .La64_6
+    add x1, x1, :lo12:.La64_6
+    ldr w3, [x1, #-4]
+    call ce_words    // %define WP_BUILTIN              28  ; dword
+    return
 // vfmadd231ps ymm0, ymm1, ymm2: C4 E2 75 B8 C2
-    movz w8, #0xe2c4
-    movk w8, #0xb875, lsl #16
-    call ce_b4
-    mov w14, #194
-    bfi x8, x14, #0, #8
-    b ce_b1
-emit_fma_r0_r1_r2.sse2:
 // mulps xmm1, xmm2 (0F 59 CA); addps xmm0, xmm1 (0F 58 C1)
-    movz w8, #0x590f
-    movk w8, #0xfca, lsl #16
-    call ce_b4
-    mov w14, #49496
-    bfi x8, x14, #0, #16
-    b ce_b2
 
 // emit_cmp_r0_r1(dil=imm8): 0=EQ, 1=LT, 2=LE, 4=NEQ
 emit_cmp_r0_r1:
-    str x21, [x28, #-8]!
-    bfi x21, x0, #0, #8
-    // cmp dword [rbx + CTX_USE_AVX2], 0
-    ldr w14, [x19, #68]
-    cbz w14, emit_cmp_r0_r1.sse2
-    movz w8, #0xfcc5
-    movk w8, #0xc1c2, lsl #16
-    call ce_b4
-    bfi x8, x21, #0, #8
-    call ce_b1
-    ldr x21, [x28], #8
+    and w14, w0, #0xff
+    cmp w14, #1
+    b.eq emit_cmp_r0_r1.lt
+    and w14, w0, #0xff
+    cmp w14, #2
+    b.eq emit_cmp_r0_r1.le
+    and w14, w0, #0xff
+    cmp w14, #4
+    b.eq emit_cmp_r0_r1.ne
+    .pushsection .rodata
+    .balign 4
+    .word .La64_7_end - .La64_7
+.La64_7:
+      fcmeq v0.4s, v0.4s, v1.4s
+.La64_7_end:
+    .popsection
+    adrp x1, .La64_7
+    add x1, x1, :lo12:.La64_7
+    ldr w3, [x1, #-4]
+    call ce_words    // %define WP_BUILTIN              28  ; dword
     return
-emit_cmp_r0_r1.sse2:
-    mov w14, #49679
-    bfi x8, x14, #0, #16
-    call ce_b2
-    mov w14, #193
-    bfi x8, x14, #0, #8
-    call ce_b1
-    bfi x8, x21, #0, #8
-    call ce_b1
-    ldr x21, [x28], #8
+emit_cmp_r0_r1.lt:
+    .pushsection .rodata
+    .balign 4
+    .word .La64_8_end - .La64_8
+.La64_8:
+      fcmgt v0.4s, v1.4s, v0.4s
+.La64_8_end:
+    .popsection
+    adrp x1, .La64_8
+    add x1, x1, :lo12:.La64_8
+    ldr w3, [x1, #-4]
+    call ce_words    // %define WP_BUILTIN              28  ; dword
+    return
+emit_cmp_r0_r1.le:
+    .pushsection .rodata
+    .balign 4
+    .word .La64_9_end - .La64_9
+.La64_9:
+      fcmge v0.4s, v1.4s, v0.4s
+.La64_9_end:
+    .popsection
+    adrp x1, .La64_9
+    add x1, x1, :lo12:.La64_9
+    ldr w3, [x1, #-4]
+    call ce_words    // %define WP_BUILTIN              28  ; dword
+    return
+emit_cmp_r0_r1.ne:
+    .pushsection .rodata
+    .balign 4
+    .word .La64_10_end - .La64_10
+.La64_10:
+      fcmeq v0.4s, v0.4s, v1.4s
+      mvn v0.16b, v0.16b
+.La64_10_end:
+    .popsection
+    adrp x1, .La64_10
+    add x1, x1, :lo12:.La64_10
+    ldr w3, [x1, #-4]
+    call ce_words    // %define WP_BUILTIN              28  ; dword
     return
 
 // emit_blend_r0_r1_r2(): r0 = r2 ? r1 : r0
 emit_blend_r0_r1_r2:
-    // cmp dword [rbx + CTX_USE_AVX2], 0
-    ldr w14, [x19, #68]
-    cbz w14, emit_blend_r0_r1_r2.sse2
+    .pushsection .rodata
+    .balign 4
+    .word .La64_11_end - .La64_11
+.La64_11:
+      bit v0.16b, v1.16b, v2.16b
+.La64_11_end:
+    .popsection
+    adrp x1, .La64_11
+    add x1, x1, :lo12:.La64_11
+    ldr w3, [x1, #-4]
+    call ce_words    // %define WP_BUILTIN              28  ; dword
+    return
 // vblendvps ymm0, ymm0, ymm1, ymm2: C4 E3 7D 4A C1 20
-    movz w8, #0xe3c4
-    movk w8, #0x4a7d, lsl #16
-    call ce_b4
-    mov w14, #8385
-    bfi x8, x14, #0, #16
-    b ce_b2
-emit_blend_r0_r1_r2.sse2:
 // andps xmm1, xmm2 (0F 54 CA); andnps xmm2, xmm0 (0F 55 D0);
 // movaps xmm0, xmm1 (0F 28 C1); orps xmm0, xmm2 (0F 56 C2)
-    movz w8, #0x540f
-    movk w8, #0xfca, lsl #16
-    call ce_b4
-    movz w8, #0xd055
-    movk w8, #0x280f, lsl #16
-    call ce_b4
-    movz w8, #0xfc1
-    movk w8, #0xc256, lsl #16
-    b ce_b4
 
 // emit_floor_r0(): vroundps ymm0, ymm0, 1 (AVX2) or call helper H_FLOOR (SSE2)
 emit_floor_r0:
-    // cmp dword [rbx + CTX_USE_AVX2], 0
-    ldr w14, [x19, #68]
-    cbz w14, emit_floor_r0.sse2
-    movz w8, #0xe3c4
-    movk w8, #0x87d, lsl #16
-    call ce_b4
-    mov w14, #448
-    bfi x8, x14, #0, #16
-    b ce_b2
-emit_floor_r0.sse2:
-    mov w0, #3    // mov edi, H_FLOOR
-    b emit_call_helper
+    .pushsection .rodata
+    .balign 4
+    .word .La64_12_end - .La64_12
+.La64_12:
+      frintm v0.4s, v0.4s
+.La64_12_end:
+    .popsection
+    adrp x1, .La64_12
+    add x1, x1, :lo12:.La64_12
+    ldr w3, [x1, #-4]
+    call ce_words    // %define WP_BUILTIN              28  ; dword
+    return
 
 // emit_movmsk_r0_eax(): vmovmskps eax, ymm0 / movmskps eax, xmm0
+// w8 != 0 when any lane has its sign bit set (only tested against zero)
 emit_movmsk_r0_eax:
-    // cmp dword [rbx + CTX_USE_AVX2], 0
-    ldr w14, [x19, #68]
-    cbz w14, emit_movmsk_r0_eax.sse2
-    movz w8, #0xfcc5
-    movk w8, #0xc050, lsl #16
-    b ce_b4
-emit_movmsk_r0_eax.sse2:
-    mov w14, #20495
-    bfi x8, x14, #0, #16
-    call ce_b2
-    mov w14, #192
-    bfi x8, x14, #0, #8
-    b ce_b1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_13_end - .La64_13
+.La64_13:
+      cmlt v16.4s, v0.4s, #0
+      umaxv s16, v16.4s
+      fmov w8, s16
+.La64_13_end:
+    .popsection
+    adrp x1, .La64_13
+    add x1, x1, :lo12:.La64_13
+    ldr w3, [x1, #-4]
+    call ce_words    // %define WP_BUILTIN              28  ; dword
+    return
 
 // emit_all_ones_slot(edi=dst_slot)
 emit_all_ones_slot:
-    str x21, [x28, #-8]!
-    mov w21, w0
-    // cmp dword [rbx + CTX_USE_AVX2], 0
-    ldr w14, [x19, #68]
-    cbz w14, emit_all_ones_slot.sse2
-// vpcmpeqd ymm0, ymm0, ymm0: C5 FD 76 C0
-    movz w8, #0xfdc5
-    movk w8, #0xc076, lsl #16
-    call ce_b4
-    b emit_all_ones_slot.st
-emit_all_ones_slot.sse2:
-// pcmpeqd xmm0, xmm0: 66 0F 76 C0
-    movz w8, #0xf66
-    movk w8, #0xc076, lsl #16
-    call ce_b4
-emit_all_ones_slot.st:
-    mov w0, w21
+    str x0, [x28, #-8]!
+    .pushsection .rodata
+    .balign 4
+    .word .La64_14_end - .La64_14
+.La64_14:
+      movi v0.16b, #255
+.La64_14_end:
+    .popsection
+    adrp x1, .La64_14
+    add x1, x1, :lo12:.La64_14
+    ldr w3, [x1, #-4]
+    call ce_words    // %define WP_BUILTIN              28  ; dword
+    ldr x0, [x28], #8
     mov w1, #0
-    call emit_store_slot
-    ldr x21, [x28], #8
-    return
+    b emit_store_slot
+// vpcmpeqd ymm0, ymm0, ymm0: C5 FD 76 C0
+// pcmpeqd xmm0, xmm0: 66 0F 76 C0
 
 // emit_zero_slot(edi=dst_slot)
 emit_zero_slot:
-    str x21, [x28, #-8]!
-    mov w21, w0
-    // cmp dword [rbx + CTX_USE_AVX2], 0
-    ldr w14, [x19, #68]
-    cbz w14, emit_zero_slot.sse2
-    movz w8, #0xfcc5    // vxorps ymm0, ymm0, ymm0
-    movk w8, #0xc057, lsl #16
-    call ce_b4
-    b emit_zero_slot.st
-emit_zero_slot.sse2:
-    mov w14, #22287    // xorps xmm0, xmm0
-    bfi x8, x14, #0, #16
-    call ce_b2
-    mov w14, #192
-    bfi x8, x14, #0, #8
-    call ce_b1
-emit_zero_slot.st:
-    mov w0, w21
+    str x0, [x28, #-8]!
+    .pushsection .rodata
+    .balign 4
+    .word .La64_15_end - .La64_15
+.La64_15:
+      movi v0.2d, #0
+.La64_15_end:
+    .popsection
+    adrp x1, .La64_15
+    add x1, x1, :lo12:.La64_15
+    ldr w3, [x1, #-4]
+    call ce_words    // %define WP_BUILTIN              28  ; dword
+    ldr x0, [x28], #8
     mov w1, #0
-    call emit_store_slot
-    ldr x21, [x28], #8
-    return
+    b emit_store_slot
 
 // emit_call_helper(edi=helper_idx): mov rax, [r12 + RCTX_HELPER_TBL]; call [rax + idx*8]
 emit_call_helper:
-    str x21, [x28, #-8]!
-    mov w21, w0
-// mov rax, [r12 + 64]: 49 8B 44 24 40
-    movz w8, #0x8b49
-    movk w8, #0x2444, lsl #16
+    str x0, [x28, #-8]!
+    .pushsection .rodata
+    .balign 4
+    .word .La64_16_end - .La64_16
+.La64_16:
+      ldr x16, [x21, #64]
+.La64_16_end:
+    .popsection
+    adrp x1, .La64_16
+    add x1, x1, :lo12:.La64_16
+    ldr w3, [x1, #-4]
+    call ce_words    // %define WP_BUILTIN              28  ; dword
+    ldr x8, [x28], #8
+    lsl w8, w8, #10
+    movz w13, #0x210    // ldr x16, [x16, #idx*8]
+    movk w13, #0xf940, lsl #16
+    orr w8, w8, w13
     call ce_b4
-    mov w14, #64    // mov al, RCTX_HELPER_TBL
-    bfi x8, x14, #0, #8
-    call ce_b1
-// call [rax + idx*8]: FF 50 <idx*8>
-    mov w14, #20735
-    bfi x8, x14, #0, #16
-    call ce_b2
-    mov w8, w21
-    lsl w8, w8, #3
-    call ce_b1
-    ldr x21, [x28], #8
+    .pushsection .rodata
+    .balign 4
+    .word .La64_17_end - .La64_17
+.La64_17:
+      adr x30, .+12
+      str x30, [x28, #-8]!
+      blr x16
+.La64_17_end:
+    .popsection
+    adrp x1, .La64_17
+    add x1, x1, :lo12:.La64_17
+    ldr w3, [x1, #-4]
+    call ce_words    // %define WP_BUILTIN              28  ; dword
     return
+// mov rax, [r12 + 64]: 49 8B 44 24 40
+// call [rax + idx*8]: FF 50 <idx*8>
 
 // emit_abs_r0(): vandps ymm0, ymm0, [r12 + RCTX_ABS_MASK]
 emit_abs_r0:
-    // cmp dword [rbx + CTX_USE_AVX2], 0
-    ldr w14, [x19, #68]
-    cbz w14, emit_abs_r0.sse2
-    movz w8, #0xc1c4
-    movk w8, #0x547c, lsl #16
-    call ce_b4
-    mov w14, #9348
-    bfi x8, x14, #0, #16
-    call ce_b2
-    mov w8, #128    // mov eax, RCTX_ABS_MASK
-    b ce_b4
-emit_abs_r0.sse2:
-    movz w8, #0xf41
-    movk w8, #0x8454, lsl #16
-    call ce_b4
-    mov w14, #36
-    bfi x8, x14, #0, #8
-    call ce_b1
-    mov w8, #128    // mov eax, RCTX_ABS_MASK
-    b ce_b4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_18_end - .La64_18
+.La64_18:
+      fabs v0.4s, v0.4s
+.La64_18_end:
+    .popsection
+    adrp x1, .La64_18
+    add x1, x1, :lo12:.La64_18
+    ldr w3, [x1, #-4]
+    call ce_words    // %define WP_BUILTIN              28  ; dword
+    return
 
 // emit_neg_r0(): vxorps ymm0, ymm0, [r12 + RCTX_SIGN_MASK]
 emit_neg_r0:
-    // cmp dword [rbx + CTX_USE_AVX2], 0
-    ldr w14, [x19, #68]
-    cbz w14, emit_neg_r0.sse2
-    movz w8, #0xc1c4
-    movk w8, #0x577c, lsl #16
-    call ce_b4
-    mov w14, #9348
-    bfi x8, x14, #0, #16
-    call ce_b2
-    mov w8, #160    // mov eax, RCTX_SIGN_MASK
-    b ce_b4
-emit_neg_r0.sse2:
-    movz w8, #0xf41
-    movk w8, #0x8457, lsl #16
-    call ce_b4
-    mov w14, #36
-    bfi x8, x14, #0, #8
-    call ce_b1
-    mov w8, #160    // mov eax, RCTX_SIGN_MASK
-    b ce_b4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_19_end - .La64_19
+.La64_19:
+      fneg v0.4s, v0.4s
+.La64_19_end:
+    .popsection
+    adrp x1, .La64_19
+    add x1, x1, :lo12:.La64_19
+    ldr w3, [x1, #-4]
+    call ce_words    // %define WP_BUILTIN              28  ; dword
+    return
 
 // emit_load_rctx_i32_bcast(edi=rctx_off, esi=dst_slot): load dword [r12 + off], cvtsi2ss, bcast
 emit_load_rctx_i32_bcast:
-    stp x22, x21, [x28, #-16]!
-    mov w21, w0
-    mov w22, w1
-// mov eax, [r12 + off]: 41 8B 44 24 <off>
-    movz w8, #0x8b41
-    movk w8, #0x2444, lsl #16
+    str x1, [x28, #-8]!
+    mov w8, w0
+    lsl w8, w8, #8
+    movz w13, #0x2a0    // ldr s0, [x21, #off]
+    movk w13, #0xbd40, lsl #16
+    orr w8, w8, w13
     call ce_b4
-    bfi x8, x21, #0, #8
-    call ce_b1
-    // cmp dword [rbx + CTX_USE_AVX2], 0
-    ldr w14, [x19, #68]
-    cbz w14, emit_load_rctx_i32_bcast.sse2
-// vcvtsi2ss xmm0, xmm0, eax: C5 FA 2A C0
-    movz w8, #0xfac5
-    movk w8, #0xc02a, lsl #16
-    call ce_b4
-// vbroadcastss ymm0, xmm0: C4 E2 7D 18 C0
-    movz w8, #0xe2c4
-    movk w8, #0x187d, lsl #16
-    call ce_b4
-    mov w14, #192
-    bfi x8, x14, #0, #8
-    call ce_b1
-    b emit_load_rctx_i32_bcast.st
-emit_load_rctx_i32_bcast.sse2:
-// cvtsi2ss xmm0, eax: F3 0F 2A C0; shufps xmm0, xmm0, 0: 0F C6 C0 00
-    movz w8, #0xff3
-    movk w8, #0xc02a, lsl #16
-    call ce_b4
-    movz w8, #0xc60f
-    movk w8, #0xc0, lsl #16
-    call ce_b4
-emit_load_rctx_i32_bcast.st:
-    mov w0, w22
+    .pushsection .rodata
+    .balign 4
+    .word .La64_20_end - .La64_20
+.La64_20:
+      dup v0.4s, v0.s[0]
+      scvtf v0.4s, v0.4s
+.La64_20_end:
+    .popsection
+    adrp x1, .La64_20
+    add x1, x1, :lo12:.La64_20
+    ldr w3, [x1, #-4]
+    call ce_words    // %define WP_BUILTIN              28  ; dword
+    ldr x0, [x28], #8
     mov w1, #0
-    call emit_store_slot
-    ldp x22, x21, [x28], #16
-    return
+    b emit_store_slot
+// mov eax, [r12 + off]: 41 8B 44 24 <off>
+// vcvtsi2ss xmm0, xmm0, eax: C5 FA 2A C0
+// vbroadcastss ymm0, xmm0: C4 E2 7D 18 C0
+// cvtsi2ss xmm0, eax: F3 0F 2A C0; shufps xmm0, xmm0, 0: 0F C6 C0 00
 
 // emit_add_lane_offs(edi=slot): slot += [r12 + RCTX_LANE_OFFS]
 emit_add_lane_offs:
-    str x21, [x28, #-8]!
-    mov w21, w0
+    str x0, [x28, #-8]!
     mov w1, #0
     call emit_load_slot
-    // cmp dword [rbx + CTX_USE_AVX2], 0
-    ldr w14, [x19, #68]
-    cbz w14, emit_add_lane_offs.sse2
-// vaddps ymm0, ymm0, [r12 + RCTX_LANE_OFFS]: C4 C1 7C 58 44 24 60
-    movz w8, #0xc1c4
-    movk w8, #0x587c, lsl #16
-    call ce_b4
-    mov w14, #9284
-    bfi x8, x14, #0, #16
-    call ce_b2
-    mov w14, #96    // mov al, RCTX_LANE_OFFS
-    bfi x8, x14, #0, #8
-    call ce_b1
-    b emit_add_lane_offs.st
-emit_add_lane_offs.sse2:
-// addps xmm0, [r12 + RCTX_LANE_OFFS]: 41 0F 58 44 24 60
-    movz w8, #0xf41
-    movk w8, #0x4458, lsl #16
-    call ce_b4
-    mov w14, #24612
-    bfi x8, x14, #0, #16
-    call ce_b2
-emit_add_lane_offs.st:
-    mov w0, w21
+    .pushsection .rodata
+    .balign 4
+    .word .La64_21_end - .La64_21
+.La64_21:
+      ldr q16, [x21, #96]
+      fadd v0.4s, v0.4s, v16.4s
+.La64_21_end:
+    .popsection
+    adrp x1, .La64_21
+    add x1, x1, :lo12:.La64_21
+    ldr w3, [x1, #-4]
+    call ce_words    // %define WP_BUILTIN              28  ; dword
+    ldr x0, [x28], #8
     mov w1, #0
-    call emit_store_slot
-    ldr x21, [x28], #8
-    return
+    b emit_store_slot
+// vaddps ymm0, ymm0, [r12 + RCTX_LANE_OFFS]: C4 C1 7C 58 44 24 60
+// addps xmm0, [r12 + RCTX_LANE_OFFS]: 41 0F 58 44 24 60
 
 // emit_jz_placeholder() -> eax = patch_offset (of rel32)
+// cbz w8, 0, patched later; returns the offset of the instruction
 emit_jz_placeholder:
-// test eax, eax (85 C0); jz rel32 (0F 84 00 00 00 00)
-    movz w8, #0xc085
-    movk w8, #0x840f, lsl #16
-    call ce_b4
     ldr w8, [x19, #64]    // mov eax, [rbx + CTX_CODE_LEN]
     str x8, [x28, #-8]!
-    mov w8, #0
+    movz w8, #0x8
+    movk w8, #0x3400, lsl #16
     call ce_b4
     ldr x8, [x28], #8
     return
+// test eax, eax (85 C0); jz rel32 (0F 84 00 00 00 00)
 
 // emit_jmp_placeholder() -> eax = patch_offset (of rel32)
+// b 0, patched later; returns the offset of the instruction
 emit_jmp_placeholder:
-    mov w14, #233
-    bfi x8, x14, #0, #8
-    call ce_b1
     ldr w8, [x19, #64]    // mov eax, [rbx + CTX_CODE_LEN]
     str x8, [x28, #-8]!
-    mov w8, #0
+    movz w8, #0x1400, lsl #16
     call ce_b4
     ldr x8, [x28], #8
     return
 
 // patch_rel32(edi=patch_offset, esi=target_offset)
+// Fill in the distance of the b (imm26) or cbz (imm19) at patch_offset
 patch_rel32:
     mov w8, w1
     sub w8, w8, w0
-    sub w8, w8, #4
+    asr w8, w8, #2
     ldr x2, [x19, #56]    // mov rdx, [rbx + CTX_CODE_PTR]
+    ldr w3, [x2, x0]
+    movz w13, #0x1400, lsl #16
+    cmp w3, w13
+    b.ne patch_rel32.cond
+    and w8, w8, #0x3ffffff
+    orr w8, w8, w3
+    str w8, [x2, x0]
+    return
+patch_rel32.cond:
+    and w8, w8, #0x7ffff
+    lsl w8, w8, #5
+    orr w8, w8, w3
     str w8, [x2, x0]
     return
 
@@ -2362,91 +2353,70 @@ emit_fma_vec.done:
 // emit_prologue(): pushes callee-saved regs, aligns rsp to 32, sub rsp, imm32 (patched later),
 //   r12=rdi (RunCtx*), r13=uniform_ptr, r14=storage_ptr, r15=const_pool
 emit_prologue:
-// push rbp(55); mov rbp,rsp(48 89 E5); push rbx(53); push r12..r15(41 54 41 55 41 56 41 57)
-    movz w8, #0x4855
-    movk w8, #0xe589, lsl #16
-    call ce_b4
-    movz w8, #0x4153
-    movk w8, #0x4154, lsl #16
-    call ce_b4
-    movz w8, #0x4155
-    movk w8, #0x4156, lsl #16
-    call ce_b4
-    mov w14, #87
-    bfi x8, x14, #0, #8
-    call ce_b1
-// and rsp, -32 (48 83 E4 E0)
-    movz w8, #0x8348
-    movk w8, #0xe0e4, lsl #16
-    call ce_b4
-// sub rsp, imm32 (48 81 EC <imm32>)
-    mov w14, #33096
-    bfi x8, x14, #0, #16
-    call ce_b2
-    mov w14, #236
-    bfi x8, x14, #0, #8
-    call ce_b1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_22_end - .La64_22
+.La64_22:
+      stp x20, x19, [x28, #-16]!
+      stp x22, x21, [x28, #-16]!
+      stp x24, x23, [x28, #-16]!
+      mov x20, x28
+      and x28, x28, #0xffffffffffffffe0
+.La64_22_end:
+    .popsection
+    adrp x1, .La64_22
+    add x1, x1, :lo12:.La64_22
+    ldr w3, [x1, #-4]
+    call ce_words    // %define WP_BUILTIN              28  ; dword
     ldr w8, [x19, #64]    // mov eax, [rbx + CTX_CODE_LEN]
     str w8, [x19, #196]    // mov [rbx + CTX_FRAME_PATCH], eax
-    mov w8, #4096    // placeholder, patched to exact frame size
-    call ce_b4
-// mov r12, rdi (49 89 FC)
-    mov w14, #35145
-    bfi x8, x14, #0, #16
-    call ce_b2
-    mov w14, #252
-    bfi x8, x14, #0, #8
-    call ce_b1
-// mov r13, [r12 + 0] (4D 8B 2C 24)
-    movz w8, #0x8b4d
-    movk w8, #0x242c, lsl #16
-    call ce_b4
-// mov r14, [r12 + 16] (4D 8B 74 24 10)
-    movz w8, #0x8b4d
-    movk w8, #0x2474, lsl #16
-    call ce_b4
-    mov w14, #16    // mov al, RCTX_STORAGE_PTR
-    bfi x8, x14, #0, #8
-    call ce_b1
-// mov r15, [r12 + 72] (4D 8B 7C 24 48)
-    movz w8, #0x8b4d
-    movk w8, #0x247c, lsl #16
-    call ce_b4
-    mov w14, #72    // mov al, RCTX_CONST_POOL
-    bfi x8, x14, #0, #8
-    call ce_b1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_23_end - .La64_23
+.La64_23:
+      sub x28, x28, #0
+      sub x28, x28, #0, lsl #12
+      mov x21, x0
+      ldr x22, [x21]
+      ldr x23, [x21, #16]
+      ldr x24, [x21, #72]
+.La64_23_end:
+    .popsection
+    adrp x1, .La64_23
+    add x1, x1, :lo12:.La64_23
+    ldr w3, [x1, #-4]
+    call ce_words    // %define WP_BUILTIN              28  ; dword
     return
+// push rbp(55); mov rbp,rsp(48 89 E5); push rbx(53); push r12..r15(41 54 41 55 41 56 41 57)
+// and rsp, -32 (48 83 E4 E0)
+// sub rsp, imm32 (48 81 EC <imm32>)
+// mov r12, rdi (49 89 FC)
+// mov r13, [r12 + 0] (4D 8B 2C 24)
+// mov r14, [r12 + 16] (4D 8B 74 24 10)
+// mov r15, [r12 + 72] (4D 8B 7C 24 48)
 
 // emit_epilogue(): vzeroupper (if AVX2), restore rsp/regs, ret
 emit_epilogue:
-    // cmp dword [rbx + CTX_USE_AVX2], 0
-    ldr w14, [x19, #68]
-    cbz w14, emit_epilogue.no_vzu
+    .pushsection .rodata
+    .balign 4
+    .word .La64_24_end - .La64_24
+.La64_24:
+      mov x28, x20
+      ldp x24, x23, [x28], #16
+      ldp x22, x21, [x28], #16
+      ldp x20, x19, [x28], #16
+      ldr x30, [x28], #8
+      ret
+.La64_24_end:
+    .popsection
+    adrp x1, .La64_24
+    add x1, x1, :lo12:.La64_24
+    ldr w3, [x1, #-4]
+    call ce_words    // %define WP_BUILTIN              28  ; dword
+    return
 // vzeroupper: C5 F8 77
-    mov w14, #63685
-    bfi x8, x14, #0, #16
-    call ce_b2
-    mov w14, #119
-    bfi x8, x14, #0, #8
-    call ce_b1
-emit_epilogue.no_vzu:
 // lea rsp, [rbp - 40] (48 8D 65 D8)
-    movz w8, #0x8d48
-    movk w8, #0xd865, lsl #16
-    call ce_b4
 // pop r15..r12, pop rbx, pop rbp, ret
-    movz w8, #0x5f41
-    movk w8, #0x5e41, lsl #16
-    call ce_b4
-    movz w8, #0x5d41
-    movk w8, #0x5c41, lsl #16
-    call ce_b4
-    movz w8, #0x5d5b
-    movk w8, #0xc3, lsl #16
-    call ce_b2
-    mov w14, #195
-    bfi x8, x14, #0, #8
-    b ce_b1
 
 // emit_frag_pack_bgra(edi=ret_slot): clamps RGBA[0..3] to [0,1], *255, packs BGRA32, writes [r12->RCTX_DST_PTR]
 emit_frag_pack_bgra:
@@ -2498,19 +2468,18 @@ emit_frag_pack_bgra.conv_loop:
     mov w14, #89    // mul
     bfi x0, x14, #0, #8
     call emit_alu_r0_r1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_25_end - .La64_25
+.La64_25:
+      fcvtzs v0.4s, v0.4s
+.La64_25_end:
+    .popsection
+    adrp x1, .La64_25
+    add x1, x1, :lo12:.La64_25
+    ldr w3, [x1, #-4]
+    call ce_words    // %define WP_BUILTIN              28  ; dword
 // Convert float -> int32
-    // cmp dword [rbx + CTX_USE_AVX2], 0
-    ldr w14, [x19, #68]
-    cbz w14, emit_frag_pack_bgra.cv_sse2
-    movz w8, #0xfec5    // vcvttps2dq ymm0, ymm0
-    movk w8, #0xc05b, lsl #16
-    call ce_b4
-    b emit_frag_pack_bgra.cv_st
-emit_frag_pack_bgra.cv_sse2:
-    movz w8, #0xff3    // cvttps2dq xmm0, xmm0
-    movk w8, #0xc05b, lsl #16
-    call ce_b4
-emit_frag_pack_bgra.cv_st:
     add w0, w21, w23
     mov w1, #0
     call emit_store_slot
@@ -2546,28 +2515,23 @@ emit_frag_pack_bgra.combine:
     mov w14, #24
     bfi x0, x14, #0, #8
     call _emit_pslld_r1_or_r0
+    .pushsection .rodata
+    .balign 4
+    .word .La64_26_end - .La64_26
+.La64_26:
+      ldr x0, [x21, #32]
+      str q0, [x0]
+.La64_26_end:
+    .popsection
+    adrp x1, .La64_26
+    add x1, x1, :lo12:.La64_26
+    ldr w3, [x1, #-4]
+    call ce_words    // %define WP_BUILTIN              28  ; dword
 
 // mov rdi, [r12 + RCTX_DST_PTR]: 49 8B 7C 24 20
-    movz w8, #0x8b49
-    movk w8, #0x247c, lsl #16
-    call ce_b4
-    mov w14, #32    // mov al, RCTX_DST_PTR
-    bfi x8, x14, #0, #8
-    call ce_b1
 
-    // cmp dword [rbx + CTX_USE_AVX2], 0
-    ldr w14, [x19, #68]
-    cbz w14, emit_frag_pack_bgra.st_sse2
 // vmovdqu [rdi], ymm0: C5 FE 7F 07
-    movz w8, #0xfec5
-    movk w8, #0x77f, lsl #16
-    call ce_b4
-    b emit_frag_pack_bgra.done
-emit_frag_pack_bgra.st_sse2:
 // movdqu [rdi], xmm0: F3 0F 7F 07
-    movz w8, #0xff3
-    movk w8, #0x77f, lsl #16
-    call ce_b4
 emit_frag_pack_bgra.done:
     ldp x24, x23, [x28], #16
     ldp x22, x21, [x28], #16
@@ -2575,36 +2539,28 @@ emit_frag_pack_bgra.done:
 
 // _emit_pslld_r1_or_r0(dil=shift_imm8): r1 <<= shift; r0 |= r1
 _emit_pslld_r1_or_r0:
-    str x21, [x28, #-8]!
-    bfi x21, x0, #0, #8
-    // cmp dword [rbx + CTX_USE_AVX2], 0
-    ldr w14, [x19, #68]
-    cbz w14, _emit_pslld_r1_or_r0.sse2
+    and w8, w0, #0xff
+    lsl w8, w8, #16
+    movz w13, #0x5421    // shl v1.4s, v1.4s, #shift
+    movk w13, #0x4f20, lsl #16
+    orr w8, w8, w13
+    call ce_b4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_27_end - .La64_27
+.La64_27:
+      orr v0.16b, v0.16b, v1.16b
+.La64_27_end:
+    .popsection
+    adrp x1, .La64_27
+    add x1, x1, :lo12:.La64_27
+    ldr w3, [x1, #-4]
+    call ce_words    // %define WP_BUILTIN              28  ; dword
+    return
 // vpslld ymm1, ymm1, imm8: C5 F5 72 F1 <imm8>
-    movz w8, #0xf5c5
-    movk w8, #0xf172, lsl #16
-    call ce_b4
-    bfi x8, x21, #0, #8
-    call ce_b1
 // vpor ymm0, ymm0, ymm1: C5 FD EB C1
-    movz w8, #0xfdc5
-    movk w8, #0xc1eb, lsl #16
-    call ce_b4
-    ldr x21, [x28], #8
-    return
-_emit_pslld_r1_or_r0.sse2:
 // pslld xmm1, imm8: 66 0F 72 F1 <imm8>
-    movz w8, #0xf66
-    movk w8, #0xf172, lsl #16
-    call ce_b4
-    bfi x8, x21, #0, #8
-    call ce_b1
 // por xmm0, xmm1: 66 0F EB C1
-    movz w8, #0xf66
-    movk w8, #0xc1eb, lsl #16
-    call ce_b4
-    ldr x21, [x28], #8
-    return
 
 // ============================================================================
 // 6. WGSL Lexer
@@ -5072,31 +5028,34 @@ parse_primary.gs_ptr_ok:
     mov w1, #0
     call emit_load_slot    // r0 = idx_f32
     cbnz w21, parse_primary.gs_from_uni
+    .pushsection .rodata
+    .balign 4
+    .word .La64_28_end - .La64_28
+.La64_28:
+      ldr x0, [x21, #16]
+      ldr x1, [x21, #24]
+.La64_28_end:
+    .popsection
+    adrp x1, .La64_28
+    add x1, x1, :lo12:.La64_28
+    ldr w3, [x1, #-4]
+    call ce_words    // %define WP_BUILTIN              28  ; dword
 // mov rdi, [r12 + RCTX_STORAGE_PTR] (49 8B 7C 24 10); mov rsi, [r12 + RCTX_STORAGE_SIZE] (49 8B 74 24 18)
-    movz w8, #0x8b49
-    movk w8, #0x247c, lsl #16
-    call ce_b4
-    mov w14, #16    // mov al, RCTX_STORAGE_PTR
-    bfi x8, x14, #0, #8
-    call ce_b1
-    movz w8, #0x8b49
-    movk w8, #0x2474, lsl #16
-    call ce_b4
-    mov w14, #24    // mov al, RCTX_STORAGE_SIZE
-    bfi x8, x14, #0, #8
-    call ce_b1
     b parse_primary.gs_call
 parse_primary.gs_from_uni:
+    .pushsection .rodata
+    .balign 4
+    .word .La64_29_end - .La64_29
+.La64_29:
+      ldr x0, [x21]
+      ldr x1, [x21, #8]
+.La64_29_end:
+    .popsection
+    adrp x1, .La64_29
+    add x1, x1, :lo12:.La64_29
+    ldr w3, [x1, #-4]
+    call ce_words    // %define WP_BUILTIN              28  ; dword
 // mov rdi, [r12 + RCTX_UNIFORM_PTR] (49 8B 3C 24); mov rsi, [r12 + RCTX_UNIFORM_SIZE] (49 8B 74 24 08)
-    movz w8, #0x8b49
-    movk w8, #0x243c, lsl #16
-    call ce_b4
-    movz w8, #0x8b49
-    movk w8, #0x2474, lsl #16
-    call ce_b4
-    mov w14, #8    // mov al, RCTX_UNIFORM_SIZE
-    bfi x8, x14, #0, #8
-    call ce_b1
 parse_primary.gs_call:
     mov w0, #4    // mov edi, H_STORAGE_LOAD
     call emit_call_helper
@@ -7684,18 +7643,18 @@ parse_assign_or_expr.st_br:
     mov w0, w23
     mov w1, #0
     call emit_load_slot
-    movz w8, #0x8b49
-    movk w8, #0x247c, lsl #16
-    call ce_b4
-    mov w14, #16    // mov al, RCTX_STORAGE_PTR
-    bfi x8, x14, #0, #8
-    call ce_b1
-    movz w8, #0x8b49
-    movk w8, #0x2474, lsl #16
-    call ce_b4
-    mov w14, #24    // mov al, RCTX_STORAGE_SIZE
-    bfi x8, x14, #0, #8
-    call ce_b1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_30_end - .La64_30
+.La64_30:
+      ldr x0, [x21, #16]
+      ldr x1, [x21, #24]
+.La64_30_end:
+    .popsection
+    adrp x1, .La64_30
+    add x1, x1, :lo12:.La64_30
+    ldr w3, [x1, #-4]
+    call ce_words    // %define WP_BUILTIN              28  ; dword
     mov w0, #4    // mov edi, H_STORAGE_LOAD
     call emit_call_helper
     mov w0, w21
@@ -7735,18 +7694,18 @@ parse_assign_or_expr.st_write:
     ldr w0, [x19, #104]    // mov edi, [rbx + CTX_CUR_MASK]
     mov w1, #2
     call emit_load_slot
-    movz w8, #0x8b49
-    movk w8, #0x247c, lsl #16
-    call ce_b4
-    mov w14, #16    // mov al, RCTX_STORAGE_PTR
-    bfi x8, x14, #0, #8
-    call ce_b1
-    movz w8, #0x8b49
-    movk w8, #0x2474, lsl #16
-    call ce_b4
-    mov w14, #24    // mov al, RCTX_STORAGE_SIZE
-    bfi x8, x14, #0, #8
-    call ce_b1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_31_end - .La64_31
+.La64_31:
+      ldr x0, [x21, #16]
+      ldr x1, [x21, #24]
+.La64_31_end:
+    .popsection
+    adrp x1, .La64_31
+    add x1, x1, :lo12:.La64_31
+    ldr w3, [x1, #-4]
+    call ce_words    // %define WP_BUILTIN              28  ; dword
     mov w0, #5    // mov edi, H_STORAGE_STORE
     call emit_call_helper
     b parse_assign_or_expr.done
@@ -8206,7 +8165,18 @@ webgpu_create_shader.emit_end:
     add w8, w8, #63
     and w8, w8, #0xffffffe0
     ldr w3, [x19, #196]    // mov ecx, [rbx + CTX_FRAME_PATCH]
-    str w8, [x23, x3]
+    mov w2, w8
+    and w2, w2, #0xfff
+    lsl w2, w2, #10
+    ldr w14, [x23, x3]    // low 12 bits
+    orr w14, w14, w2
+    str w14, [x23, x3]
+    lsr w8, w8, #12
+    lsl w8, w8, #10
+    add x16, x23, x3    // high 12 bits
+    ldr w14, [x16, #4]
+    orr w14, w14, w8
+    str w14, [x16, #4]
 
 // Check for compile error
     // cmp dword [rbx + CTX_ERR], 0
