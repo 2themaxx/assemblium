@@ -2,6 +2,8 @@ build/
 assemblium
 assemblium-debug
 assemblium-arm64
+assemblium.apk
+assemblium.apk.idsig
 *.o
 __pycache__/
 *.pyc

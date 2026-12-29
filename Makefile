@@ -112,10 +112,10 @@ MACOS_LD_FLAGS := -arch x86_64 -platform_version macos 13.0 13.0 -e _main -dead_
 # arm64-gen translates src/*.asm to arm64/src/*.S; the result is committed, so
 # "make arm64" needs only AArch64 binutils (CROSS= on an arm64 host).
 CROSS      ?= aarch64-linux-gnu-
-A64_OBJS   := $(patsubst src/%.asm,build/arm64/%.o,$(SRCS)) build/arm64/rt.o
+A64_OBJS   := $(patsubst src/%.asm,build/arm64/%.o,$(SRCS)) build/arm64/rt.o build/arm64/android.o
 A64_LDFLAGS := -static -z noexecstack -z noseparate-code -z max-page-size=0x4000 --gc-sections
 
-.PHONY: arm64 arm64-gen arm64-test arm64-vm all clean distclean test bench bench-chromium verify release windows macos
+.PHONY: android arm64 arm64-gen arm64-test arm64-vm all clean distclean test bench bench-chromium verify release windows macos
 
 all: assemblium assemblium-debug
 
@@ -164,6 +164,10 @@ build/arm64/rt.o: arm64/rt.S arm64/include/macros.inc
 	@mkdir -p $(dir $@)
 	$(CROSS)as -Iarm64/include $< -o $@
 
+build/arm64/android.o: arm64/android.S arm64/include/macros.inc arm64/include/android.inc
+	@mkdir -p $(dir $@)
+	$(CROSS)as -Iarm64/include $< -o $@
+
 build/arm64/%.o: arm64/src/%.S arm64/include/macros.inc
 	@mkdir -p $(dir $@)
 	$(CROSS)as -Iarm64/include $< -o $@
@@ -173,6 +177,43 @@ build/arm64/assemblium-debug: $(A64_OBJS)
 
 assemblium-arm64: build/arm64/assemblium-debug
 	$(CROSS)strip -o $@ $<
+
+# ---- Android app (see arm64/README.md): needs aapt2, zipalign, apksigner, keytool ----
+ANDROID_JAR  ?= /usr/lib/android-sdk/platforms/android-23/android.jar
+ANDROID_KEY  ?= $(HOME)/.android/debug.keystore
+ANDROID_PASS ?= pass:android
+APK_VERSION  := $(shell sed -n 's/.*Assemblium \([0-9][0-9.]*\).*/\1/p' src/main.asm | head -1)
+APK          := build/android
+
+android: assemblium.apk
+
+$(APK)/%.so: arm64/android/stubs.S
+	@mkdir -p $(dir $@)
+	$(CROSS)as --defsym $(basename $(notdir $@))=1 $< -o $(@:.so=.o)
+	$(CROSS)ld -shared -soname $(notdir $@) -o $@ $(@:.so=.o)
+
+$(APK)/lib/arm64-v8a/libhost.so: arm64/android/host.S arm64/include/android.inc $(APK)/libandroid.so $(APK)/libc.so $(APK)/libdl.so
+	@mkdir -p $(dir $@)
+	$(CROSS)as -Iarm64/include $< -o $(APK)/host.o
+	$(CROSS)ld -shared -soname libhost.so -z defs -z now -z relro -z noexecstack -z max-page-size=0x4000 \
+		--hash-style=both -s -o $@ $(APK)/host.o $(APK)/libandroid.so $(APK)/libc.so $(APK)/libdl.so
+
+$(ANDROID_KEY):
+	@mkdir -p $(dir $@)
+	keytool -genkeypair -keystore $@ -storepass android -keypass android -alias androiddebugkey \
+		-keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+
+assemblium.apk: assemblium-arm64 $(APK)/lib/arm64-v8a/libhost.so arm64/android/AndroidManifest.xml demo/logo.png $(ANDROID_KEY)
+	@mkdir -p $(APK)/res/mipmap-xxxhdpi
+	cp demo/logo.png $(APK)/res/mipmap-xxxhdpi/icon.png
+	cp assemblium-arm64 $(APK)/lib/arm64-v8a/libassemblium.so
+	aapt2 compile --dir $(APK)/res -o $(APK)/res.zip
+	aapt2 link -I $(ANDROID_JAR) --manifest arm64/android/AndroidManifest.xml --min-sdk-version 30 --target-sdk-version 34 \
+		--version-code $(shell echo $(APK_VERSION) | awk -F. '{print $$1*10000+$$2*100+$$3}') --version-name $(APK_VERSION) \
+		-o $(APK)/unaligned.apk $(APK)/res.zip
+	cd $(APK) && zip -q -X unaligned.apk lib/arm64-v8a/libhost.so lib/arm64-v8a/libassemblium.so
+	zipalign -f 4 $(APK)/unaligned.apk $(APK)/aligned.apk
+	apksigner sign --ks $(ANDROID_KEY) --ks-pass $(ANDROID_PASS) --out $@ $(APK)/aligned.apk
 
 arm64-gen:
 	python3 arm64/tools/x2a.py . arm64/src build/arm64-gen $(SRCS)

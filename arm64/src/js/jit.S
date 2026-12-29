@@ -833,7 +833,7 @@ emit_setcc:
     adrp x1, .La64_1
     add x1, x1, :lo12:.La64_1
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
     ldr x8, [x28], #8
     adrp x3, cset_inv
     add x3, x3, :lo12:cset_inv
@@ -1687,7 +1687,7 @@ jit_compile_primary.arg_loop:
     adrp x1, .La64_2
     add x1, x1, :lo12:.La64_2
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
 // push rax (50)
     add w23, w23, #1
     ldr w14, [x19, #40]    // cmp dword [rbx + JCTX_TOK], JT_COMMA
@@ -1713,7 +1713,7 @@ jit_compile_primary.pad_args:
     adrp x1, .La64_3
     add x1, x1, :lo12:.La64_3
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
     add w23, w23, #1
     b jit_compile_primary.pad_args
 
@@ -1742,7 +1742,7 @@ jit_compile_primary.emit_call:
     adrp x1, .La64_4
     add x1, x1, :lo12:.La64_4
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
 // Emit direct native self-call: E8 rel32 (target = offset 0)
     ldr w8, [x19, #8]    // mov eax, [rbx + JCTX_LEN]
     neg w8, w8
@@ -1844,7 +1844,7 @@ jit_compile_unary.u_bnot:
     adrp x1, .La64_5
     add x1, x1, :lo12:.La64_5
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
 // not rax: 48 F7 D0
     mov w14, #-1    // mov dword [rbx + JCTX_LAST_SLOT], -1
     str w14, [x19, #88]
@@ -1863,7 +1863,7 @@ jit_compile_unary.u_neg:
     adrp x1, .La64_6
     add x1, x1, :lo12:.La64_6
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
 // neg rax: 48 F7 D8
     mov w14, #-1    // mov dword [rbx + JCTX_LAST_SLOT], -1
     str w14, [x19, #88]
@@ -1888,7 +1888,7 @@ jit_compile_unary.u_not:
     adrp x1, .La64_7
     add x1, x1, :lo12:.La64_7
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
     mov w14, #-1    // mov dword [rbx + JCTX_LAST_SLOT], -1
     str w14, [x19, #88]
     return
@@ -1948,7 +1948,7 @@ jit_compile_mul.op:
     adrp x1, .La64_8
     add x1, x1, :lo12:.La64_8
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
     call jit_lex
     call jit_compile_unary
     .pushsection .rodata
@@ -1962,7 +1962,7 @@ jit_compile_mul.op:
     adrp x1, .La64_9
     add x1, x1, :lo12:.La64_9
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
     cmp w21, #13    // cmp r12d, JT_STAR
     b.eq jit_compile_mul.do_mul
     cmp w21, #14    // cmp r12d, JT_SLASH
@@ -1980,7 +1980,7 @@ jit_compile_mul.op:
     adrp x1, .La64_10
     add x1, x1, :lo12:.La64_10
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
     b jit_compile_mul.clr
 jit_compile_mul.do_div:
     .pushsection .rodata
@@ -1993,7 +1993,7 @@ jit_compile_mul.do_div:
     adrp x1, .La64_11
     add x1, x1, :lo12:.La64_11
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
     b jit_compile_mul.clr
 jit_compile_mul.do_mul:
     .pushsection .rodata
@@ -2006,7 +2006,7 @@ jit_compile_mul.do_mul:
     adrp x1, .La64_12
     add x1, x1, :lo12:.La64_12
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
 // imul rax, rcx: 48 0F AF C1
 jit_compile_mul.clr:
     mov w14, #-1    // mov dword [rbx + JCTX_LAST_SLOT], -1
@@ -2041,7 +2041,7 @@ jit_compile_add.op:
     adrp x1, .La64_13
     add x1, x1, :lo12:.La64_13
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
     call jit_lex
     call jit_compile_mul
     .pushsection .rodata
@@ -2055,7 +2055,7 @@ jit_compile_add.op:
     adrp x1, .La64_14
     add x1, x1, :lo12:.La64_14
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
     movz w8, #0x108    // add x8, x8, x3
     movk w8, #0x8b03, lsl #16
     cmp w21, #11    // cmp r12d, JT_PLUS
@@ -2098,7 +2098,7 @@ jit_compile_shift.op:
     adrp x1, .La64_15
     add x1, x1, :lo12:.La64_15
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
     call jit_lex
     call jit_compile_add
     .pushsection .rodata
@@ -2112,7 +2112,7 @@ jit_compile_shift.op:
     adrp x1, .La64_16
     add x1, x1, :lo12:.La64_16
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
     movz w8, #0x2108    // lsl x8, x8, x3
     movk w8, #0x9ac3, lsl #16
     cmp w21, #43    // cmp r12d, JT_SHL
@@ -2177,7 +2177,7 @@ jit_compile_rel.emit_cmp:
     adrp x1, .La64_17
     add x1, x1, :lo12:.La64_17
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
     call jit_lex
     call jit_compile_shift
     .pushsection .rodata
@@ -2191,7 +2191,7 @@ jit_compile_rel.emit_cmp:
     adrp x1, .La64_18
     add x1, x1, :lo12:.La64_18
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
 // cmp rax, rcx (48 39 C8); setcc al (0F cc C0); movzx eax, al (0F B6 C0)
     bfi x8, x21, #0, #8
     call emit_setcc
@@ -2233,7 +2233,7 @@ jit_compile_eq.emit_eq:
     adrp x1, .La64_19
     add x1, x1, :lo12:.La64_19
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
     call jit_lex
     call jit_compile_rel
     .pushsection .rodata
@@ -2247,7 +2247,7 @@ jit_compile_eq.emit_eq:
     adrp x1, .La64_20
     add x1, x1, :lo12:.La64_20
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
     bfi x8, x21, #0, #8
     call emit_setcc
     mov w14, #-1    // mov dword [rbx + JCTX_LAST_SLOT], -1
@@ -2276,7 +2276,7 @@ jit_compile_bitand.loop:
     adrp x1, .La64_21
     add x1, x1, :lo12:.La64_21
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
     call jit_lex
     call jit_compile_eq
     .pushsection .rodata
@@ -2291,7 +2291,7 @@ jit_compile_bitand.loop:
     adrp x1, .La64_22
     add x1, x1, :lo12:.La64_22
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
 // and rax, rcx: 48 21 C8
     mov w14, #-1    // mov dword [rbx + JCTX_LAST_SLOT], -1
     str w14, [x19, #88]
@@ -2318,7 +2318,7 @@ jit_compile_bitxor.loop:
     adrp x1, .La64_23
     add x1, x1, :lo12:.La64_23
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
     call jit_lex
     call jit_compile_bitand
     .pushsection .rodata
@@ -2333,7 +2333,7 @@ jit_compile_bitxor.loop:
     adrp x1, .La64_24
     add x1, x1, :lo12:.La64_24
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
 // xor rax, rcx: 48 31 C8
     mov w14, #-1    // mov dword [rbx + JCTX_LAST_SLOT], -1
     str w14, [x19, #88]
@@ -2360,7 +2360,7 @@ jit_compile_bitor.loop:
     adrp x1, .La64_25
     add x1, x1, :lo12:.La64_25
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
     call jit_lex
     call jit_compile_bitxor
     .pushsection .rodata
@@ -2375,7 +2375,7 @@ jit_compile_bitor.loop:
     adrp x1, .La64_26
     add x1, x1, :lo12:.La64_26
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
 // or rax, rcx: 48 09 C8
     mov w14, #-1    // mov dword [rbx + JCTX_LAST_SLOT], -1
     str w14, [x19, #88]
@@ -2499,7 +2499,7 @@ jit_compile_assign.is_ass:
     adrp x1, .La64_27
     add x1, x1, :lo12:.La64_27
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
 // Compound op: LHS is in rax -> push rax
     call jit_compile_assign
     .pushsection .rodata
@@ -2513,7 +2513,7 @@ jit_compile_assign.is_ass:
     adrp x1, .La64_28
     add x1, x1, :lo12:.La64_28
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
     cmp w21, #18    // cmp r12d, JT_PLUSEQ
     b.eq jit_compile_assign.c_add
     cmp w21, #19    // cmp r12d, JT_MINUSEQ
@@ -2530,7 +2530,7 @@ jit_compile_assign.is_ass:
     adrp x1, .La64_29
     add x1, x1, :lo12:.La64_29
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
     b jit_compile_assign.store
 jit_compile_assign.c_add:
     .pushsection .rodata
@@ -2543,7 +2543,7 @@ jit_compile_assign.c_add:
     adrp x1, .La64_30
     add x1, x1, :lo12:.La64_30
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
     b jit_compile_assign.store
 jit_compile_assign.c_sub:
     .pushsection .rodata
@@ -2556,7 +2556,7 @@ jit_compile_assign.c_sub:
     adrp x1, .La64_31
     add x1, x1, :lo12:.La64_31
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
     b jit_compile_assign.store
 jit_compile_assign.c_mul:
     .pushsection .rodata
@@ -2569,7 +2569,7 @@ jit_compile_assign.c_mul:
     adrp x1, .La64_32
     add x1, x1, :lo12:.La64_32
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
     b jit_compile_assign.store
 
 jit_compile_assign.plain:
@@ -2885,7 +2885,7 @@ jit_compile_stmt.ret_epilogue:
     adrp x1, .La64_33
     add x1, x1, :lo12:.La64_33
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
     ldr w14, [x19, #40]    // cmp dword [rbx + JCTX_TOK], JT_SEMI
     cmp w14, #7
     b.ne jit_compile_stmt.done
@@ -2985,7 +2985,7 @@ js_jit_compile_fn:
     adrp x1, .La64_34
     add x1, x1, :lo12:.La64_34
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
 
 // Emit function prologue
 
@@ -3048,7 +3048,7 @@ js_jit_compile_fn.emit_epilogue:
     adrp x1, .La64_35
     add x1, x1, :lo12:.La64_35
     ldr w3, [x1, #-4]
-    call emit_bytes
+    call emit_bytes    // arg0=rdi(5F), arg1=rsi(5E), arg2=rdx(5A), arg3=rcx(59), arg4=r8(41 58), arg5=r9(41 59)
     // cmp dword [rbx + JCTX_ERR], 0
     ldr w14, [x19, #12]
     cbnz w14, js_jit_compile_fn.abort_unmap

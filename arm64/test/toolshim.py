@@ -16,6 +16,7 @@ import os, re, shutil, subprocess, sys, tempfile
 
 ROOT = os.environ.get('A64_ROOT') or os.path.abspath(os.path.join(os.path.dirname(os.path.realpath(__file__)), '../..'))
 OBJ = os.path.join(ROOT, 'build/arm64'); X = os.environ.get('CROSS', 'aarch64-linux-gnu-')
+RT = [os.path.join(OBJ, x) for x in ('rt.o', 'android.o')]  # what the translated sources call
 HERE = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'bin')
 
 def real(tool):
@@ -40,7 +41,7 @@ def nasm(a):
         if r.returncode: sys.exit(r.stdout + r.stderr)
         assemble(os.path.join(t, rel[:-4] + '.S'), out)
 
-def ld(a): run(X + 'ld', '-z', 'max-page-size=0x4000', *a, os.path.join(OBJ, 'rt.o'))
+def ld(a): run(X + 'ld', '-z', 'max-page-size=0x4000', *a, *RT)
 
 def symbols(o):
     """names defined in .text, all defined names, undefined names"""
@@ -122,6 +123,6 @@ def gcc(a):
         for o in ao: run(X + 'objcopy', *sum((['--redefine-sym', '%s=__a2c_%s' % (f, f)] for f in a2c), []), o)
         s = t + '/bridge.S'; open(s, 'w').write(BRIDGE + ''.join(C2A.format(f=f) for f in sorted(c2a)) + ''.join(A2C.format(f=f) for f in sorted(a2c)))
         assemble(s, t + '/bridge.o')
-        run(X + 'gcc', *rest, *([] if '-shared' in a else ['-static']), *co, *ao, t + '/bridge.o', os.path.join(OBJ, 'rt.o'), *[x for x in rest if x.startswith('-l')], '-o', out)
+        run(X + 'gcc', *rest, *([] if '-shared' in a else ['-static']), *co, *ao, t + '/bridge.o', *RT, *[x for x in rest if x.startswith('-l')], '-o', out)
 
 {'nasm': nasm, 'ld': ld, 'gcc': gcc, 'cc': gcc}[os.path.basename(sys.argv[0])](sys.argv[1:])

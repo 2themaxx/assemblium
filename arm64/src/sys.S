@@ -91,7 +91,7 @@ seccomp_bpf_insns:
     .word 203
     .hword 21
     .byte 25, 0
-    .word 202
+    .word 242
     .hword 21
     .byte 24, 0
     .word 206
@@ -463,7 +463,8 @@ sys_accept:
     stlxr w13, x15, [x16]
     cbnz w13, .Lt10
     dmb ish
-    mov w8, #202
+    mov w9, #0    // accept4 flags
+    mov w8, #242
     syscall
     return
 

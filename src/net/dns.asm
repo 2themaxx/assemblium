@@ -5,6 +5,9 @@
 %include "syscall.inc"
 %include "abi.inc"
 
+%ifdef AARCH64
+extern android_resolve
+%endif
 extern sys_openat, sys_read, sys_close
 extern sys_socket, sys_sendto, sys_recvfrom, sys_poll
 extern sys_getrandom, sys_now_us
@@ -223,6 +226,19 @@ dns_resolve:
     xor edx, edx                ; O_RDONLY
     xor ecx, ecx
     call sys_openat
+%ifdef AARCH64
+    test rax, rax
+    jns .have_resolv
+    mov rdi, r12
+    mov rsi, r13
+    mov rdx, r14
+    call android_resolve        ; 0 found, 1 no such host, -1 not Android
+    test rax, rax
+    jz .ret
+    jg .fail
+    jmp .build_query
+.have_resolv:
+%endif
     test rax, rax
     js .build_query
     mov rbx, rax                ; resolv fd

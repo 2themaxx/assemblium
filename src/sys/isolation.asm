@@ -75,6 +75,10 @@ str_memfd_name:     db "assemblium-fb", 0
 str_fonts_dir:      db "/usr/share/fonts", 0
 str_etc_shadow:     db "/etc/shadow", 0
 str_etc_passwd:     db "/etc/passwd", 0
+%ifdef AARCH64
+str_droid_fonts:    db "/system/fonts", 0
+str_droid_hosts:    db "/system/etc/hosts", 0
+%endif
 
 ; Strict Renderer Classic BPF Syscall Allowlist (zero libseccomp)
 ; Allows ONLY: read, write, close, poll, mmap, mprotect, munmap,
@@ -284,6 +288,16 @@ renderer_lockdown:
     mov edx, O_PATH
     xor ecx, ecx
     call sys_openat
+%ifdef AARCH64
+    test rax, rax
+    jns .have_fonts
+    mov edi, AT_FDCWD
+    lea rsi, [rel str_droid_fonts]
+    mov edx, O_PATH
+    xor ecx, ecx
+    call sys_openat
+.have_fonts:
+%endif
     test rax, rax
     js .enforce_landlock
     mov r14, rax                ; font_fd
@@ -812,6 +826,16 @@ iso_renderer_child_main:
     xor edx, edx                ; O_RDONLY
     xor ecx, ecx
     call sys_openat
+%ifdef AARCH64
+    cmp rax, -2                 ; ENOENT: Android has no shadow file
+    jne .have_shadow
+    mov edi, AT_FDCWD
+    lea rsi, [rel str_droid_hosts]
+    xor edx, edx
+    xor ecx, ecx
+    call sys_openat
+.have_shadow:
+%endif
     mov r12, rax                ; openat_err
     test rax, rax
     js .chk_passwd

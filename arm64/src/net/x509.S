@@ -3980,6 +3980,15 @@ x509_load_trust_store.do_load:
     mov w3, #0
     call sys_openat
     cmp x8, #0
+    b.pl x509_load_trust_store.have_bundle
+    add x0, x28, #328
+    call android_load_cas    // Android keeps one file per root
+    cbz x8, x509_load_trust_store.fail
+    str x8, [x28, #320]
+    ldr x21, [x28, #328]
+    b x509_load_trust_store.have_pem
+x509_load_trust_store.have_bundle:
+    cmp x8, #0
     b.mi x509_load_trust_store.fail
     mov x19, x8    // fd
 
@@ -4011,6 +4020,7 @@ x509_load_trust_store.do_load:
     cmp x8, x21
     b.ne x509_load_trust_store.fail_pem
 
+x509_load_trust_store.have_pem:
 // Allocate persistent DER arena (pem_size bytes is always >= decoded DER total)
     mov x0, x21
     call mem_alloc_pages

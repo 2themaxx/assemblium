@@ -6,6 +6,9 @@
 %include "syscall.inc"
 %include "abi.inc"
 
+%ifdef AARCH64
+extern android_open_font
+%endif
 extern sys_openat, sys_fstat, sys_mmap, sys_close
 extern mem_alloc_pages, mem_zero
 
@@ -981,10 +984,20 @@ _ttf_load_file_into:
 
     mov rbx, rsi                ; font_ptr
     mov rsi, rdi                ; path
+%ifdef AARCH64
+    mov r13, rdi
+%endif
     mov edi, AT_FDCWD
     xor edx, edx                ; O_RDONLY
     xor ecx, ecx
     call sys_openat
+%ifdef AARCH64
+    test rax, rax
+    jns .opened
+    mov rdi, r13
+    call android_open_font      ; the same role in /system/fonts
+.opened:
+%endif
     test rax, rax
     js .fail
     mov r12d, eax               ; fd

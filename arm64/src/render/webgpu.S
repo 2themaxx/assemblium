@@ -1729,7 +1729,7 @@ emit_bcast_const:
     adrp x1, .La64_1
     add x1, x1, :lo12:.La64_1
     ldr w3, [x1, #-4]
-    call ce_words    // %define WP_BUILTIN              28  ; dword
+    call ce_words    // %define WFN_NLEN                32  ; dword
     ldr x0, [x28], #8
     mov w1, #0
     b emit_store_slot
@@ -1755,7 +1755,7 @@ emit_bcast_uniform:
     adrp x1, .La64_2
     add x1, x1, :lo12:.La64_2
     ldr w3, [x1, #-4]
-    call ce_words    // %define WP_BUILTIN              28  ; dword
+    call ce_words    // %define WFN_NLEN                32  ; dword
     ldr x0, [x28], #8
     mov w1, #0
     b emit_store_slot
@@ -1823,7 +1823,7 @@ emit_alu_r0_r1.max:
     adrp x1, .La64_3
     add x1, x1, :lo12:.La64_3
     ldr w3, [x1, #-4]
-    call ce_words    // %define WP_BUILTIN              28  ; dword
+    call ce_words    // %define WFN_NLEN                32  ; dword
     return
 emit_alu_r0_r1.min:
     .pushsection .rodata
@@ -1837,7 +1837,7 @@ emit_alu_r0_r1.min:
     adrp x1, .La64_4
     add x1, x1, :lo12:.La64_4
     ldr w3, [x1, #-4]
-    call ce_words    // %define WP_BUILTIN              28  ; dword
+    call ce_words    // %define WFN_NLEN                32  ; dword
     return
 
 // emit_sqrt_r0(): vsqrtps ymm0, ymm0 / sqrtps xmm0, xmm0
@@ -1852,7 +1852,7 @@ emit_sqrt_r0:
     adrp x1, .La64_5
     add x1, x1, :lo12:.La64_5
     ldr w3, [x1, #-4]
-    call ce_words    // %define WP_BUILTIN              28  ; dword
+    call ce_words    // %define WFN_NLEN                32  ; dword
     return
 
 // emit_fma_r0_r1_r2(): r0 = r1 * r2 + r0
@@ -1867,7 +1867,7 @@ emit_fma_r0_r1_r2:
     adrp x1, .La64_6
     add x1, x1, :lo12:.La64_6
     ldr w3, [x1, #-4]
-    call ce_words    // %define WP_BUILTIN              28  ; dword
+    call ce_words    // %define WFN_NLEN                32  ; dword
     return
 // vfmadd231ps ymm0, ymm1, ymm2: C4 E2 75 B8 C2
 // mulps xmm1, xmm2 (0F 59 CA); addps xmm0, xmm1 (0F 58 C1)
@@ -1893,7 +1893,7 @@ emit_cmp_r0_r1:
     adrp x1, .La64_7
     add x1, x1, :lo12:.La64_7
     ldr w3, [x1, #-4]
-    call ce_words    // %define WP_BUILTIN              28  ; dword
+    call ce_words    // %define WFN_NLEN                32  ; dword
     return
 emit_cmp_r0_r1.lt:
     .pushsection .rodata
@@ -1906,7 +1906,7 @@ emit_cmp_r0_r1.lt:
     adrp x1, .La64_8
     add x1, x1, :lo12:.La64_8
     ldr w3, [x1, #-4]
-    call ce_words    // %define WP_BUILTIN              28  ; dword
+    call ce_words    // %define WFN_NLEN                32  ; dword
     return
 emit_cmp_r0_r1.le:
     .pushsection .rodata
@@ -1919,7 +1919,7 @@ emit_cmp_r0_r1.le:
     adrp x1, .La64_9
     add x1, x1, :lo12:.La64_9
     ldr w3, [x1, #-4]
-    call ce_words    // %define WP_BUILTIN              28  ; dword
+    call ce_words    // %define WFN_NLEN                32  ; dword
     return
 emit_cmp_r0_r1.ne:
     .pushsection .rodata
@@ -1933,7 +1933,7 @@ emit_cmp_r0_r1.ne:
     adrp x1, .La64_10
     add x1, x1, :lo12:.La64_10
     ldr w3, [x1, #-4]
-    call ce_words    // %define WP_BUILTIN              28  ; dword
+    call ce_words    // %define WFN_NLEN                32  ; dword
     return
 
 // emit_blend_r0_r1_r2(): r0 = r2 ? r1 : r0
@@ -1948,7 +1948,7 @@ emit_blend_r0_r1_r2:
     adrp x1, .La64_11
     add x1, x1, :lo12:.La64_11
     ldr w3, [x1, #-4]
-    call ce_words    // %define WP_BUILTIN              28  ; dword
+    call ce_words    // %define WFN_NLEN                32  ; dword
     return
 // vblendvps ymm0, ymm0, ymm1, ymm2: C4 E3 7D 4A C1 20
 // andps xmm1, xmm2 (0F 54 CA); andnps xmm2, xmm0 (0F 55 D0);
@@ -1966,7 +1966,7 @@ emit_floor_r0:
     adrp x1, .La64_12
     add x1, x1, :lo12:.La64_12
     ldr w3, [x1, #-4]
-    call ce_words    // %define WP_BUILTIN              28  ; dword
+    call ce_words    // %define WFN_NLEN                32  ; dword
     return
 
 // emit_movmsk_r0_eax(): vmovmskps eax, ymm0 / movmskps eax, xmm0
@@ -1984,7 +1984,7 @@ emit_movmsk_r0_eax:
     adrp x1, .La64_13
     add x1, x1, :lo12:.La64_13
     ldr w3, [x1, #-4]
-    call ce_words    // %define WP_BUILTIN              28  ; dword
+    call ce_words    // %define WFN_NLEN                32  ; dword
     return
 
 // emit_all_ones_slot(edi=dst_slot)
@@ -2000,7 +2000,7 @@ emit_all_ones_slot:
     adrp x1, .La64_14
     add x1, x1, :lo12:.La64_14
     ldr w3, [x1, #-4]
-    call ce_words    // %define WP_BUILTIN              28  ; dword
+    call ce_words    // %define WFN_NLEN                32  ; dword
     ldr x0, [x28], #8
     mov w1, #0
     b emit_store_slot
@@ -2020,7 +2020,7 @@ emit_zero_slot:
     adrp x1, .La64_15
     add x1, x1, :lo12:.La64_15
     ldr w3, [x1, #-4]
-    call ce_words    // %define WP_BUILTIN              28  ; dword
+    call ce_words    // %define WFN_NLEN                32  ; dword
     ldr x0, [x28], #8
     mov w1, #0
     b emit_store_slot
@@ -2038,7 +2038,7 @@ emit_call_helper:
     adrp x1, .La64_16
     add x1, x1, :lo12:.La64_16
     ldr w3, [x1, #-4]
-    call ce_words    // %define WP_BUILTIN              28  ; dword
+    call ce_words    // %define WFN_NLEN                32  ; dword
     ldr x8, [x28], #8
     lsl w8, w8, #10
     movz w13, #0x210    // ldr x16, [x16, #idx*8]
@@ -2057,7 +2057,7 @@ emit_call_helper:
     adrp x1, .La64_17
     add x1, x1, :lo12:.La64_17
     ldr w3, [x1, #-4]
-    call ce_words    // %define WP_BUILTIN              28  ; dword
+    call ce_words    // %define WFN_NLEN                32  ; dword
     return
 // mov rax, [r12 + 64]: 49 8B 44 24 40
 // call [rax + idx*8]: FF 50 <idx*8>
@@ -2074,7 +2074,7 @@ emit_abs_r0:
     adrp x1, .La64_18
     add x1, x1, :lo12:.La64_18
     ldr w3, [x1, #-4]
-    call ce_words    // %define WP_BUILTIN              28  ; dword
+    call ce_words    // %define WFN_NLEN                32  ; dword
     return
 
 // emit_neg_r0(): vxorps ymm0, ymm0, [r12 + RCTX_SIGN_MASK]
@@ -2089,7 +2089,7 @@ emit_neg_r0:
     adrp x1, .La64_19
     add x1, x1, :lo12:.La64_19
     ldr w3, [x1, #-4]
-    call ce_words    // %define WP_BUILTIN              28  ; dword
+    call ce_words    // %define WFN_NLEN                32  ; dword
     return
 
 // emit_load_rctx_i32_bcast(edi=rctx_off, esi=dst_slot): load dword [r12 + off], cvtsi2ss, bcast
@@ -2112,7 +2112,7 @@ emit_load_rctx_i32_bcast:
     adrp x1, .La64_20
     add x1, x1, :lo12:.La64_20
     ldr w3, [x1, #-4]
-    call ce_words    // %define WP_BUILTIN              28  ; dword
+    call ce_words    // %define WFN_NLEN                32  ; dword
     ldr x0, [x28], #8
     mov w1, #0
     b emit_store_slot
@@ -2137,7 +2137,7 @@ emit_add_lane_offs:
     adrp x1, .La64_21
     add x1, x1, :lo12:.La64_21
     ldr w3, [x1, #-4]
-    call ce_words    // %define WP_BUILTIN              28  ; dword
+    call ce_words    // %define WFN_NLEN                32  ; dword
     ldr x0, [x28], #8
     mov w1, #0
     b emit_store_slot
@@ -2367,7 +2367,7 @@ emit_prologue:
     adrp x1, .La64_22
     add x1, x1, :lo12:.La64_22
     ldr w3, [x1, #-4]
-    call ce_words    // %define WP_BUILTIN              28  ; dword
+    call ce_words    // %define WFN_NLEN                32  ; dword
     ldr w8, [x19, #64]    // mov eax, [rbx + CTX_CODE_LEN]
     str w8, [x19, #196]    // mov [rbx + CTX_FRAME_PATCH], eax
     .pushsection .rodata
@@ -2385,7 +2385,7 @@ emit_prologue:
     adrp x1, .La64_23
     add x1, x1, :lo12:.La64_23
     ldr w3, [x1, #-4]
-    call ce_words    // %define WP_BUILTIN              28  ; dword
+    call ce_words    // %define WFN_NLEN                32  ; dword
     return
 // push rbp(55); mov rbp,rsp(48 89 E5); push rbx(53); push r12..r15(41 54 41 55 41 56 41 57)
 // and rsp, -32 (48 83 E4 E0)
@@ -2412,7 +2412,7 @@ emit_epilogue:
     adrp x1, .La64_24
     add x1, x1, :lo12:.La64_24
     ldr w3, [x1, #-4]
-    call ce_words    // %define WP_BUILTIN              28  ; dword
+    call ce_words    // %define WFN_NLEN                32  ; dword
     return
 // vzeroupper: C5 F8 77
 // lea rsp, [rbp - 40] (48 8D 65 D8)
@@ -2478,7 +2478,7 @@ emit_frag_pack_bgra.conv_loop:
     adrp x1, .La64_25
     add x1, x1, :lo12:.La64_25
     ldr w3, [x1, #-4]
-    call ce_words    // %define WP_BUILTIN              28  ; dword
+    call ce_words    // %define WFN_NLEN                32  ; dword
 // Convert float -> int32
     add w0, w21, w23
     mov w1, #0
@@ -2526,7 +2526,7 @@ emit_frag_pack_bgra.combine:
     adrp x1, .La64_26
     add x1, x1, :lo12:.La64_26
     ldr w3, [x1, #-4]
-    call ce_words    // %define WP_BUILTIN              28  ; dword
+    call ce_words    // %define WFN_NLEN                32  ; dword
 
 // mov rdi, [r12 + RCTX_DST_PTR]: 49 8B 7C 24 20
 
@@ -2555,7 +2555,7 @@ _emit_pslld_r1_or_r0:
     adrp x1, .La64_27
     add x1, x1, :lo12:.La64_27
     ldr w3, [x1, #-4]
-    call ce_words    // %define WP_BUILTIN              28  ; dword
+    call ce_words    // %define WFN_NLEN                32  ; dword
     return
 // vpslld ymm1, ymm1, imm8: C5 F5 72 F1 <imm8>
 // vpor ymm0, ymm0, ymm1: C5 FD EB C1
@@ -5039,7 +5039,7 @@ parse_primary.gs_ptr_ok:
     adrp x1, .La64_28
     add x1, x1, :lo12:.La64_28
     ldr w3, [x1, #-4]
-    call ce_words    // %define WP_BUILTIN              28  ; dword
+    call ce_words    // %define WFN_NLEN                32  ; dword
 // mov rdi, [r12 + RCTX_STORAGE_PTR] (49 8B 7C 24 10); mov rsi, [r12 + RCTX_STORAGE_SIZE] (49 8B 74 24 18)
     b parse_primary.gs_call
 parse_primary.gs_from_uni:
@@ -5054,7 +5054,7 @@ parse_primary.gs_from_uni:
     adrp x1, .La64_29
     add x1, x1, :lo12:.La64_29
     ldr w3, [x1, #-4]
-    call ce_words    // %define WP_BUILTIN              28  ; dword
+    call ce_words    // %define WFN_NLEN                32  ; dword
 // mov rdi, [r12 + RCTX_UNIFORM_PTR] (49 8B 3C 24); mov rsi, [r12 + RCTX_UNIFORM_SIZE] (49 8B 74 24 08)
 parse_primary.gs_call:
     mov w0, #4    // mov edi, H_STORAGE_LOAD
@@ -7654,7 +7654,7 @@ parse_assign_or_expr.st_br:
     adrp x1, .La64_30
     add x1, x1, :lo12:.La64_30
     ldr w3, [x1, #-4]
-    call ce_words    // %define WP_BUILTIN              28  ; dword
+    call ce_words    // %define WFN_NLEN                32  ; dword
     mov w0, #4    // mov edi, H_STORAGE_LOAD
     call emit_call_helper
     mov w0, w21
@@ -7705,7 +7705,7 @@ parse_assign_or_expr.st_write:
     adrp x1, .La64_31
     add x1, x1, :lo12:.La64_31
     ldr w3, [x1, #-4]
-    call ce_words    // %define WP_BUILTIN              28  ; dword
+    call ce_words    // %define WFN_NLEN                32  ; dword
     mov w0, #5    // mov edi, H_STORAGE_STORE
     call emit_call_helper
     b parse_assign_or_expr.done

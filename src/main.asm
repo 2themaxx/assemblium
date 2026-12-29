@@ -7,6 +7,10 @@
 %include "syscall.inc"
 %include "abi.inc"
 
+%ifdef AARCH64
+extern android_init, android_connect, android_set_title, android_present, android_poll_event, android_close
+extern android_url_tap, android_url_restore
+%endif
 extern sys_openat, sys_close, sys_write_all, sys_exit, sys_nanosleep
 extern sys_now_us, sys_get_rss_kb, sys_get_self_size, sys_stat
 extern sys_install_seccomp_sandbox, sys_test_seccomp_violation, g_sys_sandbox_active
@@ -143,6 +147,9 @@ opt_test_iso:   db "--test-isolation", 0
 opt_display:    db "--display", 0
 opt_disp_wl:    db "wayland", 0
 opt_disp_x11:   db "x11", 0
+%ifdef AARCH64
+opt_disp_droid: db "android", 0
+%endif
 opt_sandbox:    db "--sandbox", 0
 opt_sec_test:   db "--test-seccomp-violation", 0
 opt_insecure:   db "--insecure", 0
@@ -613,9 +620,24 @@ assemblium_main:
     lea rsi, [rel opt_disp_x11]
     call str_cmp
     test rax, rax
+%ifdef AARCH64
+    jnz .chk_disp_droid
+%else
     jnz .arg_next
+%endif
     mov dword [rel g_opt_disp_mode], 1
     jmp .arg_next
+%ifdef AARCH64
+.chk_disp_droid:
+    mov rdi, [r13 + rbx*8]
+    lea rsi, [rel opt_disp_droid]
+    call str_cmp
+    test rax, rax
+    jnz .arg_next
+    mov dword [rel g_opt_disp_mode], 3
+    call android_init
+    jmp .arg_next
+%endif
 
 .chk_sandbox:
     mov rdi, r15
@@ -1835,6 +1857,10 @@ disp_connect:
     je .use_x11
     cmp eax, 2
     je .use_wl
+%ifdef AARCH64
+    cmp eax, 3
+    je .use_droid
+%endif
     ; Auto: try Wayland if available, else X11
     mov rdi, r14
     call wl_is_available
@@ -1865,6 +1891,12 @@ disp_connect:
     js .d_ret
 .wl_ok:
     mov dword [rel g_state + BS_DISPLAY_BACKEND], 1
+%ifdef AARCH64
+    jmp .d_ret
+.use_droid:
+    mov dword [rel g_state + BS_DISPLAY_BACKEND], 2
+    call android_connect
+%endif
 .d_ret:
     pop r14
     pop r13
@@ -1875,21 +1907,37 @@ disp_connect:
 disp_set_title:
     cmp dword [rel g_state + BS_DISPLAY_BACKEND], 1
     je wl_set_title
+%ifdef AARCH64
+    cmp dword [rel g_state + BS_DISPLAY_BACKEND], 2
+    je android_set_title
+%endif
     jmp x11_set_title
 
 disp_present:
     cmp dword [rel g_state + BS_DISPLAY_BACKEND], 1
     je wl_present
+%ifdef AARCH64
+    cmp dword [rel g_state + BS_DISPLAY_BACKEND], 2
+    je android_present
+%endif
     jmp x11_present
 
 disp_poll_event:
     cmp dword [rel g_state + BS_DISPLAY_BACKEND], 1
     je wl_poll_event
+%ifdef AARCH64
+    cmp dword [rel g_state + BS_DISPLAY_BACKEND], 2
+    je android_poll_event
+%endif
     jmp x11_poll_event
 
 disp_close:
     cmp dword [rel g_state + BS_DISPLAY_BACKEND], 1
     je wl_close
+%ifdef AARCH64
+    cmp dword [rel g_state + BS_DISPLAY_BACKEND], 2
+    je android_close
+%endif
     jmp x11_close
 
 ; ============================================================================
@@ -4649,6 +4697,10 @@ gui_handle_event:
     je .on_mouse_down
     cmp eax, EV_KEYPRESS
     je .on_keypress
+%ifdef AARCH64
+    cmp eax, EV_SCROLL
+    je .on_scroll
+%endif
     jmp .cont
 
 .on_expose:
@@ -4748,6 +4800,10 @@ gui_handle_event:
     je .wheel_down
     cmp eax, 1
     jne .cont
+%ifdef AARCH64
+    mov rdi, r12
+    call android_url_restore
+%endif
 
     cmp dword [r12 + BS_DEVTOOLS_OPEN], 0
     je .hit_browser
@@ -4898,6 +4954,29 @@ gui_handle_event:
     call gui_scroll_by
     jmp .cont
 
+%ifdef AARCH64
+.on_scroll:                      ; touch: EV_H pixels, finger at EV_Y
+    cmp dword [r12 + BS_DEVTOOLS_OPEN], 0
+    je .os_page
+    mov eax, [r12 + BS_FB + FB_HEIGHT]
+    sub eax, CHROME_BOT_H + DEVTOOLS_H
+    cmp [rbx + EV_Y], eax
+    jl .os_page
+    mov eax, [rbx + EV_H]
+    sar eax, 3                  ; about one line for 8 pixels
+    add eax, [r12 + BS_DEVTOOLS_SCROLL]
+    jmp .os_clamp
+.os_page:
+    mov edi, [rbx + EV_H]
+    call gui_scroll_by
+    jmp .cont
+.os_clamp:
+    test eax, eax
+    jns .wu_dt_ok
+    xor eax, eax
+    jmp .wu_dt_ok
+
+%endif
 .toggle_devtools:
     xor dword [r12 + BS_DEVTOOLS_OPEN], 1
     mov dword [r12 + BS_DEVTOOLS_SCROLL], 0
@@ -4937,6 +5016,10 @@ gui_handle_event:
     jmp .cont
 
 .click_url:
+%ifdef AARCH64
+    mov rdi, r12
+    call android_url_tap
+%endif
     mov dword [r12 + BS_URL_FOCUSED], 1
     mov dword [r12 + BS_FOCUSED_NODE], -1
     mov dword [r12 + BS_NEEDS_REPAINT], 1
