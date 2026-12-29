@@ -181,6 +181,9 @@ sys_connect:
 
 sys_accept:
     lock inc qword [rel g_sys_syscall_count]
+%ifdef AARCH64
+    xor r10d, r10d              ; accept4 flags
+%endif
     mov eax, SYS_accept
     syscall
     ret

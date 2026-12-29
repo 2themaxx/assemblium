@@ -50,6 +50,12 @@ str_etc_shadow:
 str_etc_passwd:
     .ascii "/etc/passwd"
     .byte 0
+str_droid_fonts:
+    .ascii "/system/fonts"
+    .byte 0
+str_droid_hosts:
+    .ascii "/system/etc/hosts"
+    .byte 0
 
 // Strict Renderer Classic BPF Syscall Allowlist (zero libseccomp)
 // Allows ONLY: read, write, close, poll, mmap, mprotect, munmap,
@@ -312,6 +318,15 @@ renderer_lockdown:
     mov w2, #0x200000    // mov edx, O_PATH
     mov w3, #0
     call sys_openat
+    cmp x8, #0
+    b.pl renderer_lockdown.have_fonts
+    mov w0, #-100    // mov edi, AT_FDCWD
+    adrp x1, str_droid_fonts
+    add x1, x1, :lo12:str_droid_fonts
+    mov w2, #0x200000    // mov edx, O_PATH
+    mov w3, #0
+    call sys_openat
+renderer_lockdown.have_fonts:
     cmp x8, #0
     b.mi renderer_lockdown.enforce_landlock
     mov x23, x8    // font_fd
@@ -876,6 +891,15 @@ iso_renderer_child_main.cmd_test_sandbox:
     mov w2, #0    // O_RDONLY
     mov w3, #0
     call sys_openat
+    cmn x8, #2    // ENOENT: Android has no shadow file
+    b.ne iso_renderer_child_main.have_shadow
+    mov w0, #-100    // mov edi, AT_FDCWD
+    adrp x1, str_droid_hosts
+    add x1, x1, :lo12:str_droid_hosts
+    mov w2, #0
+    mov w3, #0
+    call sys_openat
+iso_renderer_child_main.have_shadow:
     mov x21, x8    // openat_err
     cmp x8, #0
     b.mi iso_renderer_child_main.chk_passwd

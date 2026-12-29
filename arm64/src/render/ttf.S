@@ -1066,10 +1066,16 @@ _ttf_load_file_into:
 
     mov x19, x1    // font_ptr
     mov x1, x0    // path
+    mov x22, x0
     mov w0, #-100    // mov edi, AT_FDCWD
     mov w2, #0    // O_RDONLY
     mov w3, #0
     call sys_openat
+    cmp x8, #0
+    b.pl _ttf_load_file_into.opened
+    mov x0, x22
+    call android_open_font    // the same role in /system/fonts
+_ttf_load_file_into.opened:
     cmp x8, #0
     b.mi _ttf_load_file_into.fail
     mov w21, w8    // fd

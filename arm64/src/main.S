@@ -176,6 +176,9 @@ opt_disp_wl:
 opt_disp_x11:
     .ascii "x11"
     .byte 0
+opt_disp_droid:
+    .ascii "android"
+    .byte 0
 opt_sandbox:
     .ascii "--sandbox"
     .byte 0
@@ -938,10 +941,21 @@ assemblium_main.chk_disp_x11:
     adrp x1, opt_disp_x11
     add x1, x1, :lo12:opt_disp_x11
     call str_cmp
-    cbnz x8, assemblium_main.arg_next
+    cbnz x8, assemblium_main.chk_disp_droid
     mov w14, #1
     adrp x16, g_opt_disp_mode
     str w14, [x16, :lo12:g_opt_disp_mode]
+    b assemblium_main.arg_next
+assemblium_main.chk_disp_droid:
+    ldr x0, [x22, x19, lsl #3]
+    adrp x1, opt_disp_droid
+    add x1, x1, :lo12:opt_disp_droid
+    call str_cmp
+    cbnz x8, assemblium_main.arg_next
+    mov w14, #3
+    adrp x16, g_opt_disp_mode
+    str w14, [x16, :lo12:g_opt_disp_mode]
+    call android_init
     b assemblium_main.arg_next
 
 assemblium_main.chk_sandbox:
@@ -2453,6 +2467,8 @@ disp_connect:
     b.eq disp_connect.use_x11
     cmp w8, #2
     b.eq disp_connect.use_wl
+    cmp w8, #3
+    b.eq disp_connect.use_droid
 // Auto: try Wayland if available, else X11
     mov x0, x23
     call wl_is_available
@@ -2485,6 +2501,12 @@ disp_connect.wl_ok:
     mov w14, #1    // mov dword [rel g_state + BS_DISPLAY_BACKEND], 1
     adrp x16, g_state+3992
     str w14, [x16, :lo12:g_state+3992]
+    b disp_connect.d_ret
+disp_connect.use_droid:
+    mov w14, #2    // mov dword [rel g_state + BS_DISPLAY_BACKEND], 2
+    adrp x16, g_state+3992
+    str w14, [x16, :lo12:g_state+3992]
+    call android_connect
 disp_connect.d_ret:
     ldp x23, x22, [x28], #16
     ldp x21, x19, [x28], #16
@@ -2495,6 +2517,10 @@ disp_set_title:
     ldr w14, [x16, :lo12:g_state+3992]
     cmp w14, #1
     b.eq wl_set_title
+    adrp x16, g_state+3992    // cmp dword [rel g_state + BS_DISPLAY_BACKEND], 2
+    ldr w14, [x16, :lo12:g_state+3992]
+    cmp w14, #2
+    b.eq android_set_title
     b x11_set_title
 
 disp_present:
@@ -2502,6 +2528,10 @@ disp_present:
     ldr w14, [x16, :lo12:g_state+3992]
     cmp w14, #1
     b.eq wl_present
+    adrp x16, g_state+3992    // cmp dword [rel g_state + BS_DISPLAY_BACKEND], 2
+    ldr w14, [x16, :lo12:g_state+3992]
+    cmp w14, #2
+    b.eq android_present
     b x11_present
 
 disp_poll_event:
@@ -2509,6 +2539,10 @@ disp_poll_event:
     ldr w14, [x16, :lo12:g_state+3992]
     cmp w14, #1
     b.eq wl_poll_event
+    adrp x16, g_state+3992    // cmp dword [rel g_state + BS_DISPLAY_BACKEND], 2
+    ldr w14, [x16, :lo12:g_state+3992]
+    cmp w14, #2
+    b.eq android_poll_event
     b x11_poll_event
 
 disp_close:
@@ -2516,6 +2550,10 @@ disp_close:
     ldr w14, [x16, :lo12:g_state+3992]
     cmp w14, #1
     b.eq wl_close
+    adrp x16, g_state+3992    // cmp dword [rel g_state + BS_DISPLAY_BACKEND], 2
+    ldr w14, [x16, :lo12:g_state+3992]
+    cmp w14, #2
+    b.eq android_close
     b x11_close
 
 // ============================================================================
@@ -5554,6 +5592,8 @@ gui_handle_event:
     b.eq gui_handle_event.on_mouse_down
     cmp w8, #3    // cmp eax, EV_KEYPRESS
     b.eq gui_handle_event.on_keypress
+    cmp w8, #7    // cmp eax, EV_SCROLL
+    b.eq gui_handle_event.on_scroll
     b gui_handle_event.cont
 
 gui_handle_event.on_expose:
@@ -5664,6 +5704,8 @@ gui_handle_event.on_mouse_down:
     b.eq gui_handle_event.wheel_down
     cmp w8, #1
     b.ne gui_handle_event.cont
+    mov x0, x21
+    call android_url_restore
 
     // cmp dword [r12 + BS_DEVTOOLS_OPEN], 0
     ldr w14, [x21, #3492]
@@ -5832,6 +5874,30 @@ gui_handle_event.wd_page:
     call gui_scroll_by
     b gui_handle_event.cont
 
+gui_handle_event.on_scroll:
+    // cmp dword [r12 + BS_DEVTOOLS_OPEN], 0
+    ldr w14, [x21, #3492]
+    cbz w14, gui_handle_event.os_page
+    ldr w8, [x21, #276]    // mov eax, [r12 + BS_FB + FB_HEIGHT]
+    sub w8, w8, #302    // sub eax, CHROME_BOT_H + DEVTOOLS_H
+    ldr w14, [x19, #8]    // cmp [rbx + EV_Y], eax
+    cmp w14, w8
+    b.lt gui_handle_event.os_page
+    ldr w8, [x19, #28]    // mov eax, [rbx + EV_H]
+    asr w8, w8, #3    // about one line for 8 pixels
+    ldr w15, [x21, #3500]    // add eax, [r12 + BS_DEVTOOLS_SCROLL]
+    add w8, w8, w15
+    b gui_handle_event.os_clamp
+gui_handle_event.os_page:
+    ldr w0, [x19, #28]    // mov edi, [rbx + EV_H]
+    call gui_scroll_by
+    b gui_handle_event.cont
+gui_handle_event.os_clamp:
+    cmp w8, #0
+    b.pl gui_handle_event.wu_dt_ok
+    mov w8, #0
+    b gui_handle_event.wu_dt_ok
+
 gui_handle_event.toggle_devtools:
     ldr w14, [x21, #3492]    // xor dword [r12 + BS_DEVTOOLS_OPEN], 1
     eor w14, w14, #0x1
@@ -5874,6 +5940,8 @@ gui_handle_event.click_fwd:
     b gui_handle_event.cont
 
 gui_handle_event.click_url:
+    mov x0, x21
+    call android_url_tap
     mov w14, #1    // mov dword [r12 + BS_URL_FOCUSED], 1
     str w14, [x21, #1592]
     mov w14, #-1    // mov dword [r12 + BS_FOCUSED_NODE], -1

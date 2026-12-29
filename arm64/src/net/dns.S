@@ -215,6 +215,17 @@ dns_resolve.cache_next:
     mov w3, #0
     call sys_openat
     cmp x8, #0
+    b.pl dns_resolve.have_resolv
+    mov x0, x21
+    mov x1, x22
+    mov x2, x23
+    call android_resolve    // 0 found, 1 no such host, -1 not Android
+    cmp x8, #0
+    b.eq dns_resolve.ret
+    b.gt dns_resolve.fail
+    b dns_resolve.build_query
+dns_resolve.have_resolv:
+    cmp x8, #0
     b.mi dns_resolve.build_query
     mov x19, x8    // resolv fd
     mov x0, x19

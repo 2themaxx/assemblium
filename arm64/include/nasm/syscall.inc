@@ -5,6 +5,9 @@
 %define SYSCALL_INC
 %define AARCH64
 
+; touch events, see arm64/include/android.inc
+%define EV_SCROLL           7
+
 ; Linux arm64 syscall numbers
 %define SYS_read            63
 %define SYS_write           64
@@ -25,7 +28,7 @@
 %define SYS_getpid          172
 %define SYS_socket          198
 %define SYS_connect         203
-%define SYS_accept          202
+%define SYS_accept          242     ; accept4: Android refuses accept in apps
 %define SYS_sendto          206
 %define SYS_getsockname     204
 %define SYS_ptrace          117

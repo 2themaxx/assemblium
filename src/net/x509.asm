@@ -12,6 +12,9 @@
 %include "syscall.inc"
 %include "abi.inc"
 
+%ifdef AARCH64
+extern android_load_cas
+%endif
 extern sys_openat, sys_fstat, sys_read_full, sys_close, sys_now_unix_sec
 extern mem_alloc_pages, mem_free_pages, mem_copy, mem_zero, mem_cmp
 extern str_casecmp
@@ -3935,6 +3938,18 @@ x509_load_trust_store:
     xor edx, edx                ; O_RDONLY
     xor ecx, ecx
     call sys_openat
+%ifdef AARCH64
+    test rax, rax
+    jns .have_bundle
+    lea rdi, [rsp + 328]
+    call android_load_cas       ; Android keeps one file per root
+    test rax, rax
+    jz .fail
+    mov [rsp + 320], rax
+    mov r12, [rsp + 328]
+    jmp .have_pem
+.have_bundle:
+%endif
     test rax, rax
     js .fail
     mov rbx, rax                ; fd
@@ -3968,6 +3983,9 @@ x509_load_trust_store:
     cmp rax, r12
     jne .fail_pem
 
+%ifdef AARCH64
+.have_pem:
+%endif
     ; Allocate persistent DER arena (pem_size bytes is always >= decoded DER total)
     mov rdi, r12
     call mem_alloc_pages
