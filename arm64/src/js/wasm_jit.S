@@ -26,6 +26,10 @@
 // ============================================================================
 
 // Code buffer limits (16 MB demand-paged W^X RX buffer: handles DOOM + SQLite + large modules)
+// arm64 code: operand stack on x28 (rsp), x20 = caller frame (rbp), x24 = locals,
+// x23 = instance (r14), x21/x22 = memory base/length (r12/r13), x8 = result,
+// x2 = trap flag. Every patched site is a 26-bit b or bl; a conditional branch
+// is the inverted condition skipping over the b.
 
 // Compile-time Control Frame (4132 bytes, max 128 nested blocks, 1024 pending brs each)
 
@@ -1754,11 +1758,102 @@ wj_emit_bytes.err:
     str w14, [x19, #20]
     return
 
+// Point the b/bl at patch_off (eax) to target_off (edx)
 wj_patch32:
-    add w3, w8, #4
-    sub w2, w2, w3
+    sub w2, w2, w8
+    asr w2, w2, #2
+    and w2, w2, #0x3ffffff
     ldr x4, [x19, #8]    // mov r8, [rbx + WC_CODE]
-    str w2, [x4, x8]
+    ldr w3, [x4, x8]
+    and w3, w3, #0xfc000000
+    orr w3, w3, w2
+    str w3, [x4, x8]
+    return
+
+// wj_emit_imm(rax=value, ecx=register): movz/movk, skipping zero half-words
+wj_emit_imm:
+    stp x22, x21, [x28, #-16]!
+    str x23, [x28, #-8]!
+    mov x21, x8
+    mov w22, w3
+    and w8, w8, #0xffff
+    lsl w8, w8, #5
+    orr w8, w8, w22
+    movz w13, #0xd280, lsl #16    // movz xN, #imm16
+    orr w8, w8, w13
+    call wj_emit4
+    movz w23, #0xf2a0, lsl #16    // movk xN, #imm16, lsl #16
+wj_emit_imm.next:
+    lsr x21, x21, #16
+    cmp x21, #0
+    b.eq wj_emit_imm.done
+    and w8, w21, #0xffff
+    cbz w8, wj_emit_imm.skip
+    lsl w8, w8, #5
+    orr w8, w8, w22
+    orr w8, w8, w23
+    call wj_emit4
+wj_emit_imm.skip:
+    add w23, w23, #2097152    // next shift
+    b wj_emit_imm.next
+wj_emit_imm.done:
+    ldp x23, x22, [x28], #16
+    ldr x21, [x28], #8
+    return
+
+// wj_emit_ldst(eax=byte offset, ecx=opcode with registers): 64-bit [xN, #offset]
+wj_emit_ldst:
+    lsl w8, w8, #7
+    orr w8, w8, w3
+    b wj_emit4
+
+// wj_emit_spadj(eax=bytes, ecx=add/sub x28, x28, #0): 24-bit adjustment
+wj_emit_spadj:
+    stp x3, x8, [x28, #-16]!
+    lsr w8, w8, #12
+    cmp w8, #0
+    b.eq wj_emit_spadj.low
+    lsl w8, w8, #10
+    orr w8, w8, w3
+    orr w8, w8, #0x400000    // lsl #12
+    call wj_emit4
+wj_emit_spadj.low:
+    ldp x3, x8, [x28], #16
+    ands w8, w8, #0xfff
+    b.eq wj_emit_spadj.done
+    lsl w8, w8, #10
+    orr w8, w8, w3
+    call wj_emit4
+wj_emit_spadj.done:
+    return
+
+// wj_local_ofs(eax=index) -> eax = offset of the local from x24
+wj_local_ofs:
+    ldr w3, [x19, #44]    // mov ecx, [rbx + WC_FN_TOTAL_LOC]
+    add w3, w3, #1
+    and w3, w3, #0xfffffffe    // the frame is 16-byte aligned
+    sub w3, w3, w8
+    lsl w8, w3, #3
+    sub w8, w8, #8
+    return
+
+// Inverted arm64 condition for each x86 condition code (cset encodes the inverse)
+wj_cset_inv:
+    .byte 7, 6, 2, 3, 1, 0, 8, 9, 5, 4, 0, 0, 10, 11, 12, 13
+.balign 4
+
+// wj_emit_global_base(eax=offset in the instance): add x16, x23, #(high part);
+// returns the low 12 bits in eax
+wj_emit_global_base:
+    str x8, [x28, #-8]!
+    lsr w8, w8, #12
+    lsl w8, w8, #10
+    movz w13, #0x2f0    // add x16, x23, #0, lsl #12
+    movk w13, #0x9140, lsl #16
+    orr w8, w8, w13
+    call wj_emit4
+    ldr x8, [x28], #8
+    and w8, w8, #0xfff
     return
 
 wj_add_trap_patch:
@@ -1790,398 +1885,463 @@ wj_add_ret_patch.err:
     return
 
 // wj_emit_call_abs(rax=target_fn_addr): emits mov rax, imm64; call rax
+// blr to a runtime helper, with the return address on the x28 stack
 wj_emit_call_abs:
-    str x8, [x28, #-8]!
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #184
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    ldr x8, [x28], #8
-    call wj_emit8
-    mov w14, #255
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #208
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    mov w3, #16
+    call wj_emit_imm
+    .pushsection .rodata
+    .balign 4
+    .word .La64_1_end - .La64_1
+.La64_1:
+      adr x30, .+12
+      str x30, [x28, #-8]!
+      blr x16
+.La64_1_end:
+    .popsection
+    adrp x1, .La64_1
+    add x1, x1, :lo12:.La64_1
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     return
 
 // wj_emit_unary_helper(rax=helper_addr): mov rdi, [rsp]; call helper; mov [rsp], rax
 wj_emit_unary_helper:
     str x8, [x28, #-8]!
-// mov rdi, [rsp] = 48 8B 3C 24
-    movz w8, #0x8b48
-    movk w8, #0x243c, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_2_end - .La64_2
+.La64_2:
+      ldr x0, [x28]
+.La64_2_end:
+    .popsection
+    adrp x1, .La64_2
+    add x1, x1, :lo12:.La64_2
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr x8, [x28], #8
     call wj_emit_call_abs
-// mov [rsp], rax = 48 89 04 24
-    movz w8, #0x8948
-    movk w8, #0x2404, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_3_end - .La64_3
+.La64_3:
+      str x8, [x28]
+.La64_3_end:
+    .popsection
+    adrp x1, .La64_3
+    add x1, x1, :lo12:.La64_3
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     return
+// mov rdi, [rsp] = 48 8B 3C 24
+// mov [rsp], rax = 48 89 04 24
 
 // wj_emit_unary_trap_helper(rax=helper_addr): mov rdi, [rsp]; call helper; test edx, edx; jnz trap; mov [rsp], rax
 wj_emit_unary_trap_helper:
     str x8, [x28, #-8]!
-    movz w8, #0x8b48
-    movk w8, #0x243c, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_4_end - .La64_4
+.La64_4:
+      ldr x0, [x28]
+.La64_4_end:
+    .popsection
+    adrp x1, .La64_4
+    add x1, x1, :lo12:.La64_4
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr x8, [x28], #8
     call wj_emit_call_abs
-// test edx, edx; jnz trap = 85 D2 0F 85 <rel32>
-    movz w8, #0xd285
-    movk w8, #0x850f, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_5_end - .La64_5
+.La64_5:
+      cbz w2, .+8
+.La64_5_end:
+    .popsection
+    adrp x1, .La64_5
+    add x1, x1, :lo12:.La64_5
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr w8, [x19, #16]    // mov eax, [rbx + WC_LEN]
     call wj_add_trap_patch
-    mov w8, #0
+    movz w8, #0x1400, lsl #16    // mov eax, A64_B
     call wj_emit4
-    movz w8, #0x8948
-    movk w8, #0x2404, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_6_end - .La64_6
+.La64_6:
+      str x8, [x28]
+.La64_6_end:
+    .popsection
+    adrp x1, .La64_6
+    add x1, x1, :lo12:.La64_6
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     return
+// test edx, edx; jnz trap = 85 D2 0F 85 <rel32>
 
 // wj_emit_bin_helper(rax=helper_addr): pop rsi; mov rdi, [rsp]; call helper; mov [rsp], rax
 wj_emit_bin_helper:
     str x8, [x28, #-8]!
-    mov w14, #94    // pop rsi
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    movz w8, #0x8b48    // mov rdi, [rsp]
-    movk w8, #0x243c, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_7_end - .La64_7
+.La64_7:
+      ldr x1, [x28], #8
+      ldr x0, [x28]
+.La64_7_end:
+    .popsection
+    adrp x1, .La64_7
+    add x1, x1, :lo12:.La64_7
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr x8, [x28], #8
     call wj_emit_call_abs
-    movz w8, #0x8948    // mov [rsp], rax
-    movk w8, #0x2404, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_8_end - .La64_8
+.La64_8:
+      str x8, [x28]
+.La64_8_end:
+    .popsection
+    adrp x1, .La64_8
+    add x1, x1, :lo12:.La64_8
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     return
 
 // wj_emit_bin_trap_helper(rax=helper_addr): pop rsi; mov rdi, [rsp]; call helper; test edx, edx; jnz trap; mov [rsp], rax
 wj_emit_bin_trap_helper:
     str x8, [x28, #-8]!
-    mov w14, #94
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    movz w8, #0x8b48
-    movk w8, #0x243c, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_9_end - .La64_9
+.La64_9:
+      ldr x1, [x28], #8
+      ldr x0, [x28]
+.La64_9_end:
+    .popsection
+    adrp x1, .La64_9
+    add x1, x1, :lo12:.La64_9
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr x8, [x28], #8
     call wj_emit_call_abs
-    movz w8, #0xd285
-    movk w8, #0x850f, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_10_end - .La64_10
+.La64_10:
+      cbz w2, .+8
+.La64_10_end:
+    .popsection
+    adrp x1, .La64_10
+    add x1, x1, :lo12:.La64_10
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr w8, [x19, #16]    // mov eax, [rbx + WC_LEN]
     call wj_add_trap_patch
-    mov w8, #0
+    movz w8, #0x1400, lsl #16    // mov eax, A64_B
     call wj_emit4
-    movz w8, #0x8948
-    movk w8, #0x2404, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_11_end - .La64_11
+.La64_11:
+      str x8, [x28]
+.La64_11_end:
+    .popsection
+    adrp x1, .La64_11
+    add x1, x1, :lo12:.La64_11
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     return
 
 wj_emit_add_rsp:
-    cbz w8, wj_emit_add_rsp.done
-    str x8, [x28, #-8]!
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    ldr x8, [x28], #8
-    cmp w8, #127
-    b.hi wj_emit_add_rsp.d32
-    str x8, [x28, #-8]!
-    mov w14, #131
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #196
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    ldr x8, [x28], #8
-    call wj_emit1
-    return
-wj_emit_add_rsp.d32:
-    str x8, [x28, #-8]!
-    mov w14, #129
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #196
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    ldr x8, [x28], #8
-    call wj_emit4
-wj_emit_add_rsp.done:
-    return
+    movz w3, #0x39c    // add x28, x28, #0
+    movk w3, #0x9100, lsl #16
+    b wj_emit_spadj
 
 wj_emit_local_get:
-    add w8, w8, #1
-    mov w13, #-8
-    mul w8, w8, w13
-    str x8, [x28, #-8]!
-    mov w14, #255
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    ldr x8, [x28], #8
-    cmn w8, #128
-    b.lt wj_emit_local_get.d32
-    str x8, [x28, #-8]!
-    mov w14, #117
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    ldr x8, [x28], #8
-    call wj_emit1
-    return
-wj_emit_local_get.d32:
-    str x8, [x28, #-8]!
-    mov w14, #181
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    ldr x8, [x28], #8
-    call wj_emit4
+    call wj_local_ofs
+    movz w3, #0x308    // ldr x8, [x24, #0]
+    movk w3, #0xf940, lsl #16
+    call wj_emit_ldst
+    .pushsection .rodata
+    .balign 4
+    .word .La64_12_end - .La64_12
+.La64_12:
+      str x8, [x28, #-8]!
+.La64_12_end:
+    .popsection
+    adrp x1, .La64_12
+    add x1, x1, :lo12:.La64_12
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     return
 
 wj_emit_local_set:
-    add w8, w8, #1
-    mov w13, #-8
-    mul w8, w8, w13
     str x8, [x28, #-8]!
-    mov w14, #143
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_13_end - .La64_13
+.La64_13:
+      ldr x8, [x28], #8
+.La64_13_end:
+    .popsection
+    adrp x1, .La64_13
+    add x1, x1, :lo12:.La64_13
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr x8, [x28], #8
-    cmn w8, #128
-    b.lt wj_emit_local_set.d32
-    str x8, [x28, #-8]!
-    mov w14, #69
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    ldr x8, [x28], #8
-    call wj_emit1
-    return
-wj_emit_local_set.d32:
-    str x8, [x28, #-8]!
-    mov w14, #133
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    ldr x8, [x28], #8
-    call wj_emit4
-    return
+    call wj_local_ofs
+    movz w3, #0x308    // str x8, [x24, #0]
+    movk w3, #0xf900, lsl #16
+    b wj_emit_ldst
 
 wj_emit_local_tee:
-    add w8, w8, #1
-    mov w13, #-8
-    mul w8, w8, w13
     str x8, [x28, #-8]!
-    movz w8, #0x8b48
-    movk w8, #0x2404, lsl #16
-    call wj_emit4
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #137
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_14_end - .La64_14
+.La64_14:
+      ldr x8, [x28]
+.La64_14_end:
+    .popsection
+    adrp x1, .La64_14
+    add x1, x1, :lo12:.La64_14
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr x8, [x28], #8
-    cmn w8, #128
-    b.lt wj_emit_local_tee.d32
-    str x8, [x28, #-8]!
-    mov w14, #69
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    ldr x8, [x28], #8
-    call wj_emit1
-    return
-wj_emit_local_tee.d32:
-    str x8, [x28, #-8]!
-    mov w14, #133
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    ldr x8, [x28], #8
-    call wj_emit4
-    return
+    call wj_local_ofs
+    movz w3, #0x308    // str x8, [x24, #0]
+    movk w3, #0xf900, lsl #16
+    b wj_emit_ldst
 
+// al = x86 setcc opcode byte
 wj_emit_i32_cmp:
     str x8, [x28, #-8]!
-    movz w8, #0x8b59
-    movk w8, #0x2414, lsl #16
-    call wj_emit4
-    movz w8, #0xc031
-    movk w8, #0xca39, lsl #16
-    call wj_emit4
-    mov w14, #15
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_15_end - .La64_15
+.La64_15:
+      ldr x3, [x28], #8
+      ldr w2, [x28]
+      cmp w2, w3
+.La64_15_end:
+    .popsection
+    adrp x1, .La64_15
+    add x1, x1, :lo12:.La64_15
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr x8, [x28], #8
-    call wj_emit1
-    mov w14, #192
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    movz w8, #0x8948
-    movk w8, #0x2404, lsl #16
+    adrp x3, wj_cset_inv
+    add x3, x3, :lo12:wj_cset_inv
+    and w8, w8, #0xf
+    ldrb w8, [x3, x8]
+    lsl w8, w8, #12
+    movz w13, #0x7e8    // cset x8, <condition>
+    movk w13, #0x9a9f, lsl #16
+    orr w8, w8, w13
     call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_16_end - .La64_16
+.La64_16:
+      str x8, [x28]
+.La64_16_end:
+    .popsection
+    adrp x1, .La64_16
+    add x1, x1, :lo12:.La64_16
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     return
 
+// al = x86 setcc opcode byte
 wj_emit_i64_cmp:
     str x8, [x28, #-8]!
-    mov w14, #89
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    movz w8, #0x8b48
-    movk w8, #0x2414, lsl #16
-    call wj_emit4
-    mov w14, #49
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #192
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #57
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #202
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #15
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_17_end - .La64_17
+.La64_17:
+      ldr x3, [x28], #8
+      ldr x2, [x28]
+      cmp x2, x3
+.La64_17_end:
+    .popsection
+    adrp x1, .La64_17
+    add x1, x1, :lo12:.La64_17
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr x8, [x28], #8
-    call wj_emit1
-    mov w14, #192
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    movz w8, #0x8948
-    movk w8, #0x2404, lsl #16
+    adrp x3, wj_cset_inv
+    add x3, x3, :lo12:wj_cset_inv
+    and w8, w8, #0xf
+    ldrb w8, [x3, x8]
+    lsl w8, w8, #12
+    movz w13, #0x7e8    // cset x8, <condition>
+    movk w13, #0x9a9f, lsl #16
+    orr w8, w8, w13
     call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_18_end - .La64_18
+.La64_18:
+      str x8, [x28]
+.La64_18_end:
+    .popsection
+    adrp x1, .La64_18
+    add x1, x1, :lo12:.La64_18
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     return
 
+// al = SSE opcode byte: 58 add, 59 mul, 5C sub, 5E div
 wj_emit_f32_bin:
     str x8, [x28, #-8]!
-    movz w8, #0xff3
-    movk w8, #0x4410, lsl #16
-    call wj_emit4
-    mov w14, #36
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #8
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #243
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #15
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_19_end - .La64_19
+.La64_19:
+      ldr s1, [x28], #8
+      ldr s0, [x28]
+.La64_19_end:
+    .popsection
+    adrp x1, .La64_19
+    add x1, x1, :lo12:.La64_19
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr x8, [x28], #8
-    call wj_emit1
-    mov w14, #4
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #36
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    movz w8, #0x8348
-    movk w8, #0x8c4, lsl #16
+    movz w3, #0x2800    // fadd s0, s0, s1
+    movk w3, #0x1e21, lsl #16
+    and w14, w8, #0xff
+    cmp w14, #88
+    b.eq wj_emit_f32_bin.op
+    movz w3, #0x800    // fmul
+    movk w3, #0x1e21, lsl #16
+    and w14, w8, #0xff
+    cmp w14, #89
+    b.eq wj_emit_f32_bin.op
+    movz w3, #0x3800    // fsub
+    movk w3, #0x1e21, lsl #16
+    and w14, w8, #0xff
+    cmp w14, #92
+    b.eq wj_emit_f32_bin.op
+    movz w3, #0x1800    // fdiv
+    movk w3, #0x1e21, lsl #16
+wj_emit_f32_bin.op:
+    mov w8, w3
     call wj_emit4
-    movz w8, #0xf66
-    movk w8, #0xc07e, lsl #16
-    call wj_emit4
-    movz w8, #0x8948
-    movk w8, #0x2404, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_20_end - .La64_20
+.La64_20:
+      str d0, [x28]
+.La64_20_end:
+    .popsection
+    adrp x1, .La64_20
+    add x1, x1, :lo12:.La64_20
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     return
 
+// al = SSE opcode byte: 58 add, 59 mul, 5C sub, 5E div
 wj_emit_f64_bin:
     str x8, [x28, #-8]!
-    movz w8, #0xff2
-    movk w8, #0x4410, lsl #16
-    call wj_emit4
-    mov w14, #36
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #8
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #242
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #15
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_21_end - .La64_21
+.La64_21:
+      ldr d1, [x28], #8
+      ldr d0, [x28]
+.La64_21_end:
+    .popsection
+    adrp x1, .La64_21
+    add x1, x1, :lo12:.La64_21
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr x8, [x28], #8
-    call wj_emit1
-    mov w14, #4
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #36
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    movz w8, #0x8348
-    movk w8, #0x8c4, lsl #16
+    movz w3, #0x2800    // fadd d0, d0, d1
+    movk w3, #0x1e61, lsl #16
+    and w14, w8, #0xff
+    cmp w14, #88
+    b.eq wj_emit_f64_bin.op
+    movz w3, #0x800    // fmul
+    movk w3, #0x1e61, lsl #16
+    and w14, w8, #0xff
+    cmp w14, #89
+    b.eq wj_emit_f64_bin.op
+    movz w3, #0x3800    // fsub
+    movk w3, #0x1e61, lsl #16
+    and w14, w8, #0xff
+    cmp w14, #92
+    b.eq wj_emit_f64_bin.op
+    movz w3, #0x1800    // fdiv
+    movk w3, #0x1e61, lsl #16
+wj_emit_f64_bin.op:
+    mov w8, w3
     call wj_emit4
-    movz w8, #0xff2
-    movk w8, #0x411, lsl #16
-    call wj_emit4
-    mov w14, #36
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_22_end - .La64_22
+.La64_22:
+      str d0, [x28]
+.La64_22_end:
+    .popsection
+    adrp x1, .La64_22
+    add x1, x1, :lo12:.La64_22
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     return
 
+// address in w8 (zero-extended); eax = static offset, cl = access size
 wj_emit_mem_bounds:
     str x3, [x28, #-8]!
     cbz w8, wj_emit_mem_bounds.no_off
-    str x8, [x28, #-8]!
-    mov w14, #185
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    ldr x8, [x28], #8
+    cmp w8, #4096
+    b.hs wj_emit_mem_bounds.big_off
+    lsl w8, w8, #10
+    movz w13, #0x108    // add x8, x8, #offset
+    movk w13, #0x9100, lsl #16
+    orr w8, w8, w13
     call wj_emit4
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #1
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #200
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    b wj_emit_mem_bounds.no_off
+wj_emit_mem_bounds.big_off:
+    mov w3, #3
+    call wj_emit_imm
+    .pushsection .rodata
+    .balign 4
+    .word .La64_23_end - .La64_23
+.La64_23:
+      add x8, x8, x3
+.La64_23_end:
+    .popsection
+    adrp x1, .La64_23
+    add x1, x1, :lo12:.La64_23
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
 wj_emit_mem_bounds.no_off:
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #141
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    ldr x3, [x28], #8
-    bfi x8, x3, #0, #8
-    call wj_emit1
-    mov w14, #76
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #57
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #233
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #15
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #135
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    ldr x8, [x28], #8
+    and w8, w8, #0xff
+    lsl w8, w8, #10
+    movz w13, #0x103    // add x3, x8, #size
+    movk w13, #0x9100, lsl #16
+    orr w8, w8, w13
+    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_24_end - .La64_24
+.La64_24:
+      cmp x3, x22
+      b.ls .+8
+.La64_24_end:
+    .popsection
+    adrp x1, .La64_24
+    add x1, x1, :lo12:.La64_24
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr w8, [x19, #16]    // mov eax, [rbx + WC_LEN]
     call wj_add_trap_patch
-    mov w8, #0
-    call wj_emit4
-    return
+    movz w8, #0x1400, lsl #16    // mov eax, A64_B
+    b wj_emit4
 
 // ============================================================================
 // Internal: wj_emit_import_trampoline(rbx=CompilerCtx*, edi=func_idx) -> eax (1=ok)
@@ -2206,9 +2366,10 @@ wj_emit_import_trampoline:
 wj_emit_import_trampoline.pad:
     cmp w3, w8
     b.hs wj_emit_import_trampoline.pad_ok
-    mov w14, #144
-    strb w14, [x2, x3]
-    add w3, w3, #1
+    movz w14, #0x201f    // mov dword [rdx + rcx], A64_NOP
+    movk w14, #0xd503, lsl #16
+    str w14, [x2, x3]
+    add w3, w3, #4
     b wj_emit_import_trampoline.pad
 wj_emit_import_trampoline.pad_ok:
     str w8, [x19, #16]    // mov [rbx + WC_LEN], eax
@@ -2222,20 +2383,20 @@ wj_emit_import_trampoline.pad_ok:
     lsl w3, w3, #5
     add x16, x23, x3    // mov r13d, [r14 + WI_TYPES + rcx + WT_PARAM_CNT]
     ldr w22, [x16, #256]
+    .pushsection .rodata
+    .balign 4
+    .word .La64_25_end - .La64_25
+.La64_25:
+      stp x24, x20, [x28, #-16]!
+      mov x20, x28
+.La64_25_end:
+    .popsection
+    adrp x1, .La64_25
+    add x1, x1, :lo12:.La64_25
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
 
 // push rbp; mov rbp, rsp
-    mov w14, #85
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #137
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #229
-    bfi x8, x14, #0, #8
-    call wj_emit1
 
 // Reserve stack space for args[param_cnt] (16-byte aligned, min 16 bytes)
     mov w8, w22
@@ -2245,18 +2406,9 @@ wj_emit_import_trampoline.pad_ok:
     cbnz w8, wj_emit_import_trampoline.sub_ok
     mov w8, #16
 wj_emit_import_trampoline.sub_ok:
-    str x8, [x28, #-8]!
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #129
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #236    // sub rsp, imm32
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    ldr x8, [x28], #8
-    call wj_emit4
+    movz w3, #0x39c    // sub x28, x28, #0
+    movk w3, #0xd100, lsl #16
+    call wj_emit_spadj
 
 // Copy params from [rbp + 16 + 8*(param_cnt - 1 - i)] -> [rsp + i*8]
     mov w3, #0
@@ -2268,78 +2420,74 @@ wj_emit_import_trampoline.cp_p:
     sub w8, w8, #1
     sub w8, w8, w3
     lsl w8, w8, #3
-    add w8, w8, #16
-    str x8, [x28, #-8]!
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #139
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #133    // mov rax, [rbp + disp32]
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    ldr x8, [x28], #8
-    call wj_emit4
+    add w8, w8, #24
+    movz w3, #0x288    // ldr x8, [x20, #0]
+    movk w3, #0xf940, lsl #16
+    call wj_emit_ldst
     ldr x3, [x28], #8
     str x3, [x28, #-8]!
     mov w8, w3
     lsl w8, w8, #3
-    str x8, [x28, #-8]!
+    movz w3, #0x388    // str x8, [x28, #0]
+    movk w3, #0xf900, lsl #16
+    call wj_emit_ldst
 // mov [rsp + disp32], rax = 48 89 84 24 <disp32>
-    movz w8, #0x8948
-    movk w8, #0x2484, lsl #16
-    call wj_emit4
-    ldr x8, [x28], #8
-    call wj_emit4
     ldr x3, [x28], #8
     add w3, w3, #1
     b wj_emit_import_trampoline.cp_p
 
 wj_emit_import_trampoline.call_rt:
-// mov rdi, r14 = 4C 89 F7
-    mov w14, #76
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #137
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #247
-    bfi x8, x14, #0, #8
-    call wj_emit1
-// mov esi, imp_idx = BE <imm32>
-    mov w14, #190
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_26_end - .La64_26
+.La64_26:
+      mov x0, x23
+.La64_26_end:
+    .popsection
+    adrp x1, .La64_26
+    add x1, x1, :lo12:.La64_26
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     mov w8, w24
-    call wj_emit4
-// mov rdx, rsp = 48 89 E2
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #137
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #226
-    bfi x8, x14, #0, #8
-    call wj_emit1
-// mov ecx, param_cnt = B9 <imm32>
-    mov w14, #185
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    mov w3, #1
+    call wj_emit_imm
+    .pushsection .rodata
+    .balign 4
+    .word .La64_27_end - .La64_27
+.La64_27:
+      mov x2, x28
+.La64_27_end:
+    .popsection
+    adrp x1, .La64_27
+    add x1, x1, :lo12:.La64_27
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     mov w8, w22
-    call wj_emit4
+    mov w3, #3
+    call wj_emit_imm
+// mov rdi, r14 = 4C 89 F7
+// mov esi, imp_idx = BE <imm32>
+// mov rdx, rsp = 48 89 E2
+// mov ecx, param_cnt = B9 <imm32>
 // call wj_rt_import_call
     adrp x8, wj_rt_import_call
     add x8, x8, :lo12:wj_rt_import_call
     call wj_emit_call_abs
+    .pushsection .rodata
+    .balign 4
+    .word .La64_28_end - .La64_28
+.La64_28:
+      mov x28, x20
+      ldp x24, x20, [x28], #16
+      ldr x30, [x28], #8
+      ret
+.La64_28_end:
+    .popsection
+    adrp x1, .La64_28
+    add x1, x1, :lo12:.La64_28
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
 // mov rsp, rbp; pop rbp; ret = 48 89 EC 5D C3
-    movz w8, #0x8948
-    movk w8, #0x5dec, lsl #16
-    call wj_emit4
-    mov w14, #195
-    bfi x8, x14, #0, #8
-    call wj_emit1
 
     // cmp dword [rbx + WC_ERR], 0
     ldr w14, [x19, #20]
@@ -2395,9 +2543,10 @@ wj_compile_func:
 wj_compile_func.pad_l:
     cmp w3, w8
     b.hs wj_compile_func.pad_done
-    mov w14, #144
-    strb w14, [x2, x3]
-    add w3, w3, #1
+    movz w14, #0x201f    // mov dword [rdx + rcx], A64_NOP
+    movk w14, #0xd503, lsl #16
+    str w14, [x2, x3]
+    add w3, w3, #4
     b wj_compile_func.pad_l
 wj_compile_func.pad_done:
     str w8, [x19, #16]    // mov [rbx + WC_LEN], eax
@@ -2425,38 +2574,40 @@ wj_compile_func.pad_done:
     cmp w8, #1
     b.hi wj_compile_func.fail    // multi-value funcs handled by interpreter fallback cleanly
     str w8, [x19, #40]    // mov [rbx + WC_FN_RES_ARITY], eax
+    .pushsection .rodata
+    .balign 4
+    .word .La64_29_end - .La64_29
+.La64_29:
+      stp x24, x20, [x28, #-16]!
+      mov x20, x28
+.La64_29_end:
+    .popsection
+    adrp x1, .La64_29
+    add x1, x1, :lo12:.La64_29
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
 
 // Function Prologue
-    mov w14, #85
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #137
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #229
-    bfi x8, x14, #0, #8
-    call wj_emit1
 
     ldr w8, [x19, #44]    // mov eax, [rbx + WC_FN_TOTAL_LOC]
     lsl w8, w8, #3
     add w8, w8, #15
     and w8, w8, #0xfffffff0
     cbz w8, wj_compile_func.no_sub_rsp
-    str x8, [x28, #-8]!
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #129
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #236
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    ldr x8, [x28], #8
-    call wj_emit4
+    movz w3, #0x39c    // sub x28, x28, #0
+    movk w3, #0xd100, lsl #16
+    call wj_emit_spadj
+    .pushsection .rodata
+    .balign 4
+    .word .La64_30_end - .La64_30
+.La64_30:
+      mov x24, x28
+.La64_30_end:
+    .popsection
+    adrp x1, .La64_30
+    add x1, x1, :lo12:.La64_30
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
 wj_compile_func.no_sub_rsp:
 
 // Copy params
@@ -2469,35 +2620,15 @@ wj_compile_func.cp_param:
     sub w8, w8, #1
     sub w8, w8, w21
     lsl w8, w8, #3
-    add w8, w8, #16
-    str x8, [x28, #-8]!
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #139
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #133
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    ldr x8, [x28], #8
-    call wj_emit4
+    add w8, w8, #24
+    movz w3, #0x288    // ldr x8, [x20, #0]
+    movk w3, #0xf940, lsl #16
+    call wj_emit_ldst
     mov w8, w21
-    add w8, w8, #1
-    mov w13, #-8
-    mul w8, w8, w13
-    str x8, [x28, #-8]!
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #137
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #133
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    ldr x8, [x28], #8
-    call wj_emit4
+    call wj_local_ofs
+    movz w3, #0x308    // str x8, [x24, #0]
+    movk w3, #0xf900, lsl #16
+    call wj_emit_ldst
     add w21, w21, #1
     b wj_compile_func.cp_param
 
@@ -2505,31 +2636,15 @@ wj_compile_func.zero_extra:
     ldr w22, [x19, #44]    // mov r13d, [rbx + WC_FN_TOTAL_LOC]
     cmp w21, w22
     b.hs wj_compile_func.push_fn_ctrl
-    mov w14, #49
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #192
-    bfi x8, x14, #0, #8
-    call wj_emit1
+// locals are cleared from xzr
 wj_compile_func.z_loop:
     cmp w21, w22
     b.hs wj_compile_func.push_fn_ctrl
     mov w8, w21
-    add w8, w8, #1
-    mov w13, #-8
-    mul w8, w8, w13
-    str x8, [x28, #-8]!
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #137
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #133
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    ldr x8, [x28], #8
-    call wj_emit4
+    call wj_local_ofs
+    movz w3, #0x31f    // str xzr, [x24, #0]
+    movk w3, #0xf900, lsl #16
+    call wj_emit_ldst
     add w21, w21, #1
     b wj_compile_func.z_loop
 
@@ -3323,24 +3438,21 @@ wj_compile_func.open_ctrl:
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
-    mov w14, #88
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #133
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #192
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #15
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #132
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_31_end - .La64_31
+.La64_31:
+      ldr x8, [x28], #8
+      cbnz w8, .+8
+.La64_31_end:
+    .popsection
+    adrp x1, .La64_31
+    add x1, x1, :lo12:.La64_31
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr w8, [x19, #16]    // mov eax, [rbx + WC_LEN]
     str w8, [x20, #16]    // mov [rbp + WCF_ELSE_PATCH], eax
-    mov w8, #0
+    movz w8, #0x1400, lsl #16    // mov eax, A64_B
     call wj_emit4
 wj_compile_func.oc_not_if:
     ldr w8, [x19, #24]    // mov eax, [rbx + WC_SP_DEPTH]
@@ -3384,12 +3496,10 @@ wj_compile_func.op_else:
     ldr w14, [x19, #24]    // cmp [rbx + WC_SP_DEPTH], eax
     cmp w14, w8
     b.ne wj_compile_func.fail
-    mov w14, #233
-    bfi x8, x14, #0, #8
-    call wj_emit1
+// the b is emitted with its target below
     ldr w8, [x19, #16]    // mov eax, [rbx + WC_LEN]
     str w8, [x20, #20]    // mov [rbp + WCF_END_PATCH], eax
-    mov w8, #0
+    movz w8, #0x1400, lsl #16    // mov eax, A64_B
     call wj_emit4
     b wj_compile_func.else_patch
 wj_compile_func.else_no_jmp:
@@ -3477,12 +3587,10 @@ wj_compile_func.end_chk_fn:
     b wj_compile_func.bc_loop
 
 wj_compile_func.op_unreachable:
-    mov w14, #233
-    bfi x8, x14, #0, #8
-    call wj_emit1
+// the b is emitted with its target below
     ldr w8, [x19, #16]    // mov eax, [rbx + WC_LEN]
     call wj_add_trap_patch
-    mov w8, #0
+    movz w8, #0x1400, lsl #16    // mov eax, A64_B
     call wj_emit4
     mov w14, #1    // mov dword [rbx + WC_UNREACH], 1
     str w14, [x19, #32]
@@ -3494,30 +3602,45 @@ wj_compile_func.op_return:
     cmp w14, w8
     b.lt wj_compile_func.fail
     cbz w8, wj_compile_func.ret_void
-    mov w14, #88
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_32_end - .La64_32
+.La64_32:
+      ldr x8, [x28], #8
+.La64_32_end:
+    .popsection
+    adrp x1, .La64_32
+    add x1, x1, :lo12:.La64_32
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     b wj_compile_func.ret_ep
 wj_compile_func.ret_void:
-    mov w14, #49
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #192
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_33_end - .La64_33
+.La64_33:
+      mov x8, #0
+.La64_33_end:
+    .popsection
+    adrp x1, .La64_33
+    add x1, x1, :lo12:.La64_33
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
 wj_compile_func.ret_ep:
-    mov w14, #49
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #210
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #233
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_34_end - .La64_34
+.La64_34:
+      mov w2, #0
+.La64_34_end:
+    .popsection
+    adrp x1, .La64_34
+    add x1, x1, :lo12:.La64_34
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr w8, [x19, #16]    // mov eax, [rbx + WC_LEN]
     call wj_add_ret_patch
-    mov w8, #0
+    movz w8, #0x1400, lsl #16    // mov eax, A64_B
     call wj_emit4
     mov w14, #1    // mov dword [rbx + WC_UNREACH], 1
     str w14, [x19, #32]
@@ -3563,51 +3686,63 @@ wj_compile_func.emit_branch:
     ldr w14, [x19, #24]    // cmp [rbx + WC_SP_DEPTH], eax
     cmp w14, w8
     b.lt wj_compile_func.fail
-    mov w14, #88
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #133
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #192
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #15
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #132
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_35_end - .La64_35
+.La64_35:
+      ldr x8, [x28], #8
+      cbnz w8, .+8
+.La64_35_end:
+    .popsection
+    adrp x1, .La64_35
+    add x1, x1, :lo12:.La64_35
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr w10, [x19, #16]    // mov r11d, [rbx + WC_LEN]
-    mov w8, #0
+    movz w8, #0x1400, lsl #16    // mov eax, A64_B
     call wj_emit4
     // cmp dword [rbx + WC_FN_RES_ARITY], 0
     ldr w14, [x19, #40]
     cbz w14, wj_compile_func.brf_void
-    mov w14, #88
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_36_end - .La64_36
+.La64_36:
+      ldr x8, [x28], #8
+.La64_36_end:
+    .popsection
+    adrp x1, .La64_36
+    add x1, x1, :lo12:.La64_36
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     b wj_compile_func.brf_go
 wj_compile_func.brf_void:
-    mov w14, #49
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #192
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_37_end - .La64_37
+.La64_37:
+      mov x8, #0
+.La64_37_end:
+    .popsection
+    adrp x1, .La64_37
+    add x1, x1, :lo12:.La64_37
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
 wj_compile_func.brf_go:
-    mov w14, #49
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #210
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #233
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_38_end - .La64_38
+.La64_38:
+      mov w2, #0
+.La64_38_end:
+    .popsection
+    adrp x1, .La64_38
+    add x1, x1, :lo12:.La64_38
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr w8, [x19, #16]    // mov eax, [rbx + WC_LEN]
     call wj_add_ret_patch
-    mov w8, #0
+    movz w8, #0x1400, lsl #16    // mov eax, A64_B
     call wj_emit4
     mov w8, w10
     ldr w2, [x19, #16]    // mov edx, [rbx + WC_LEN]
@@ -3630,67 +3765,73 @@ wj_compile_func.br_arity_ok:
     cbnz w5, wj_compile_func.br_unwind
 
     cbnz w9, wj_compile_func.br_fast_cond
-    mov w14, #233
-    bfi x8, x14, #0, #8
-    call wj_emit1
+// the b is emitted with its target below
     b wj_compile_func.br_emit_target
 
 wj_compile_func.br_fast_cond:
-    mov w14, #88
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #133
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #192
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #15
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #133
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_39_end - .La64_39
+.La64_39:
+      ldr x8, [x28], #8
+      cbz w8, .+8
+.La64_39_end:
+    .popsection
+    adrp x1, .La64_39
+    add x1, x1, :lo12:.La64_39
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     b wj_compile_func.br_emit_target
 
 wj_compile_func.br_unwind:
     mov w10, #-1
     cbz w9, wj_compile_func.bru_do
-    mov w14, #88
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #133
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #192
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #15
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #132
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_40_end - .La64_40
+.La64_40:
+      ldr x8, [x28], #8
+      cbnz w8, .+8
+.La64_40_end:
+    .popsection
+    adrp x1, .La64_40
+    add x1, x1, :lo12:.La64_40
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr w10, [x19, #16]    // mov r11d, [rbx + WC_LEN]
-    mov w8, #0
+    movz w8, #0x1400, lsl #16    // mov eax, A64_B
     call wj_emit4
 wj_compile_func.bru_do:
     cbz w4, wj_compile_func.bru_nores
-    mov w14, #88
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_41_end - .La64_41
+.La64_41:
+      ldr x8, [x28], #8
+.La64_41_end:
+    .popsection
+    adrp x1, .La64_41
+    add x1, x1, :lo12:.La64_41
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
 wj_compile_func.bru_nores:
     mov w8, w5
     lsl w8, w8, #3
     call wj_emit_add_rsp
     cbz w4, wj_compile_func.bru_jmp
-    mov w14, #80
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_42_end - .La64_42
+.La64_42:
+      str x8, [x28, #-8]!
+.La64_42_end:
+    .popsection
+    adrp x1, .La64_42
+    add x1, x1, :lo12:.La64_42
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
 wj_compile_func.bru_jmp:
-    mov w14, #233
-    bfi x8, x14, #0, #8
-    call wj_emit1
+// the b is emitted with its target below
     str x10, [x28, #-8]!
     call wj_compile_func.br_write_rel32
     ldr x10, [x28], #8
@@ -3721,14 +3862,17 @@ wj_compile_func.br_write_rel32:
     str w8, [x16, #36]
     add w3, w3, #1
     str w3, [x20, #32]    // mov [rbp + WCF_BR_CNT], ecx
-    mov w8, #0
+    movz w8, #0x1400, lsl #16    // mov eax, A64_B
     call wj_emit4
     return
 wj_compile_func.bwr_loop:
     ldr w8, [x20, #12]    // mov eax, [rbp + WCF_START_OFF]
-    ldr w3, [x19, #16]    // mov ecx, [rbx + WC_LEN]
-    add w3, w3, #4
-    sub w8, w8, w3
+    ldr w15, [x19, #16]    // sub eax, [rbx + WC_LEN]
+    sub w8, w8, w15
+    asr w8, w8, #2
+    and w8, w8, #0x3ffffff
+    movz w13, #0x1400, lsl #16    // or eax, A64_B
+    orr w8, w8, w13
     call wj_emit4
     return
 wj_compile_func.bwr_err:
@@ -3767,60 +3911,44 @@ wj_compile_func.brt_rd:
     b wj_compile_func.brt_rd
 
 wj_compile_func.brt_emit:
+    .pushsection .rodata
+    .balign 4
+    .word .La64_43_end - .La64_43
+.La64_43:
+      ldr x8, [x28], #8
+.La64_43_end:
+    .popsection
+    adrp x1, .La64_43
+    add x1, x1, :lo12:.La64_43
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
+    mov w8, w9
+    mov w3, #3
+    call wj_emit_imm
+    .pushsection .rodata
+    .balign 4
+    .word .La64_44_end - .La64_44
+.La64_44:
+      cmp w8, w3
+      csel w8, w8, w3, lo
+      adr x3, .+16
+      ldrsw x8, [x3, x8, lsl #2]
+      add x8, x8, x3
+      br x8
+.La64_44_end:
+    .popsection
+    adrp x1, .La64_44
+    add x1, x1, :lo12:.La64_44
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
 // pop rax (index in eax)
-    mov w14, #88
-    bfi x8, x14, #0, #8
-    call wj_emit1
 // cmp eax, count = 3D <imm32>
-    mov w14, #61
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w8, w9
-    call wj_emit4
 // jb +5 = 72 05
-    mov w14, #114
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #5
-    bfi x8, x14, #0, #8
-    call wj_emit1
 // mov eax, count = B8 <imm32>
-    mov w14, #184
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w8, w9
-    call wj_emit4
 // lea rcx, [rip + 9] = 48 8D 0D 09 00 00 00
-    movz w8, #0x8d48
-    movk w8, #0x90d, lsl #16
-    call wj_emit4
-    mov w8, #0
-    call wj_emit1
-    mov w8, #0
-    call wj_emit1
-    mov w8, #0
-    call wj_emit1
 // movsxd rax, dword [rcx + rax*4] = 48 63 04 81 (4B)
-    movz w8, #0x6348
-    movk w8, #0x8104, lsl #16
-    call wj_emit4
 // add rax, rcx = 48 01 C8 (3B)
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #1
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #200
-    bfi x8, x14, #0, #8
-    call wj_emit1
 // jmp rax = FF E0 (2B)  --> 4 + 3 + 2 = 9 bytes after lea!
-    mov w14, #255
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #224
-    bfi x8, x14, #0, #8
-    call wj_emit1
 
 // Reserve (count + 1) * 4 bytes for relative offset table
     ldr w4, [x19, #16]    // mov r8d, [rbx + WC_LEN]  ; table_base
@@ -3828,7 +3956,7 @@ wj_compile_func.brt_emit:
 wj_compile_func.brt_res:
     cmp w10, w9
     b.hi wj_compile_func.brt_stubs
-    mov w8, #0
+    movz w8, #0x1400, lsl #16    // mov eax, A64_B
     call wj_emit4
     add w10, w10, #1
     b wj_compile_func.brt_res
@@ -3866,30 +3994,45 @@ wj_compile_func.brt_st_l:
     // cmp dword [rbx + WC_FN_RES_ARITY], 0
     ldr w14, [x19, #40]
     cbz w14, wj_compile_func.brt_rf_void
-    mov w14, #88
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_45_end - .La64_45
+.La64_45:
+      ldr x8, [x28], #8
+.La64_45_end:
+    .popsection
+    adrp x1, .La64_45
+    add x1, x1, :lo12:.La64_45
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     b wj_compile_func.brt_rf_ep
 wj_compile_func.brt_rf_void:
-    mov w14, #49
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #192
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_46_end - .La64_46
+.La64_46:
+      mov x8, #0
+.La64_46_end:
+    .popsection
+    adrp x1, .La64_46
+    add x1, x1, :lo12:.La64_46
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
 wj_compile_func.brt_rf_ep:
-    mov w14, #49
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #210
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #233
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_47_end - .La64_47
+.La64_47:
+      mov w2, #0
+.La64_47_end:
+    .popsection
+    adrp x1, .La64_47
+    add x1, x1, :lo12:.La64_47
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr w8, [x19, #16]    // mov eax, [rbx + WC_LEN]
     call wj_add_ret_patch
-    mov w8, #0
+    movz w8, #0x1400, lsl #16    // mov eax, A64_B
     call wj_emit4
     b wj_compile_func.brt_st_next
 
@@ -3907,9 +4050,17 @@ wj_compile_func.brt_ar_ok:
     b.mi wj_compile_func.fail
     cbz w5, wj_compile_func.brt_jmp_only
     cbz w2, wj_compile_func.brt_u_nores
-    mov w14, #88
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_48_end - .La64_48
+.La64_48:
+      ldr x8, [x28], #8
+.La64_48_end:
+    .popsection
+    adrp x1, .La64_48
+    add x1, x1, :lo12:.La64_48
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
 wj_compile_func.brt_u_nores:
     str x2, [x28, #-8]!
     mov w8, w5
@@ -3917,13 +4068,19 @@ wj_compile_func.brt_u_nores:
     call wj_emit_add_rsp
     ldr x2, [x28], #8
     cbz w2, wj_compile_func.brt_jmp_only
-    mov w14, #80
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_49_end - .La64_49
+.La64_49:
+      str x8, [x28, #-8]!
+.La64_49_end:
+    .popsection
+    adrp x1, .La64_49
+    add x1, x1, :lo12:.La64_49
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
 wj_compile_func.brt_jmp_only:
-    mov w14, #233
-    bfi x8, x14, #0, #8
-    call wj_emit1
+// the b is emitted with its target below
     stp x9, x4, [x28, #-16]!
     str x10, [x28, #-8]!
     call wj_compile_func.br_write_rel32
@@ -3968,9 +4125,18 @@ wj_compile_func.op_call:
     ldr w3, [x19, #60]    // mov ecx, [rbx + WC_CALL_CNT]
     cmp w3, #65536    // cmp ecx, WCP_MAX
     b.hs wj_compile_func.fail
-    mov w14, #232
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_50_end - .La64_50
+.La64_50:
+      adr x30, .+12
+      str x30, [x28, #-8]!
+.La64_50_end:
+    .popsection
+    adrp x1, .La64_50
+    add x1, x1, :lo12:.La64_50
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr w3, [x19, #60]    // mov ecx, [rbx + WC_CALL_CNT]
     ldr w8, [x19, #16]    // mov eax, [rbx + WC_LEN]
     add x16, x19, x3, lsl #3    // mov [rbx + WC_CALLS + rcx * 8 + WCP_PATCH_OFF], eax
@@ -3986,7 +4152,7 @@ wj_compile_func.op_call:
     ldr w14, [x19, #60]    // inc dword [rbx + WC_CALL_CNT]
     add w14, w14, #1
     str w14, [x19, #60]
-    mov w8, #0
+    movz w8, #0x9400, lsl #16    // mov eax, A64_BL
     call wj_emit4
 
     cbz w5, wj_compile_func.call_chk_trap
@@ -3995,18 +4161,34 @@ wj_compile_func.op_call:
     call wj_emit_add_rsp
 
 wj_compile_func.call_chk_trap:
-    movz w8, #0xd285    // test edx, edx; jnz trap
-    movk w8, #0x850f, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_51_end - .La64_51
+.La64_51:
+      cbz w2, .+8
+.La64_51_end:
+    .popsection
+    adrp x1, .La64_51
+    add x1, x1, :lo12:.La64_51
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr w8, [x19, #16]    // mov eax, [rbx + WC_LEN]
     call wj_add_trap_patch
-    mov w8, #0
+    movz w8, #0x1400, lsl #16    // mov eax, A64_B
     call wj_emit4
 
     cbz w10, wj_compile_func.call_sp
-    mov w14, #80
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_52_end - .La64_52
+.La64_52:
+      str x8, [x28, #-8]!
+.La64_52_end:
+    .popsection
+    adrp x1, .La64_52
+    add x1, x1, :lo12:.La64_52
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
 wj_compile_func.call_sp:
     ldr w14, [x19, #24]    // sub [rbx + WC_SP_DEPTH], r9d
     sub w14, w14, w5
@@ -4048,73 +4230,90 @@ wj_compile_func.op_call_indirect:
     ldr w14, [x19, #24]    // cmp [rbx + WC_SP_DEPTH], edx
     cmp w14, w2
     b.lt wj_compile_func.fail
+    .pushsection .rodata
+    .balign 4
+    .word .La64_53_end - .La64_53
+.La64_53:
+      ldr x1, [x28], #8
+      mov x0, x23
+.La64_53_end:
+    .popsection
+    adrp x1, .La64_53
+    add x1, x1, :lo12:.La64_53
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
 
-// pop rsi (elem_idx); mov rdi, r14; mov edx, type_idx; call wj_rt_check_indirect
-    mov w14, #94    // pop rsi
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #76
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #137
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #247    // mov rdi, r14
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #186    // mov edx, expected_type_idx
-    bfi x8, x14, #0, #8
-    call wj_emit1
     mov w8, w9
-    call wj_emit4
+    mov w3, #2
+    call wj_emit_imm
+// pop rsi (elem_idx); mov rdi, r14; mov edx, type_idx; call wj_rt_check_indirect
     adrp x8, wj_rt_check_indirect
     add x8, x8, :lo12:wj_rt_check_indirect
     call wj_emit_call_abs
+    .pushsection .rodata
+    .balign 4
+    .word .La64_54_end - .La64_54
+.La64_54:
+      cbnz x8, .+8
+.La64_54_end:
+    .popsection
+    adrp x1, .La64_54
+    add x1, x1, :lo12:.La64_54
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
 // test rax, rax; jz trap = 48 85 C0 0F 84 <rel32>
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #133
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #192
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #15
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #132
-    bfi x8, x14, #0, #8
-    call wj_emit1
     ldr w8, [x19, #16]    // mov eax, [rbx + WC_LEN]
     call wj_add_trap_patch
-    mov w8, #0
+    movz w8, #0x1400, lsl #16    // mov eax, A64_B
     call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_55_end - .La64_55
+.La64_55:
+      adr x30, .+12
+      str x30, [x28, #-8]!
+      blr x8
+.La64_55_end:
+    .popsection
+    adrp x1, .La64_55
+    add x1, x1, :lo12:.La64_55
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
 // call rax = FF D0
-    mov w14, #255
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #208
-    bfi x8, x14, #0, #8
-    call wj_emit1
 
     cbz w5, wj_compile_func.ci_chk_trap
     mov w8, w5
     lsl w8, w8, #3
     call wj_emit_add_rsp
 wj_compile_func.ci_chk_trap:
-    movz w8, #0xd285
-    movk w8, #0x850f, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_56_end - .La64_56
+.La64_56:
+      cbz w2, .+8
+.La64_56_end:
+    .popsection
+    adrp x1, .La64_56
+    add x1, x1, :lo12:.La64_56
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr w8, [x19, #16]    // mov eax, [rbx + WC_LEN]
     call wj_add_trap_patch
-    mov w8, #0
+    movz w8, #0x1400, lsl #16    // mov eax, A64_B
     call wj_emit4
 
     cbz w10, wj_compile_func.ci_sp
-    mov w14, #80
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_57_end - .La64_57
+.La64_57:
+      str x8, [x28, #-8]!
+.La64_57_end:
+    .popsection
+    adrp x1, .La64_57
+    add x1, x1, :lo12:.La64_57
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
 wj_compile_func.ci_sp:
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
@@ -4129,9 +4328,16 @@ wj_compile_func.ci_sp:
 
 // ---- drop / select / typed select ----
 wj_compile_func.op_drop:
-    adrp x1, wj_drop
-    add x1, x1, :lo12:wj_drop
-    mov w3, #4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_58_end - .La64_58
+.La64_58:
+      add x28, x28, #8
+.La64_58_end:
+    .popsection
+    adrp x1, .La64_58
+    add x1, x1, :lo12:.La64_58
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
@@ -4145,9 +4351,19 @@ wj_compile_func.op_select_t:
     cbz x2, wj_compile_func.fail
     add x21, x2, x8
 wj_compile_func.op_select:
-    adrp x1, wj_select
-    add x1, x1, :lo12:wj_select
-    mov w3, #10
+    .pushsection .rodata
+    .balign 4
+    .word .La64_59_end - .La64_59
+.La64_59:
+      ldr x8, [x28], #8
+      ldr x2, [x28], #8
+      cbnz w8, .+8
+      str x2, [x28]
+.La64_59_end:
+    .popsection
+    adrp x1, .La64_59
+    add x1, x1, :lo12:.La64_59
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // sub dword [rbx + WC_SP_DEPTH], 2
     sub w14, w14, #2
@@ -4209,21 +4425,21 @@ wj_compile_func.op_global_get:
     lsl w8, w8, #4
     add w8, w8, #139264    // add eax, WI_GLOBALS
     add w8, w8, #256
-    str x8, [x28, #-8]!
-    mov w14, #73
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #139
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #134
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    ldr x8, [x28], #8
-    call wj_emit4
-    mov w14, #80
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    call wj_emit_global_base
+    movz w3, #0x208    // ldr x8, [x16, #0]
+    movk w3, #0xf940, lsl #16
+    call wj_emit_ldst
+    .pushsection .rodata
+    .balign 4
+    .word .La64_60_end - .La64_60
+.La64_60:
+      str x8, [x28, #-8]!
+.La64_60_end:
+    .popsection
+    adrp x1, .La64_60
+    add x1, x1, :lo12:.La64_60
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr w14, [x19, #24]    // inc dword [rbx + WC_SP_DEPTH]
     add w14, w14, #1
     str w14, [x19, #24]
@@ -4241,21 +4457,23 @@ wj_compile_func.op_global_set:
     lsl w8, w8, #4
     add w8, w8, #139264    // add eax, WI_GLOBALS
     add w8, w8, #256
+    call wj_emit_global_base
     str x8, [x28, #-8]!
-    mov w14, #88
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #73
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #137
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #134
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_61_end - .La64_61
+.La64_61:
+      ldr x8, [x28], #8
+.La64_61_end:
+    .popsection
+    adrp x1, .La64_61
+    add x1, x1, :lo12:.La64_61
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr x8, [x28], #8
-    call wj_emit4
+    movz w3, #0x208    // str x8, [x16, #0]
+    movk w3, #0xf900, lsl #16
+    call wj_emit_ldst
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
@@ -4282,232 +4500,295 @@ wj_compile_func.pm_err:
 wj_compile_func.op_i32_load:
     call wj_compile_func.parse_memarg
     str x8, [x28, #-8]!
-    mov w14, #139
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #4
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #36
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_62_end - .La64_62
+.La64_62:
+      ldr w8, [x28]
+.La64_62_end:
+    .popsection
+    adrp x1, .La64_62
+    add x1, x1, :lo12:.La64_62
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr x8, [x28], #8
     mov w3, #4
     call wj_emit_mem_bounds
-    movz w8, #0x8b41
-    movk w8, #0x404, lsl #16
-    call wj_emit4
-    movz w8, #0x8948
-    movk w8, #0x2404, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_63_end - .La64_63
+.La64_63:
+      ldr w8, [x21, x8]
+      str x8, [x28]
+.La64_63_end:
+    .popsection
+    adrp x1, .La64_63
+    add x1, x1, :lo12:.La64_63
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     b wj_compile_func.bc_loop
 
 wj_compile_func.op_i64_load:
     call wj_compile_func.parse_memarg
     str x8, [x28, #-8]!
-    mov w14, #139
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #4
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #36
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_64_end - .La64_64
+.La64_64:
+      ldr w8, [x28]
+.La64_64_end:
+    .popsection
+    adrp x1, .La64_64
+    add x1, x1, :lo12:.La64_64
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr x8, [x28], #8
     mov w3, #8
     call wj_emit_mem_bounds
-    movz w8, #0x8b49
-    movk w8, #0x404, lsl #16
-    call wj_emit4
-    movz w8, #0x8948
-    movk w8, #0x2404, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_65_end - .La64_65
+.La64_65:
+      ldr x8, [x21, x8]
+      str x8, [x28]
+.La64_65_end:
+    .popsection
+    adrp x1, .La64_65
+    add x1, x1, :lo12:.La64_65
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     b wj_compile_func.bc_loop
 
 wj_compile_func.op_i32_load8_u:
     call wj_compile_func.parse_memarg
     str x8, [x28, #-8]!
-    mov w14, #139
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #4
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #36
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_66_end - .La64_66
+.La64_66:
+      ldr w8, [x28]
+.La64_66_end:
+    .popsection
+    adrp x1, .La64_66
+    add x1, x1, :lo12:.La64_66
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr x8, [x28], #8
     mov w3, #1
     call wj_emit_mem_bounds
-    movz w8, #0xf41
-    movk w8, #0x4b6, lsl #16
-    call wj_emit4
-    mov w14, #4
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    movz w8, #0x8948
-    movk w8, #0x2404, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_67_end - .La64_67
+.La64_67:
+      ldrb w8, [x21, x8]
+      str x8, [x28]
+.La64_67_end:
+    .popsection
+    adrp x1, .La64_67
+    add x1, x1, :lo12:.La64_67
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     b wj_compile_func.bc_loop
 
 wj_compile_func.op_i32_load8_s:
     call wj_compile_func.parse_memarg
     str x8, [x28, #-8]!
-    mov w14, #139
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #4
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #36
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_68_end - .La64_68
+.La64_68:
+      ldr w8, [x28]
+.La64_68_end:
+    .popsection
+    adrp x1, .La64_68
+    add x1, x1, :lo12:.La64_68
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr x8, [x28], #8
     mov w3, #1
     call wj_emit_mem_bounds
-    movz w8, #0xf41
-    movk w8, #0x4be, lsl #16
-    call wj_emit4
-    mov w14, #4
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    movz w8, #0x8948
-    movk w8, #0x2404, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_69_end - .La64_69
+.La64_69:
+      ldrsb w8, [x21, x8]
+      str x8, [x28]
+.La64_69_end:
+    .popsection
+    adrp x1, .La64_69
+    add x1, x1, :lo12:.La64_69
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     b wj_compile_func.bc_loop
 
 wj_compile_func.op_i32_load16_u:
     call wj_compile_func.parse_memarg
     str x8, [x28, #-8]!
-    mov w14, #139
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #4
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #36
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_70_end - .La64_70
+.La64_70:
+      ldr w8, [x28]
+.La64_70_end:
+    .popsection
+    adrp x1, .La64_70
+    add x1, x1, :lo12:.La64_70
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr x8, [x28], #8
     mov w3, #2
     call wj_emit_mem_bounds
-    movz w8, #0xf41
-    movk w8, #0x4b7, lsl #16
-    call wj_emit4
-    mov w14, #4
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    movz w8, #0x8948
-    movk w8, #0x2404, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_71_end - .La64_71
+.La64_71:
+      ldrh w8, [x21, x8]
+      str x8, [x28]
+.La64_71_end:
+    .popsection
+    adrp x1, .La64_71
+    add x1, x1, :lo12:.La64_71
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     b wj_compile_func.bc_loop
 
 wj_compile_func.op_i32_load16_s:
     call wj_compile_func.parse_memarg
     str x8, [x28, #-8]!
-    mov w14, #139
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #4
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #36
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_72_end - .La64_72
+.La64_72:
+      ldr w8, [x28]
+.La64_72_end:
+    .popsection
+    adrp x1, .La64_72
+    add x1, x1, :lo12:.La64_72
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr x8, [x28], #8
     mov w3, #2
     call wj_emit_mem_bounds
-    movz w8, #0xf41
-    movk w8, #0x4bf, lsl #16
-    call wj_emit4
-    mov w14, #4
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    movz w8, #0x8948
-    movk w8, #0x2404, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_73_end - .La64_73
+.La64_73:
+      ldrsh w8, [x21, x8]
+      str x8, [x28]
+.La64_73_end:
+    .popsection
+    adrp x1, .La64_73
+    add x1, x1, :lo12:.La64_73
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     b wj_compile_func.bc_loop
 
 wj_compile_func.op_i64_load8_s:
     call wj_compile_func.parse_memarg
     str x8, [x28, #-8]!
-    mov w14, #139
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #4
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #36
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_74_end - .La64_74
+.La64_74:
+      ldr w8, [x28]
+.La64_74_end:
+    .popsection
+    adrp x1, .La64_74
+    add x1, x1, :lo12:.La64_74
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr x8, [x28], #8
     mov w3, #1
     call wj_emit_mem_bounds
-    movz w8, #0xf49
-    movk w8, #0x4be, lsl #16
-    call wj_emit4
-    mov w14, #4
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    movz w8, #0x8948
-    movk w8, #0x2404, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_75_end - .La64_75
+.La64_75:
+      ldrsb x8, [x21, x8]
+      str x8, [x28]
+.La64_75_end:
+    .popsection
+    adrp x1, .La64_75
+    add x1, x1, :lo12:.La64_75
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     b wj_compile_func.bc_loop
 
 wj_compile_func.op_i64_load16_s:
     call wj_compile_func.parse_memarg
     str x8, [x28, #-8]!
-    mov w14, #139
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #4
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #36
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_76_end - .La64_76
+.La64_76:
+      ldr w8, [x28]
+.La64_76_end:
+    .popsection
+    adrp x1, .La64_76
+    add x1, x1, :lo12:.La64_76
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr x8, [x28], #8
     mov w3, #2
     call wj_emit_mem_bounds
-    movz w8, #0xf49
-    movk w8, #0x4bf, lsl #16
-    call wj_emit4
-    mov w14, #4
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    movz w8, #0x8948
-    movk w8, #0x2404, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_77_end - .La64_77
+.La64_77:
+      ldrsh x8, [x21, x8]
+      str x8, [x28]
+.La64_77_end:
+    .popsection
+    adrp x1, .La64_77
+    add x1, x1, :lo12:.La64_77
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     b wj_compile_func.bc_loop
 
 wj_compile_func.op_i64_load32_s:
     call wj_compile_func.parse_memarg
     str x8, [x28, #-8]!
-    mov w14, #139
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #4
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #36
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_78_end - .La64_78
+.La64_78:
+      ldr w8, [x28]
+.La64_78_end:
+    .popsection
+    adrp x1, .La64_78
+    add x1, x1, :lo12:.La64_78
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr x8, [x28], #8
     mov w3, #4
     call wj_emit_mem_bounds
-    movz w8, #0x6349
-    movk w8, #0x404, lsl #16
-    call wj_emit4
-    movz w8, #0x8948
-    movk w8, #0x2404, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_79_end - .La64_79
+.La64_79:
+      ldrsw x8, [x21, x8]
+      str x8, [x28]
+.La64_79_end:
+    .popsection
+    adrp x1, .La64_79
+    add x1, x1, :lo12:.La64_79
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     b wj_compile_func.bc_loop
 
 wj_compile_func.emit_store_head:
-    movz w8, #0x585a
-    movk w8, #0xc089, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_80_end - .La64_80
+.La64_80:
+      ldp x2, x8, [x28], #16
+      mov w8, w8
+.La64_80_end:
+    .popsection
+    adrp x1, .La64_80
+    add x1, x1, :lo12:.La64_80
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr w14, [x19, #24]    // sub dword [rbx + WC_SP_DEPTH], 2
     sub w14, w14, #2
     str w14, [x19, #24]
@@ -4520,9 +4801,17 @@ wj_compile_func.op_i32_store:
     ldr x8, [x28], #8
     mov w3, #4
     call wj_emit_mem_bounds
-    movz w8, #0x8941
-    movk w8, #0x414, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_81_end - .La64_81
+.La64_81:
+      str w2, [x21, x8]
+.La64_81_end:
+    .popsection
+    adrp x1, .La64_81
+    add x1, x1, :lo12:.La64_81
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     b wj_compile_func.bc_loop
 
 wj_compile_func.op_i64_store:
@@ -4532,9 +4821,17 @@ wj_compile_func.op_i64_store:
     ldr x8, [x28], #8
     mov w3, #8
     call wj_emit_mem_bounds
-    movz w8, #0x8949
-    movk w8, #0x414, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_82_end - .La64_82
+.La64_82:
+      str x2, [x21, x8]
+.La64_82_end:
+    .popsection
+    adrp x1, .La64_82
+    add x1, x1, :lo12:.La64_82
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     b wj_compile_func.bc_loop
 
 wj_compile_func.op_i32_store8:
@@ -4544,9 +4841,17 @@ wj_compile_func.op_i32_store8:
     ldr x8, [x28], #8
     mov w3, #1
     call wj_emit_mem_bounds
-    movz w8, #0x8841
-    movk w8, #0x414, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_83_end - .La64_83
+.La64_83:
+      strb w2, [x21, x8]
+.La64_83_end:
+    .popsection
+    adrp x1, .La64_83
+    add x1, x1, :lo12:.La64_83
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     b wj_compile_func.bc_loop
 
 wj_compile_func.op_i32_store16:
@@ -4556,24 +4861,35 @@ wj_compile_func.op_i32_store16:
     ldr x8, [x28], #8
     mov w3, #2
     call wj_emit_mem_bounds
-    mov w14, #102
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    movz w8, #0x8941
-    movk w8, #0x414, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_84_end - .La64_84
+.La64_84:
+      strh w2, [x21, x8]
+.La64_84_end:
+    .popsection
+    adrp x1, .La64_84
+    add x1, x1, :lo12:.La64_84
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     b wj_compile_func.bc_loop
 
 wj_compile_func.op_mem_size:
     cmp x21, x22
     b.hs wj_compile_func.fail
     add x21, x21, #1
-    movz w8, #0x8b41    // mov eax, [r14 + WI_MEM_PAGES]
-    movk w8, #0x3046, lsl #16
-    call wj_emit4
-    mov w14, #80
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_85_end - .La64_85
+.La64_85:
+      ldr w8, [x23, #48]
+      str x8, [x28, #-8]!
+.La64_85_end:
+    .popsection
+    adrp x1, .La64_85
+    add x1, x1, :lo12:.La64_85
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr w14, [x19, #24]    // inc dword [rbx + WC_SP_DEPTH]
     add w14, w14, #1
     str w14, [x19, #24]
@@ -4583,31 +4899,33 @@ wj_compile_func.op_mem_grow:
     cmp x21, x22
     b.hs wj_compile_func.fail
     add x21, x21, #1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_86_end - .La64_86
+.La64_86:
+      ldr w1, [x28]
+      mov x0, x23
+.La64_86_end:
+    .popsection
+    adrp x1, .La64_86
+    add x1, x1, :lo12:.La64_86
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
 // mov esi, [rsp]; mov rdi, r14; call wj_rt_mem_grow; mov [rsp], rax
-    mov w14, #139
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #52
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #36
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #76
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #137
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #247
-    bfi x8, x14, #0, #8
-    call wj_emit1
     adrp x8, wj_rt_mem_grow
     add x8, x8, :lo12:wj_rt_mem_grow
     call wj_emit_call_abs
-    movz w8, #0x8948
-    movk w8, #0x2404, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_87_end - .La64_87
+.La64_87:
+      str x8, [x28]
+.La64_87_end:
+    .popsection
+    adrp x1, .La64_87
+    add x1, x1, :lo12:.La64_87
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     b wj_compile_func.bc_loop
 
 // ---- 0xFC Prefix (Saturating Truncations 0..7 + Bulk Memory 8..11) ----
@@ -4696,35 +5014,38 @@ wj_compile_func.fc_mem_copy:
     cmp x3, x22
     b.hi wj_compile_func.fail
     add x21, x21, #2
+    .pushsection .rodata
+    .balign 4
+    .word .La64_88_end - .La64_88
+.La64_88:
+      ldp x3, x2, [x28], #16
+      ldr x1, [x28], #8
+      mov x0, x23
+.La64_88_end:
+    .popsection
+    adrp x1, .La64_88
+    add x1, x1, :lo12:.La64_88
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
 // pop rcx (n); pop rdx (src); pop rsi (dst); mov rdi, r14; call wj_rt_mem_copy
-    mov w14, #89
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #90
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #94
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #76
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #137
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #247
-    bfi x8, x14, #0, #8
-    call wj_emit1
     adrp x8, wj_rt_mem_copy
     add x8, x8, :lo12:wj_rt_mem_copy
     call wj_emit_call_abs
+    .pushsection .rodata
+    .balign 4
+    .word .La64_89_end - .La64_89
+.La64_89:
+      cbz w8, .+8
+.La64_89_end:
+    .popsection
+    adrp x1, .La64_89
+    add x1, x1, :lo12:.La64_89
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
 // test eax, eax; jnz trap = 85 C0 0F 85 <rel32>
-    movz w8, #0xc085
-    movk w8, #0x850f, lsl #16
-    call wj_emit4
     ldr w8, [x19, #16]    // mov eax, [rbx + WC_LEN]
     call wj_add_trap_patch
-    mov w8, #0
+    movz w8, #0x1400, lsl #16    // mov eax, A64_B
     call wj_emit4
     ldr w14, [x19, #24]    // sub dword [rbx + WC_SP_DEPTH], 3
     sub w14, w14, #3
@@ -4735,34 +5056,37 @@ wj_compile_func.fc_mem_fill:
     cmp x21, x22
     b.hs wj_compile_func.fail
     add x21, x21, #1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_90_end - .La64_90
+.La64_90:
+      ldp x3, x2, [x28], #16
+      ldr x1, [x28], #8
+      mov x0, x23
+.La64_90_end:
+    .popsection
+    adrp x1, .La64_90
+    add x1, x1, :lo12:.La64_90
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
 // pop rcx (n); pop rdx (val); pop rsi (dst); mov rdi, r14; call wj_rt_mem_fill
-    mov w14, #89
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #90
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #94
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #76
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #137
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #247
-    bfi x8, x14, #0, #8
-    call wj_emit1
     adrp x8, wj_rt_mem_fill
     add x8, x8, :lo12:wj_rt_mem_fill
     call wj_emit_call_abs
-    movz w8, #0xc085
-    movk w8, #0x850f, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_91_end - .La64_91
+.La64_91:
+      cbz w8, .+8
+.La64_91_end:
+    .popsection
+    adrp x1, .La64_91
+    add x1, x1, :lo12:.La64_91
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr w8, [x19, #16]    // mov eax, [rbx + WC_LEN]
     call wj_add_trap_patch
-    mov w8, #0
+    movz w8, #0x1400, lsl #16    // mov eax, A64_B
     call wj_emit4
     ldr w14, [x19, #24]    // sub dword [rbx + WC_SP_DEPTH], 3
     sub w14, w14, #3
@@ -4780,42 +5104,40 @@ wj_compile_func.fc_mem_init:
     call wj_read_u32    // mem_idx
     cbz x2, wj_compile_func.fail
     mov x21, x2
-// pop r8 (n); pop rcx (src); pop rdx (dst); mov rdi, r14; mov esi, data_idx; call wj_rt_mem_init
-    mov w14, #65
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #88    // pop r8
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #89    // pop rcx
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #90    // pop rdx
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #76
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #137
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #247    // mov rdi, r14
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #190    // mov esi, data_idx
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_92_end - .La64_92
+.La64_92:
+      ldp x4, x3, [x28], #16
+      ldr x2, [x28], #8
+      mov x0, x23
+.La64_92_end:
+    .popsection
+    adrp x1, .La64_92
+    add x1, x1, :lo12:.La64_92
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     mov w8, w9
-    call wj_emit4
+    mov w3, #1
+    call wj_emit_imm
+// pop r8 (n); pop rcx (src); pop rdx (dst); mov rdi, r14; mov esi, data_idx; call wj_rt_mem_init
     adrp x8, wj_rt_mem_init
     add x8, x8, :lo12:wj_rt_mem_init
     call wj_emit_call_abs
-    movz w8, #0xc085
-    movk w8, #0x850f, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_93_end - .La64_93
+.La64_93:
+      cbz w8, .+8
+.La64_93_end:
+    .popsection
+    adrp x1, .La64_93
+    add x1, x1, :lo12:.La64_93
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr w8, [x19, #16]    // mov eax, [rbx + WC_LEN]
     call wj_add_trap_patch
-    mov w8, #0
+    movz w8, #0x1400, lsl #16    // mov eax, A64_B
     call wj_emit4
     ldr w14, [x19, #24]    // sub dword [rbx + WC_SP_DEPTH], 3
     sub w14, w14, #3
@@ -4829,29 +5151,37 @@ wj_compile_func.fc_data_drop:
     cbz x2, wj_compile_func.fail
     mov x21, x2
     mov w9, w8
-    mov w14, #76
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #137
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #247
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #190
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_94_end - .La64_94
+.La64_94:
+      mov x0, x23
+.La64_94_end:
+    .popsection
+    adrp x1, .La64_94
+    add x1, x1, :lo12:.La64_94
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     mov w8, w9
-    call wj_emit4
+    mov w3, #1
+    call wj_emit_imm
     adrp x8, wj_rt_data_drop
     add x8, x8, :lo12:wj_rt_data_drop
     call wj_emit_call_abs
-    movz w8, #0xc085
-    movk w8, #0x850f, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_95_end - .La64_95
+.La64_95:
+      cbz w8, .+8
+.La64_95_end:
+    .popsection
+    adrp x1, .La64_95
+    add x1, x1, :lo12:.La64_95
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr w8, [x19, #16]    // mov eax, [rbx + WC_LEN]
     call wj_add_trap_patch
-    mov w8, #0
+    movz w8, #0x1400, lsl #16    // mov eax, A64_B
     call wj_emit4
     b wj_compile_func.bc_loop
 
@@ -4863,25 +5193,36 @@ wj_compile_func.op_i32_const:
     cbz x2, wj_compile_func.fail
     mov x21, x2
     cbz w8, wj_compile_func.c_zero
-    str x8, [x28, #-8]!
-    mov w14, #184
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    ldr x8, [x28], #8
-    call wj_emit4
-    mov w14, #80
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    mov w8, w8
+    mov w3, #8
+    call wj_emit_imm
+    .pushsection .rodata
+    .balign 4
+    .word .La64_96_end - .La64_96
+.La64_96:
+      str x8, [x28, #-8]!
+.La64_96_end:
+    .popsection
+    adrp x1, .La64_96
+    add x1, x1, :lo12:.La64_96
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr w14, [x19, #24]    // inc dword [rbx + WC_SP_DEPTH]
     add w14, w14, #1
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 wj_compile_func.c_zero:
-    mov w14, #106
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w8, #0
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_97_end - .La64_97
+.La64_97:
+      str xzr, [x28, #-8]!
+.La64_97_end:
+    .popsection
+    adrp x1, .La64_97
+    add x1, x1, :lo12:.La64_97
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr w14, [x19, #24]    // inc dword [rbx + WC_SP_DEPTH]
     add w14, w14, #1
     str w14, [x19, #24]
@@ -4893,18 +5234,19 @@ wj_compile_func.op_i64_const:
     call wj_read_i64
     cbz x2, wj_compile_func.fail
     mov x21, x2
-    str x8, [x28, #-8]!
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #184
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    ldr x8, [x28], #8
-    call wj_emit8
-    mov w14, #80
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    mov w3, #8
+    call wj_emit_imm
+    .pushsection .rodata
+    .balign 4
+    .word .La64_98_end - .La64_98
+.La64_98:
+      str x8, [x28, #-8]!
+.La64_98_end:
+    .popsection
+    adrp x1, .La64_98
+    add x1, x1, :lo12:.La64_98
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr w14, [x19, #24]    // inc dword [rbx + WC_SP_DEPTH]
     add w14, w14, #1
     str w14, [x19, #24]
@@ -4916,15 +5258,20 @@ wj_compile_func.op_f32_const:
     b.hi wj_compile_func.fail
     ldr w8, [x21]
     mov x21, x3
-    str x8, [x28, #-8]!
-    mov w14, #184
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    ldr x8, [x28], #8
-    call wj_emit4
-    mov w14, #80
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    mov w8, w8
+    mov w3, #8
+    call wj_emit_imm
+    .pushsection .rodata
+    .balign 4
+    .word .La64_99_end - .La64_99
+.La64_99:
+      str x8, [x28, #-8]!
+.La64_99_end:
+    .popsection
+    adrp x1, .La64_99
+    add x1, x1, :lo12:.La64_99
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr w14, [x19, #24]    // inc dword [rbx + WC_SP_DEPTH]
     add w14, w14, #1
     str w14, [x19, #24]
@@ -4936,18 +5283,19 @@ wj_compile_func.op_f64_const:
     b.hi wj_compile_func.fail
     ldr x8, [x21]
     mov x21, x3
-    str x8, [x28, #-8]!
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #184
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    ldr x8, [x28], #8
-    call wj_emit8
-    mov w14, #80
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    mov w3, #8
+    call wj_emit_imm
+    .pushsection .rodata
+    .balign 4
+    .word .La64_100_end - .La64_100
+.La64_100:
+      str x8, [x28, #-8]!
+.La64_100_end:
+    .popsection
+    adrp x1, .La64_100
+    add x1, x1, :lo12:.La64_100
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr w14, [x19, #24]    // inc dword [rbx + WC_SP_DEPTH]
     add w14, w14, #1
     str w14, [x19, #24]
@@ -4955,9 +5303,19 @@ wj_compile_func.op_f64_const:
 
 // ---- Comparisons ----
 wj_compile_func.op_i32_eqz:
-    adrp x1, wj_i32_eqz
-    add x1, x1, :lo12:wj_i32_eqz
-    mov w3, #13
+    .pushsection .rodata
+    .balign 4
+    .word .La64_101_end - .La64_101
+.La64_101:
+      ldr w8, [x28]
+      cmp w8, #0
+      cset x8, eq
+      str x8, [x28]
+.La64_101_end:
+    .popsection
+    adrp x1, .La64_101
+    add x1, x1, :lo12:.La64_101
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     b wj_compile_func.bc_loop
 
@@ -4974,9 +5332,19 @@ wj_compile_func.op_i32_cmp_range:
     b wj_compile_func.bc_loop
 
 wj_compile_func.op_i64_eqz:
-    adrp x1, wj_i64_eqz
-    add x1, x1, :lo12:wj_i64_eqz
-    mov w3, #14
+    .pushsection .rodata
+    .balign 4
+    .word .La64_102_end - .La64_102
+.La64_102:
+      ldr x8, [x28]
+      cmp x8, #0
+      cset x8, eq
+      str x8, [x28]
+.La64_102_end:
+    .popsection
+    adrp x1, .La64_102
+    add x1, x1, :lo12:.La64_102
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     b wj_compile_func.bc_loop
 
@@ -4997,54 +5365,120 @@ wj_compile_func.setcc_tbl:
 .balign 4
 
 wj_compile_func.op_f32_eq:
-    adrp x1, wj_f32_eq
-    add x1, x1, :lo12:wj_f32_eq
-    mov w3, #29
+    .pushsection .rodata
+    .balign 4
+    .word .La64_103_end - .La64_103
+.La64_103:
+      ldr s1, [x28], #8
+      ldr s0, [x28]
+      fcmp s0, s1
+      cset x8, eq
+      str x8, [x28]
+.La64_103_end:
+    .popsection
+    adrp x1, .La64_103
+    add x1, x1, :lo12:.La64_103
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 wj_compile_func.op_f32_ne:
-    adrp x1, wj_f32_ne
-    add x1, x1, :lo12:wj_f32_ne
-    mov w3, #29
+    .pushsection .rodata
+    .balign 4
+    .word .La64_104_end - .La64_104
+.La64_104:
+      ldr s1, [x28], #8
+      ldr s0, [x28]
+      fcmp s0, s1
+      cset x8, ne
+      str x8, [x28]
+.La64_104_end:
+    .popsection
+    adrp x1, .La64_104
+    add x1, x1, :lo12:.La64_104
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 wj_compile_func.op_f32_lt:
-    adrp x1, wj_f32_lt
-    add x1, x1, :lo12:wj_f32_lt
-    mov w3, #24
+    .pushsection .rodata
+    .balign 4
+    .word .La64_105_end - .La64_105
+.La64_105:
+      ldr s1, [x28], #8
+      ldr s0, [x28]
+      fcmp s0, s1
+      cset x8, mi
+      str x8, [x28]
+.La64_105_end:
+    .popsection
+    adrp x1, .La64_105
+    add x1, x1, :lo12:.La64_105
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 wj_compile_func.op_f32_gt:
-    adrp x1, wj_f32_gt
-    add x1, x1, :lo12:wj_f32_gt
-    mov w3, #24
+    .pushsection .rodata
+    .balign 4
+    .word .La64_106_end - .La64_106
+.La64_106:
+      ldr s1, [x28], #8
+      ldr s0, [x28]
+      fcmp s0, s1
+      cset x8, gt
+      str x8, [x28]
+.La64_106_end:
+    .popsection
+    adrp x1, .La64_106
+    add x1, x1, :lo12:.La64_106
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 wj_compile_func.op_f32_le:
-    adrp x1, wj_f32_le
-    add x1, x1, :lo12:wj_f32_le
-    mov w3, #24
+    .pushsection .rodata
+    .balign 4
+    .word .La64_107_end - .La64_107
+.La64_107:
+      ldr s1, [x28], #8
+      ldr s0, [x28]
+      fcmp s0, s1
+      cset x8, ls
+      str x8, [x28]
+.La64_107_end:
+    .popsection
+    adrp x1, .La64_107
+    add x1, x1, :lo12:.La64_107
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 wj_compile_func.op_f32_ge:
-    adrp x1, wj_f32_ge
-    add x1, x1, :lo12:wj_f32_ge
-    mov w3, #24
+    .pushsection .rodata
+    .balign 4
+    .word .La64_108_end - .La64_108
+.La64_108:
+      ldr s1, [x28], #8
+      ldr s0, [x28]
+      fcmp s0, s1
+      cset x8, ge
+      str x8, [x28]
+.La64_108_end:
+    .popsection
+    adrp x1, .La64_108
+    add x1, x1, :lo12:.La64_108
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
@@ -5052,54 +5486,120 @@ wj_compile_func.op_f32_ge:
     b wj_compile_func.bc_loop
 
 wj_compile_func.op_f64_eq:
-    adrp x1, wj_f64_eq
-    add x1, x1, :lo12:wj_f64_eq
-    mov w3, #30
+    .pushsection .rodata
+    .balign 4
+    .word .La64_109_end - .La64_109
+.La64_109:
+      ldr d1, [x28], #8
+      ldr d0, [x28]
+      fcmp d0, d1
+      cset x8, eq
+      str x8, [x28]
+.La64_109_end:
+    .popsection
+    adrp x1, .La64_109
+    add x1, x1, :lo12:.La64_109
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 wj_compile_func.op_f64_ne:
-    adrp x1, wj_f64_ne
-    add x1, x1, :lo12:wj_f64_ne
-    mov w3, #30
+    .pushsection .rodata
+    .balign 4
+    .word .La64_110_end - .La64_110
+.La64_110:
+      ldr d1, [x28], #8
+      ldr d0, [x28]
+      fcmp d0, d1
+      cset x8, ne
+      str x8, [x28]
+.La64_110_end:
+    .popsection
+    adrp x1, .La64_110
+    add x1, x1, :lo12:.La64_110
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 wj_compile_func.op_f64_lt:
-    adrp x1, wj_f64_lt
-    add x1, x1, :lo12:wj_f64_lt
-    mov w3, #25
+    .pushsection .rodata
+    .balign 4
+    .word .La64_111_end - .La64_111
+.La64_111:
+      ldr d1, [x28], #8
+      ldr d0, [x28]
+      fcmp d0, d1
+      cset x8, mi
+      str x8, [x28]
+.La64_111_end:
+    .popsection
+    adrp x1, .La64_111
+    add x1, x1, :lo12:.La64_111
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 wj_compile_func.op_f64_gt:
-    adrp x1, wj_f64_gt
-    add x1, x1, :lo12:wj_f64_gt
-    mov w3, #25
+    .pushsection .rodata
+    .balign 4
+    .word .La64_112_end - .La64_112
+.La64_112:
+      ldr d1, [x28], #8
+      ldr d0, [x28]
+      fcmp d0, d1
+      cset x8, gt
+      str x8, [x28]
+.La64_112_end:
+    .popsection
+    adrp x1, .La64_112
+    add x1, x1, :lo12:.La64_112
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 wj_compile_func.op_f64_le:
-    adrp x1, wj_f64_le
-    add x1, x1, :lo12:wj_f64_le
-    mov w3, #25
+    .pushsection .rodata
+    .balign 4
+    .word .La64_113_end - .La64_113
+.La64_113:
+      ldr d1, [x28], #8
+      ldr d0, [x28]
+      fcmp d0, d1
+      cset x8, ls
+      str x8, [x28]
+.La64_113_end:
+    .popsection
+    adrp x1, .La64_113
+    add x1, x1, :lo12:.La64_113
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 wj_compile_func.op_f64_ge:
-    adrp x1, wj_f64_ge
-    add x1, x1, :lo12:wj_f64_ge
-    mov w3, #25
+    .pushsection .rodata
+    .balign 4
+    .word .La64_114_end - .La64_114
+.La64_114:
+      ldr d1, [x28], #8
+      ldr d0, [x28]
+      fcmp d0, d1
+      cset x8, ge
+      str x8, [x28]
+.La64_114_end:
+    .popsection
+    adrp x1, .La64_114
+    add x1, x1, :lo12:.La64_114
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
@@ -5124,99 +5624,210 @@ wj_compile_func.op_i32_popcnt:
     b wj_compile_func.bc_loop
 
 wj_compile_func.op_i32_add:
-    adrp x1, wj_i32_add
-    add x1, x1, :lo12:wj_i32_add
-    mov w3, #10
+    .pushsection .rodata
+    .balign 4
+    .word .La64_115_end - .La64_115
+.La64_115:
+      ldr x3, [x28], #8
+      ldr w8, [x28]
+      add w8, w8, w3
+      str x8, [x28]
+.La64_115_end:
+    .popsection
+    adrp x1, .La64_115
+    add x1, x1, :lo12:.La64_115
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 wj_compile_func.op_i32_sub:
-    adrp x1, wj_i32_sub
-    add x1, x1, :lo12:wj_i32_sub
-    mov w3, #10
+    .pushsection .rodata
+    .balign 4
+    .word .La64_116_end - .La64_116
+.La64_116:
+      ldr x3, [x28], #8
+      ldr w8, [x28]
+      sub w8, w8, w3
+      str x8, [x28]
+.La64_116_end:
+    .popsection
+    adrp x1, .La64_116
+    add x1, x1, :lo12:.La64_116
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 wj_compile_func.op_i32_mul:
-    adrp x1, wj_i32_mul
-    add x1, x1, :lo12:wj_i32_mul
-    mov w3, #11
+    .pushsection .rodata
+    .balign 4
+    .word .La64_117_end - .La64_117
+.La64_117:
+      ldr x3, [x28], #8
+      ldr w8, [x28]
+      mul w8, w8, w3
+      str x8, [x28]
+.La64_117_end:
+    .popsection
+    adrp x1, .La64_117
+    add x1, x1, :lo12:.La64_117
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 wj_compile_func.op_i32_and:
-    adrp x1, wj_i32_and
-    add x1, x1, :lo12:wj_i32_and
-    mov w3, #10
+    .pushsection .rodata
+    .balign 4
+    .word .La64_118_end - .La64_118
+.La64_118:
+      ldr x3, [x28], #8
+      ldr w8, [x28]
+      and w8, w8, w3
+      str x8, [x28]
+.La64_118_end:
+    .popsection
+    adrp x1, .La64_118
+    add x1, x1, :lo12:.La64_118
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 wj_compile_func.op_i32_or:
-    adrp x1, wj_i32_or
-    add x1, x1, :lo12:wj_i32_or
-    mov w3, #10
+    .pushsection .rodata
+    .balign 4
+    .word .La64_119_end - .La64_119
+.La64_119:
+      ldr x3, [x28], #8
+      ldr w8, [x28]
+      orr w8, w8, w3
+      str x8, [x28]
+.La64_119_end:
+    .popsection
+    adrp x1, .La64_119
+    add x1, x1, :lo12:.La64_119
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 wj_compile_func.op_i32_xor:
-    adrp x1, wj_i32_xor
-    add x1, x1, :lo12:wj_i32_xor
-    mov w3, #10
+    .pushsection .rodata
+    .balign 4
+    .word .La64_120_end - .La64_120
+.La64_120:
+      ldr x3, [x28], #8
+      ldr w8, [x28]
+      eor w8, w8, w3
+      str x8, [x28]
+.La64_120_end:
+    .popsection
+    adrp x1, .La64_120
+    add x1, x1, :lo12:.La64_120
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 wj_compile_func.op_i32_shl:
-    adrp x1, wj_i32_shl
-    add x1, x1, :lo12:wj_i32_shl
-    mov w3, #10
+    .pushsection .rodata
+    .balign 4
+    .word .La64_121_end - .La64_121
+.La64_121:
+      ldr x3, [x28], #8
+      ldr w8, [x28]
+      lsl w8, w8, w3
+      str x8, [x28]
+.La64_121_end:
+    .popsection
+    adrp x1, .La64_121
+    add x1, x1, :lo12:.La64_121
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 wj_compile_func.op_i32_shr_s:
-    adrp x1, wj_i32_shr_s
-    add x1, x1, :lo12:wj_i32_shr_s
-    mov w3, #10
+    .pushsection .rodata
+    .balign 4
+    .word .La64_122_end - .La64_122
+.La64_122:
+      ldr x3, [x28], #8
+      ldr w8, [x28]
+      asr w8, w8, w3
+      str x8, [x28]
+.La64_122_end:
+    .popsection
+    adrp x1, .La64_122
+    add x1, x1, :lo12:.La64_122
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 wj_compile_func.op_i32_shr_u:
-    adrp x1, wj_i32_shr_u
-    add x1, x1, :lo12:wj_i32_shr_u
-    mov w3, #10
+    .pushsection .rodata
+    .balign 4
+    .word .La64_123_end - .La64_123
+.La64_123:
+      ldr x3, [x28], #8
+      ldr w8, [x28]
+      lsr w8, w8, w3
+      str x8, [x28]
+.La64_123_end:
+    .popsection
+    adrp x1, .La64_123
+    add x1, x1, :lo12:.La64_123
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 wj_compile_func.op_i32_rotl:
-    adrp x1, wj_i32_rotl
-    add x1, x1, :lo12:wj_i32_rotl
-    mov w3, #10
+    .pushsection .rodata
+    .balign 4
+    .word .La64_124_end - .La64_124
+.La64_124:
+      ldr x3, [x28], #8
+      ldr w8, [x28]
+      neg w3, w3
+      ror w8, w8, w3
+      str x8, [x28]
+.La64_124_end:
+    .popsection
+    adrp x1, .La64_124
+    add x1, x1, :lo12:.La64_124
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 wj_compile_func.op_i32_rotr:
-    adrp x1, wj_i32_rotr
-    add x1, x1, :lo12:wj_i32_rotr
-    mov w3, #10
+    .pushsection .rodata
+    .balign 4
+    .word .La64_125_end - .La64_125
+.La64_125:
+      ldr x3, [x28], #8
+      ldr w8, [x28]
+      ror w8, w8, w3
+      str x8, [x28]
+.La64_125_end:
+    .popsection
+    adrp x1, .La64_125
+    add x1, x1, :lo12:.La64_125
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
@@ -5224,147 +5835,160 @@ wj_compile_func.op_i32_rotr:
     b wj_compile_func.bc_loop
 
 wj_compile_func.op_i32_div_s:
-    movz w8, #0x8b59
-    movk w8, #0x2404, lsl #16
-    call wj_emit4
-    movz w8, #0xc985
-    movk w8, #0x840f, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_126_end - .La64_126
+.La64_126:
+      ldr x3, [x28], #8
+      ldr w8, [x28]
+      cbnz w3, .+8
+.La64_126_end:
+    .popsection
+    adrp x1, .La64_126
+    add x1, x1, :lo12:.La64_126
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr w8, [x19, #16]    // mov eax, [rbx + WC_LEN]
     call wj_add_trap_patch
-    mov w8, #0
+    movz w8, #0x1400, lsl #16    // mov eax, A64_B
     call wj_emit4
-    mov w14, #61
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w8, #0x80000000
-    call wj_emit4
-    movz w8, #0x975
-    movk w8, #0xf983, lsl #16
-    call wj_emit4
-    movz w8, #0xfff
-    movk w8, #0x84, lsl #16
-    call wj_emit1
-    mov w14, #15
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #132
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_127_end - .La64_127
+.La64_127:
+      mov w2, #0x80000000
+      cmp w8, w2
+      ccmn w3, #1, #0, eq
+      b.ne .+8
+.La64_127_end:
+    .popsection
+    adrp x1, .La64_127
+    add x1, x1, :lo12:.La64_127
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr w8, [x19, #16]    // mov eax, [rbx + WC_LEN]
     call wj_add_trap_patch
-    mov w8, #0
+    movz w8, #0x1400, lsl #16    // mov eax, A64_B
     call wj_emit4
-    movz w8, #0xf799
-    movk w8, #0x89f9, lsl #16
-    call wj_emit4
-    mov w14, #192
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    movz w8, #0x8948
-    movk w8, #0x2404, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_128_end - .La64_128
+.La64_128:
+      sdiv w8, w8, w3
+      str x8, [x28]
+.La64_128_end:
+    .popsection
+    adrp x1, .La64_128
+    add x1, x1, :lo12:.La64_128
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 
 wj_compile_func.op_i32_div_u:
-    movz w8, #0x8b59
-    movk w8, #0x2404, lsl #16
-    call wj_emit4
-    movz w8, #0xc985
-    movk w8, #0x840f, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_129_end - .La64_129
+.La64_129:
+      ldr x3, [x28], #8
+      ldr w8, [x28]
+      cbnz w3, .+8
+.La64_129_end:
+    .popsection
+    adrp x1, .La64_129
+    add x1, x1, :lo12:.La64_129
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr w8, [x19, #16]    // mov eax, [rbx + WC_LEN]
     call wj_add_trap_patch
-    mov w8, #0
+    movz w8, #0x1400, lsl #16    // mov eax, A64_B
     call wj_emit4
-    movz w8, #0xd231
-    movk w8, #0xf1f7, lsl #16
-    call wj_emit4
-    mov w14, #137
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #192
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    movz w8, #0x8948
-    movk w8, #0x2404, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_130_end - .La64_130
+.La64_130:
+      udiv w8, w8, w3
+      str x8, [x28]
+.La64_130_end:
+    .popsection
+    adrp x1, .La64_130
+    add x1, x1, :lo12:.La64_130
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 
 wj_compile_func.op_i32_rem_s:
-    movz w8, #0x8b59
-    movk w8, #0x2404, lsl #16
-    call wj_emit4
-    movz w8, #0xc985
-    movk w8, #0x840f, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_131_end - .La64_131
+.La64_131:
+      ldr x3, [x28], #8
+      ldr w8, [x28]
+      cbnz w3, .+8
+.La64_131_end:
+    .popsection
+    adrp x1, .La64_131
+    add x1, x1, :lo12:.La64_131
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr w8, [x19, #16]    // mov eax, [rbx + WC_LEN]
     call wj_add_trap_patch
-    mov w8, #0
+    movz w8, #0x1400, lsl #16    // mov eax, A64_B
     call wj_emit4
-    mov w14, #61
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w8, #0x80000000
-    call wj_emit4
-    movz w8, #0x975
-    movk w8, #0xf983, lsl #16
-    call wj_emit4
-    movz w8, #0x75ff
-    movk w8, #0x3104, lsl #16
-    call wj_emit4
-    movz w8, #0xebd2
-    movk w8, #0x5, lsl #16
-    call wj_emit1
-    mov w14, #235
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #5
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    movz w8, #0xf799
-    movk w8, #0x89f9, lsl #16
-    call wj_emit4
-    mov w14, #210
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    movz w8, #0x8948
-    movk w8, #0x2414, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_132_end - .La64_132
+.La64_132:
+      sdiv w2, w8, w3
+      msub w8, w2, w3, w8
+      str x8, [x28]
+.La64_132_end:
+    .popsection
+    adrp x1, .La64_132
+    add x1, x1, :lo12:.La64_132
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 
 wj_compile_func.op_i32_rem_u:
-    movz w8, #0x8b59
-    movk w8, #0x2404, lsl #16
-    call wj_emit4
-    movz w8, #0xc985
-    movk w8, #0x840f, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_133_end - .La64_133
+.La64_133:
+      ldr x3, [x28], #8
+      ldr w8, [x28]
+      cbnz w3, .+8
+.La64_133_end:
+    .popsection
+    adrp x1, .La64_133
+    add x1, x1, :lo12:.La64_133
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr w8, [x19, #16]    // mov eax, [rbx + WC_LEN]
     call wj_add_trap_patch
-    mov w8, #0
+    movz w8, #0x1400, lsl #16    // mov eax, A64_B
     call wj_emit4
-    movz w8, #0xd231
-    movk w8, #0xf1f7, lsl #16
-    call wj_emit4
-    mov w14, #137
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #210
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    movz w8, #0x8948
-    movk w8, #0x2414, lsl #16
-    call wj_emit4
+    .pushsection .rodata
+    .balign 4
+    .word .La64_134_end - .La64_134
+.La64_134:
+      udiv w2, w8, w3
+      msub w8, w2, w3, w8
+      str x8, [x28]
+.La64_134_end:
+    .popsection
+    adrp x1, .La64_134
+    add x1, x1, :lo12:.La64_134
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
@@ -5388,27 +6012,57 @@ wj_compile_func.op_i64_popcnt:
     b wj_compile_func.bc_loop
 
 wj_compile_func.op_i64_add:
-    adrp x1, wj_i64_add
-    add x1, x1, :lo12:wj_i64_add
-    mov w3, #5
+    .pushsection .rodata
+    .balign 4
+    .word .La64_135_end - .La64_135
+.La64_135:
+      ldr x3, [x28], #8
+      ldr x8, [x28]
+      add x8, x8, x3
+      str x8, [x28]
+.La64_135_end:
+    .popsection
+    adrp x1, .La64_135
+    add x1, x1, :lo12:.La64_135
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 wj_compile_func.op_i64_sub:
-    adrp x1, wj_i64_sub
-    add x1, x1, :lo12:wj_i64_sub
-    mov w3, #5
+    .pushsection .rodata
+    .balign 4
+    .word .La64_136_end - .La64_136
+.La64_136:
+      ldr x3, [x28], #8
+      ldr x8, [x28]
+      sub x8, x8, x3
+      str x8, [x28]
+.La64_136_end:
+    .popsection
+    adrp x1, .La64_136
+    add x1, x1, :lo12:.La64_136
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 wj_compile_func.op_i64_mul:
-    adrp x1, wj_i64_mul
-    add x1, x1, :lo12:wj_i64_mul
-    mov w3, #13
+    .pushsection .rodata
+    .balign 4
+    .word .La64_137_end - .La64_137
+.La64_137:
+      ldr x3, [x28], #8
+      ldr x8, [x28]
+      mul x8, x8, x3
+      str x8, [x28]
+.La64_137_end:
+    .popsection
+    adrp x1, .La64_137
+    add x1, x1, :lo12:.La64_137
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
@@ -5447,72 +6101,153 @@ wj_compile_func.op_i64_rem_u:
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 wj_compile_func.op_i64_and:
-    adrp x1, wj_i64_and
-    add x1, x1, :lo12:wj_i64_and
-    mov w3, #5
+    .pushsection .rodata
+    .balign 4
+    .word .La64_138_end - .La64_138
+.La64_138:
+      ldr x3, [x28], #8
+      ldr x8, [x28]
+      and x8, x8, x3
+      str x8, [x28]
+.La64_138_end:
+    .popsection
+    adrp x1, .La64_138
+    add x1, x1, :lo12:.La64_138
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 wj_compile_func.op_i64_or:
-    adrp x1, wj_i64_or
-    add x1, x1, :lo12:wj_i64_or
-    mov w3, #5
+    .pushsection .rodata
+    .balign 4
+    .word .La64_139_end - .La64_139
+.La64_139:
+      ldr x3, [x28], #8
+      ldr x8, [x28]
+      orr x8, x8, x3
+      str x8, [x28]
+.La64_139_end:
+    .popsection
+    adrp x1, .La64_139
+    add x1, x1, :lo12:.La64_139
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 wj_compile_func.op_i64_xor:
-    adrp x1, wj_i64_xor
-    add x1, x1, :lo12:wj_i64_xor
-    mov w3, #5
+    .pushsection .rodata
+    .balign 4
+    .word .La64_140_end - .La64_140
+.La64_140:
+      ldr x3, [x28], #8
+      ldr x8, [x28]
+      eor x8, x8, x3
+      str x8, [x28]
+.La64_140_end:
+    .popsection
+    adrp x1, .La64_140
+    add x1, x1, :lo12:.La64_140
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 wj_compile_func.op_i64_shl:
-    adrp x1, wj_i64_shl
-    add x1, x1, :lo12:wj_i64_shl
-    mov w3, #5
+    .pushsection .rodata
+    .balign 4
+    .word .La64_141_end - .La64_141
+.La64_141:
+      ldr x3, [x28], #8
+      ldr x8, [x28]
+      lsl x8, x8, x3
+      str x8, [x28]
+.La64_141_end:
+    .popsection
+    adrp x1, .La64_141
+    add x1, x1, :lo12:.La64_141
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 wj_compile_func.op_i64_shr_s:
-    adrp x1, wj_i64_shr_s
-    add x1, x1, :lo12:wj_i64_shr_s
-    mov w3, #5
+    .pushsection .rodata
+    .balign 4
+    .word .La64_142_end - .La64_142
+.La64_142:
+      ldr x3, [x28], #8
+      ldr x8, [x28]
+      asr x8, x8, x3
+      str x8, [x28]
+.La64_142_end:
+    .popsection
+    adrp x1, .La64_142
+    add x1, x1, :lo12:.La64_142
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 wj_compile_func.op_i64_shr_u:
-    adrp x1, wj_i64_shr_u
-    add x1, x1, :lo12:wj_i64_shr_u
-    mov w3, #5
+    .pushsection .rodata
+    .balign 4
+    .word .La64_143_end - .La64_143
+.La64_143:
+      ldr x3, [x28], #8
+      ldr x8, [x28]
+      lsr x8, x8, x3
+      str x8, [x28]
+.La64_143_end:
+    .popsection
+    adrp x1, .La64_143
+    add x1, x1, :lo12:.La64_143
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 wj_compile_func.op_i64_rotl:
-    adrp x1, wj_i64_rotl
-    add x1, x1, :lo12:wj_i64_rotl
-    mov w3, #5
+    .pushsection .rodata
+    .balign 4
+    .word .La64_144_end - .La64_144
+.La64_144:
+      ldr x3, [x28], #8
+      ldr x8, [x28]
+      neg x3, x3
+      ror x8, x8, x3
+      str x8, [x28]
+.La64_144_end:
+    .popsection
+    adrp x1, .La64_144
+    add x1, x1, :lo12:.La64_144
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 wj_compile_func.op_i64_rotr:
-    adrp x1, wj_i64_rotr
-    add x1, x1, :lo12:wj_i64_rotr
-    mov w3, #5
+    .pushsection .rodata
+    .balign 4
+    .word .La64_145_end - .La64_145
+.La64_145:
+      ldr x3, [x28], #8
+      ldr x8, [x28]
+      ror x8, x8, x3
+      str x8, [x28]
+.La64_145_end:
+    .popsection
+    adrp x1, .La64_145
+    add x1, x1, :lo12:.La64_145
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
@@ -5521,15 +6256,33 @@ wj_compile_func.op_i64_rotr:
 
 // ---- f32 Arithmetic ----
 wj_compile_func.op_f32_abs:
-    adrp x1, wj_f32_abs
-    add x1, x1, :lo12:wj_f32_abs
-    mov w3, #14
+    .pushsection .rodata
+    .balign 4
+    .word .La64_146_end - .La64_146
+.La64_146:
+      ldr w8, [x28]
+      and w8, w8, #0x7fffffff
+      str x8, [x28]
+.La64_146_end:
+    .popsection
+    adrp x1, .La64_146
+    add x1, x1, :lo12:.La64_146
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     b wj_compile_func.bc_loop
 wj_compile_func.op_f32_neg:
-    adrp x1, wj_f32_neg
-    add x1, x1, :lo12:wj_f32_neg
-    mov w3, #14
+    .pushsection .rodata
+    .balign 4
+    .word .La64_147_end - .La64_147
+.La64_147:
+      ldr w8, [x28]
+      eor w8, w8, #0x80000000
+      str x8, [x28]
+.La64_147_end:
+    .popsection
+    adrp x1, .La64_147
+    add x1, x1, :lo12:.La64_147
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     b wj_compile_func.bc_loop
 wj_compile_func.op_f32_ceil:
@@ -5553,9 +6306,18 @@ wj_compile_func.op_f32_nearest:
     call wj_emit_unary_helper
     b wj_compile_func.bc_loop
 wj_compile_func.op_f32_sqrt:
-    adrp x1, wj_f32_sqrt
-    add x1, x1, :lo12:wj_f32_sqrt
-    mov w3, #10
+    .pushsection .rodata
+    .balign 4
+    .word .La64_148_end - .La64_148
+.La64_148:
+      ldr s0, [x28]
+      fsqrt s0, s0
+      str d0, [x28]
+.La64_148_end:
+    .popsection
+    adrp x1, .La64_148
+    add x1, x1, :lo12:.La64_148
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     b wj_compile_func.bc_loop
 wj_compile_func.op_f32_add:
@@ -5607,9 +6369,21 @@ wj_compile_func.op_f32_max:
     str w14, [x19, #24]
     b wj_compile_func.bc_loop
 wj_compile_func.op_f32_copysign:
-    adrp x1, wj_f32_copysign
-    add x1, x1, :lo12:wj_f32_copysign
-    mov w3, #21
+    .pushsection .rodata
+    .balign 4
+    .word .La64_149_end - .La64_149
+.La64_149:
+      ldr x2, [x28], #8
+      ldr w8, [x28]
+      and w8, w8, #0x7fffffff
+      and w2, w2, #0x80000000
+      orr w8, w8, w2
+      str x8, [x28]
+.La64_149_end:
+    .popsection
+    adrp x1, .La64_149
+    add x1, x1, :lo12:.La64_149
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     ldr w14, [x19, #24]    // dec dword [rbx + WC_SP_DEPTH]
     sub w14, w14, #1
@@ -5618,15 +6392,33 @@ wj_compile_func.op_f32_copysign:
 
 // ---- f64 Arithmetic & Conversions ----
 wj_compile_func.op_f64_abs:
-    adrp x1, wj_f64_abs
-    add x1, x1, :lo12:wj_f64_abs
-    mov w3, #14
+    .pushsection .rodata
+    .balign 4
+    .word .La64_150_end - .La64_150
+.La64_150:
+      ldr x8, [x28]
+      and x8, x8, #0x7fffffffffffffff
+      str x8, [x28]
+.La64_150_end:
+    .popsection
+    adrp x1, .La64_150
+    add x1, x1, :lo12:.La64_150
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     b wj_compile_func.bc_loop
 wj_compile_func.op_f64_neg:
-    adrp x1, wj_f64_neg
-    add x1, x1, :lo12:wj_f64_neg
-    mov w3, #14
+    .pushsection .rodata
+    .balign 4
+    .word .La64_151_end - .La64_151
+.La64_151:
+      ldr x8, [x28]
+      eor x8, x8, #0x8000000000000000
+      str x8, [x28]
+.La64_151_end:
+    .popsection
+    adrp x1, .La64_151
+    add x1, x1, :lo12:.La64_151
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     b wj_compile_func.bc_loop
 wj_compile_func.op_f64_ceil:
@@ -5650,9 +6442,18 @@ wj_compile_func.op_f64_nearest:
     call wj_emit_unary_helper
     b wj_compile_func.bc_loop
 wj_compile_func.op_f64_sqrt:
-    adrp x1, wj_f64_sqrt
-    add x1, x1, :lo12:wj_f64_sqrt
-    mov w3, #10
+    .pushsection .rodata
+    .balign 4
+    .word .La64_152_end - .La64_152
+.La64_152:
+      ldr d0, [x28]
+      fsqrt d0, d0
+      str d0, [x28]
+.La64_152_end:
+    .popsection
+    adrp x1, .La64_152
+    add x1, x1, :lo12:.La64_152
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     b wj_compile_func.bc_loop
 wj_compile_func.op_f64_add:
@@ -5713,15 +6514,31 @@ wj_compile_func.op_f64_copysign:
     b wj_compile_func.bc_loop
 
 wj_compile_func.op_wrap32:
-    adrp x1, wj_wrap32
-    add x1, x1, :lo12:wj_wrap32
-    mov w3, #7
+    .pushsection .rodata
+    .balign 4
+    .word .La64_153_end - .La64_153
+.La64_153:
+      ldr w8, [x28]
+      str x8, [x28]
+.La64_153_end:
+    .popsection
+    adrp x1, .La64_153
+    add x1, x1, :lo12:.La64_153
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     b wj_compile_func.bc_loop
 wj_compile_func.op_sext32:
-    adrp x1, wj_sext32
-    add x1, x1, :lo12:wj_sext32
-    mov w3, #8
+    .pushsection .rodata
+    .balign 4
+    .word .La64_154_end - .La64_154
+.La64_154:
+      ldrsw x8, [x28]
+      str x8, [x28]
+.La64_154_end:
+    .popsection
+    adrp x1, .La64_154
+    add x1, x1, :lo12:.La64_154
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     b wj_compile_func.bc_loop
 wj_compile_func.op_trunc_f32_s32:
@@ -5765,21 +6582,48 @@ wj_compile_func.op_trunc_u64:
     call wj_emit_unary_trap_helper
     b wj_compile_func.bc_loop
 wj_compile_func.op_cvtsi32_f32:
-    adrp x1, wj_cvtsi32_f32
-    add x1, x1, :lo12:wj_cvtsi32_f32
-    mov w3, #10
+    .pushsection .rodata
+    .balign 4
+    .word .La64_155_end - .La64_155
+.La64_155:
+      ldr w8, [x28]
+      scvtf s0, w8
+      str d0, [x28]
+.La64_155_end:
+    .popsection
+    adrp x1, .La64_155
+    add x1, x1, :lo12:.La64_155
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     b wj_compile_func.bc_loop
 wj_compile_func.op_cvtu32_f32:
-    adrp x1, wj_cvtu32_f32
-    add x1, x1, :lo12:wj_cvtu32_f32
-    mov w3, #13
+    .pushsection .rodata
+    .balign 4
+    .word .La64_156_end - .La64_156
+.La64_156:
+      ldr w8, [x28]
+      ucvtf s0, w8
+      str d0, [x28]
+.La64_156_end:
+    .popsection
+    adrp x1, .La64_156
+    add x1, x1, :lo12:.La64_156
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     b wj_compile_func.bc_loop
 wj_compile_func.op_cvtsi64_f32:
-    adrp x1, wj_cvtsi64_f32
-    add x1, x1, :lo12:wj_cvtsi64_f32
-    mov w3, #11
+    .pushsection .rodata
+    .balign 4
+    .word .La64_157_end - .La64_157
+.La64_157:
+      ldr x8, [x28]
+      scvtf s0, x8
+      str d0, [x28]
+.La64_157_end:
+    .popsection
+    adrp x1, .La64_157
+    add x1, x1, :lo12:.La64_157
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     b wj_compile_func.bc_loop
 wj_compile_func.op_cvtu64_f32:
@@ -5788,57 +6632,134 @@ wj_compile_func.op_cvtu64_f32:
     call wj_emit_unary_helper
     b wj_compile_func.bc_loop
 wj_compile_func.op_demote_f64:
-    adrp x1, wj_demote_f64
-    add x1, x1, :lo12:wj_demote_f64
-    mov w3, #10
+    .pushsection .rodata
+    .balign 4
+    .word .La64_158_end - .La64_158
+.La64_158:
+      ldr d0, [x28]
+      fcvt s0, d0
+      str d0, [x28]
+.La64_158_end:
+    .popsection
+    adrp x1, .La64_158
+    add x1, x1, :lo12:.La64_158
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     b wj_compile_func.bc_loop
 wj_compile_func.op_promote_f32:
-    adrp x1, wj_promote_f32
-    add x1, x1, :lo12:wj_promote_f32
-    mov w3, #10
+    .pushsection .rodata
+    .balign 4
+    .word .La64_159_end - .La64_159
+.La64_159:
+      ldr s0, [x28]
+      fcvt d0, s0
+      str d0, [x28]
+.La64_159_end:
+    .popsection
+    adrp x1, .La64_159
+    add x1, x1, :lo12:.La64_159
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     b wj_compile_func.bc_loop
 wj_compile_func.op_i32_ext8_s:
-    adrp x1, wj_i32_ext8_s
-    add x1, x1, :lo12:wj_i32_ext8_s
-    mov w3, #10
+    .pushsection .rodata
+    .balign 4
+    .word .La64_160_end - .La64_160
+.La64_160:
+      ldrsb w8, [x28]
+      str x8, [x28]
+.La64_160_end:
+    .popsection
+    adrp x1, .La64_160
+    add x1, x1, :lo12:.La64_160
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     b wj_compile_func.bc_loop
 wj_compile_func.op_i32_ext16_s:
-    adrp x1, wj_i32_ext16_s
-    add x1, x1, :lo12:wj_i32_ext16_s
-    mov w3, #10
+    .pushsection .rodata
+    .balign 4
+    .word .La64_161_end - .La64_161
+.La64_161:
+      ldrsh w8, [x28]
+      str x8, [x28]
+.La64_161_end:
+    .popsection
+    adrp x1, .La64_161
+    add x1, x1, :lo12:.La64_161
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     b wj_compile_func.bc_loop
 wj_compile_func.op_i64_ext8_s:
-    adrp x1, wj_i64_ext8_s
-    add x1, x1, :lo12:wj_i64_ext8_s
-    mov w3, #9
+    .pushsection .rodata
+    .balign 4
+    .word .La64_162_end - .La64_162
+.La64_162:
+      ldrsb x8, [x28]
+      str x8, [x28]
+.La64_162_end:
+    .popsection
+    adrp x1, .La64_162
+    add x1, x1, :lo12:.La64_162
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     b wj_compile_func.bc_loop
 wj_compile_func.op_i64_ext16_s:
-    adrp x1, wj_i64_ext16_s
-    add x1, x1, :lo12:wj_i64_ext16_s
-    mov w3, #9
+    .pushsection .rodata
+    .balign 4
+    .word .La64_163_end - .La64_163
+.La64_163:
+      ldrsh x8, [x28]
+      str x8, [x28]
+.La64_163_end:
+    .popsection
+    adrp x1, .La64_163
+    add x1, x1, :lo12:.La64_163
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     b wj_compile_func.bc_loop
 wj_compile_func.op_cvtsi32_f64:
-    adrp x1, wj_cvtsi32_f64
-    add x1, x1, :lo12:wj_cvtsi32_f64
-    mov w3, #10
+    .pushsection .rodata
+    .balign 4
+    .word .La64_164_end - .La64_164
+.La64_164:
+      ldr w8, [x28]
+      scvtf d0, w8
+      str d0, [x28]
+.La64_164_end:
+    .popsection
+    adrp x1, .La64_164
+    add x1, x1, :lo12:.La64_164
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     b wj_compile_func.bc_loop
 wj_compile_func.op_cvtu32_f64:
-    adrp x1, wj_cvtu32_f64
-    add x1, x1, :lo12:wj_cvtu32_f64
-    mov w3, #13
+    .pushsection .rodata
+    .balign 4
+    .word .La64_165_end - .La64_165
+.La64_165:
+      ldr w8, [x28]
+      ucvtf d0, w8
+      str d0, [x28]
+.La64_165_end:
+    .popsection
+    adrp x1, .La64_165
+    add x1, x1, :lo12:.La64_165
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     b wj_compile_func.bc_loop
 wj_compile_func.op_cvtsi64_f64:
-    adrp x1, wj_cvtsi64_f64
-    add x1, x1, :lo12:wj_cvtsi64_f64
-    mov w3, #11
+    .pushsection .rodata
+    .balign 4
+    .word .La64_166_end - .La64_166
+.La64_166:
+      ldr x8, [x28]
+      scvtf d0, x8
+      str d0, [x28]
+.La64_166_end:
+    .popsection
+    adrp x1, .La64_166
+    add x1, x1, :lo12:.La64_166
+    ldr w3, [x1, #-4]
     call wj_emit_bytes
     b wj_compile_func.bc_loop
 wj_compile_func.op_cvtu64_f64:
@@ -5860,24 +6781,42 @@ wj_compile_func.fn_done:
     // cmp dword [rbx + WC_FN_RES_ARITY], 0
     ldr w14, [x19, #40]
     cbz w14, wj_compile_func.ft_void
-    mov w14, #88
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_167_end - .La64_167
+.La64_167:
+      ldr x8, [x28], #8
+.La64_167_end:
+    .popsection
+    adrp x1, .La64_167
+    add x1, x1, :lo12:.La64_167
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
     b wj_compile_func.ft_ok
 wj_compile_func.ft_void:
-    mov w14, #49
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #192
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_168_end - .La64_168
+.La64_168:
+      mov x8, #0
+.La64_168_end:
+    .popsection
+    adrp x1, .La64_168
+    add x1, x1, :lo12:.La64_168
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
 wj_compile_func.ft_ok:
-    mov w14, #49
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #210
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_169_end - .La64_169
+.La64_169:
+      mov w2, #0
+.La64_169_end:
+    .popsection
+    adrp x1, .La64_169
+    add x1, x1, :lo12:.La64_169
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
 
 wj_compile_func.emit_epilogue:
     ldr w9, [x19, #16]    // mov r10d, [rbx + WC_LEN]
@@ -5893,12 +6832,20 @@ wj_compile_func.pr_l:
     add w10, w10, #1
     b wj_compile_func.pr_l
 wj_compile_func.pr_done:
-    movz w8, #0x8948
-    movk w8, #0x5dec, lsl #16
-    call wj_emit4
-    mov w14, #195
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_170_end - .La64_170
+.La64_170:
+      mov x28, x20
+      ldp x24, x20, [x28], #16
+      ldr x30, [x28], #8
+      ret
+.La64_170_end:
+    .popsection
+    adrp x1, .La64_170
+    add x1, x1, :lo12:.La64_170
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
 
     // cmp dword [rbx + WC_TRAP_CNT], 0
     ldr w14, [x19, #56]
@@ -5916,23 +6863,22 @@ wj_compile_func.pt_l:
     add w10, w10, #1
     b wj_compile_func.pt_l
 wj_compile_func.pt_done:
-    mov w14, #186
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w8, #1
-    call wj_emit4
-    mov w14, #49
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    mov w14, #192
-    bfi x8, x14, #0, #8
-    call wj_emit1
-    movz w8, #0x8948
-    movk w8, #0x5dec, lsl #16
-    call wj_emit4
-    mov w14, #195
-    bfi x8, x14, #0, #8
-    call wj_emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_171_end - .La64_171
+.La64_171:
+      mov w2, #1
+      mov x8, #0
+      mov x28, x20
+      ldp x24, x20, [x28], #16
+      ldr x30, [x28], #8
+      ret
+.La64_171_end:
+    .popsection
+    adrp x1, .La64_171
+    add x1, x1, :lo12:.La64_171
+    ldr w3, [x1, #-4]
+    call wj_emit_bytes
 
 wj_compile_func.fin_ok:
     // cmp dword [rbx + WC_ERR], 0
