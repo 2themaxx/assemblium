@@ -26,6 +26,8 @@
 %define SYS_connect         42
 %define SYS_accept          43
 %define SYS_sendto          44
+%define SYS_getsockname     51
+%define SYS_ptrace          101
 %define SYS_recvfrom        45
 %define SYS_sendmsg         46
 %define SYS_recvmsg         47
@@ -72,6 +74,7 @@
 %define O_CREAT             0x40
 %define O_TRUNC             0x200
 %define O_NONBLOCK          0x800
+%define O_DIRECTORY         0x10000
 
 ; fcntl constants
 %define F_GETFL             3

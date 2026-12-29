@@ -10,7 +10,6 @@
 %include "syscall.inc"
 %include "abi.inc"
 
-%define O_DIRECTORY         0x10000
 %define DIR_MODE            0x1ED       ; 0755
 %define FILE_MODE           0x1A4       ; 0644
 %define ENOENT_NEG          -2

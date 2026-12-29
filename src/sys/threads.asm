@@ -11,6 +11,9 @@
 
 extern sys_mmap, sys_munmap, sys_futex
 extern g_sys_syscall_count
+%ifdef AARCH64
+extern rt_thread_start
+%endif
 
 %define THREADS_MAX_WORKERS     4
 %define THREAD_STACK_SIZE       65536
@@ -116,8 +119,13 @@ threads_init:
     mov edi, CLONE_POOL_FLAGS
     ; rsi = child_stack (already set)
     lea rdx, [rdx + r12 * 4]
+%ifdef AARCH64
+    mov r8, rdx                 ; arm64 clone takes (flags, stack, ptid, tls, ctid)
+    xor r10d, r10d
+%else
     mov r10, rdx
     xor r8d, r8d
+%endif
     lock inc qword [rel g_sys_syscall_count]
     mov eax, SYS_clone
     syscall
@@ -157,6 +165,10 @@ threads_init:
 ; Running strictly on the child's own 64 KB stack (16-byte aligned).
 ; ----------------------------------------------------------------------------
 .child_trampoline:
+%ifdef AARCH64
+    mov rsp, rsi                ; the kernel only set the arm64 SP
+    call rt_thread_start        ; give the runtime helpers their own stack area
+%endif
     mov r12d, [rsp + 8]         ; r12d = worker_id (0..3)
     xor ebp, ebp
     jmp worker_entry
