@@ -194,9 +194,101 @@ __cpuid:
     ldr \reg, [x11, :lo12:\sym]
 .endm
 
+// Exact reduction for large angles (Payne and Hanek). x = m * 2^e with a 53-bit m; bits of
+// 2/pi above weight 2^(2-e) only add whole turns. Multiply m by the next 192 bits, modulo
+// 2^192: the top two bits are the quadrant and the rest is the fraction of a quarter turn.
+.Lbig_angle:
+    fmov x11, d16
+    ubfx x13, x11, #52, #11
+    sub x13, x13, #2047
+    cbz x13, .Lsmall_angle          // NaN and infinity
+    stp x0, x1, [sp, #-64]!
+    stp x2, x3, [sp, #16]
+    stp x4, x5, [sp, #32]
+    mrs x5, nzcv
+    asr x4, x11, #63
+    stp x5, x4, [sp, #48]
+    add x13, x13, #2047 - 1075 - 2 + 64 // e - 2, plus 64 for the zero word before the table
+    and x12, x11, #0xfffffffffffff
+    orr x12, x12, #0x10000000000000 // m
+    adrp x14, two_over_pi
+    add x14, x14, :lo12:two_over_pi
+    lsr x15, x13, #6
+    add x14, x14, x15, lsl #3
+    and x13, x13, #63
+    ldp x0, x1, [x14]
+    ldp x2, x3, [x14, #16]
+    lsl x0, x0, x13                 // shift the four words left by x13 bits
+    lsr x16, x1, #1
+    mvn x17, x13
+    lsr x16, x16, x17
+    orr x0, x0, x16
+    lsl x1, x1, x13
+    lsr x16, x2, #1
+    lsr x16, x16, x17
+    orr x1, x1, x16
+    lsl x2, x2, x13
+    lsr x16, x3, #1
+    lsr x16, x16, x17
+    orr x2, x2, x16
+    umulh x4, x12, x2
+    mul x3, x12, x1
+    umulh x5, x12, x1
+    mul x0, x12, x0
+    adds x3, x3, x4
+    adc x0, x0, x5                  // x0:x3 = top 128 bits
+    lsr x12, x0, #62
+    extr x0, x0, x3, #62
+    lsl x3, x3, #2
+    add x12, x12, x0, lsr #63       // round to the nearest quarter turn
+    asr x4, x0, #63                 // sign of what is left, then its size
+    eor x0, x0, x4
+    eor x3, x3, x4
+    subs x3, x3, x4
+    sbc x0, x0, x4
+    cbnz x0, 1f
+    mov x0, x3                      // 64 leading zeros
+    mov x3, #0
+    mov x15, #64
+    b 2f
+1:  mov x15, #0
+2:  clz x16, x0
+    add x15, x15, x16
+    lsl x0, x0, x16
+    lsr x17, x3, #1
+    mvn x16, x16
+    lsr x17, x17, x16
+    orr x0, x0, x17
+    ucvtf d16, x0
+    mov x16, #1023 - 64
+    sub x16, x16, x15
+    lsl x16, x16, #52
+    fmov d18, x16
+    fmul d16, d16, d18
+    ldc d18, c_pio2
+    fmul d16, d16, d18
+    fmov x14, d16
+    eor x14, x14, x4, lsl #63
+    ldr x16, [sp, #56]              // x negative: negate both
+    eor x14, x14, x16, lsl #63
+    eor x12, x12, x16
+    sub x12, x12, x16
+    ldr x5, [sp, #48]
+    msr nzcv, x5
+    ldp x4, x5, [sp, #32]
+    ldp x2, x3, [sp, #16]
+    ldp x0, x1, [sp], #64
+    fmov d16, x14
+    b .Lreduced
+
 // d16 = angle -> d16 = sin, d17 = cos. NaN and infinity give NaN.
 .global __sincos
 __sincos:
+    fmov x12, d16
+    ubfx x12, x12, #52, #11
+    sub x12, x12, #1023 + 19
+    tbz x12, #63, .Lbig_angle       // |x| >= 2^19: the three-part pi/2 is too short
+.Lsmall_angle:
     ldc d18, c_2opi
     fmul d18, d16, d18
     frintn d18, d18                 // n = round(x * 2/pi)
@@ -207,6 +299,7 @@ __sincos:
     fmsub d16, d18, d19, d16
     ldc d19, c_pio2_3
     fmsub d16, d18, d19, d16
+.Lreduced:                          // d16 = r, x12 = n (only its low two bits matter)
     fmul d28, d16, d16              // z = r*r
     adrp x11, c_sin
     add x11, x11, :lo12:c_sin
@@ -381,6 +474,17 @@ __pow:
 .section .rodata, "a", %progbits
 .balign 8
 c_2opi:         .double 0.63661977236758134308
+.balign 8
+two_over_pi:                        // after one zero word, 1344 bits
+    .quad 0
+    .quad 0xa2f9836e4e441529, 0xfc2757d1f534ddc0, 0xdb6295993c439041
+    .quad 0xfe5163abdebbc561, 0xb7246e3a424dd2e0, 0x06492eea09d1921c
+    .quad 0xfe1deb1cb129a73e, 0xe88235f52ebb4484, 0xe99c7026b45f7e41
+    .quad 0x3991d639835339f4, 0x9c845f8bbdf9283b, 0x1ff897ffde05980f
+    .quad 0xef2f118b5a0a6d1f, 0x6d367ecf27cb09b7, 0x4f463f669e5fea2d
+    .quad 0x7527bac7ebe5f17b, 0x3d0739f78a5292ea, 0x6bfb5fb11f8d5d08
+    .quad 0x56033046fc7b6bab, 0xf0cfbc209af4361d, 0xa9e391615ee61b08
+c_pio2: .double 1.5707963267948966
 c_pio2_1:       .xword 0x3ff921fb54442d18   // pi/2 as three doubles
 c_pio2_2:       .xword 0x3c91a62633145c07
 c_pio2_3:       .xword 0xb91f1976b7ed8fbc
