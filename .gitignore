@@ -1,6 +1,7 @@
 build/
 assemblium
 assemblium-debug
+assemblium-arm64
 *.o
 __pycache__/
 *.pyc

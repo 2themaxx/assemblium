@@ -202,7 +202,11 @@ h2_settings_ack:
 ;   accept-encoding (16): 0x0F, 0x01, 8,  "br, gzip"
 ;   accept-language (17): 0x0F, 0x02, 14, "en-US,en;q=0.9"
 h2_static_req_hdrs:
+%ifdef AARCH64
+    db 0x0F, 0x2B, 40, "Assemblium/0.2 (Linux aarch64; Pure ASM)"
+%else
     db 0x0F, 0x2B, 39, "Assemblium/0.2 (Linux x86_64; Pure ASM)"
+%endif
     db 0x0F, 0x04, 49, "text/html,text/css,image/png,image/jpeg,*/*;q=0.8"
     db 0x0F, 0x01, 8,  "br, gzip"
     db 0x0F, 0x02, 14, "en-US,en;q=0.9"

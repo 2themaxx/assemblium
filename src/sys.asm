@@ -58,7 +58,7 @@ seccomp_bpf_insns:
     BPF_JUMP BPF_JMP_JEQ_K, 20, 0, SYS_shutdown
     BPF_JUMP BPF_JMP_JEQ_K, 19, 0, SYS_bind
     BPF_JUMP BPF_JMP_JEQ_K, 18, 0, SYS_listen
-    BPF_JUMP BPF_JMP_JEQ_K, 17, 0, 51            ; SYS_getsockname
+    BPF_JUMP BPF_JMP_JEQ_K, 17, 0, SYS_getsockname
     BPF_JUMP BPF_JMP_JEQ_K, 16, 0, SYS_setsockopt
     BPF_JUMP BPF_JMP_JEQ_K, 15, 0, SYS_clone
     BPF_JUMP BPF_JMP_JEQ_K, 14, 0, SYS_exit
@@ -226,7 +226,7 @@ sys_shutdown:
 
 sys_getsockname:
     lock inc qword [rel g_sys_syscall_count]
-    mov eax, 51                 ; SYS_getsockname
+    mov eax, SYS_getsockname
     syscall
     ret
 
@@ -483,7 +483,7 @@ sys_test_seccomp_violation:
     xor esi, esi
     xor edx, edx
     xor r10d, r10d
-    mov eax, 101                ; SYS_ptrace (disallowed by BPF allowlist)
+    mov eax, SYS_ptrace         ; (disallowed by BPF allowlist)
     syscall
     ret
 

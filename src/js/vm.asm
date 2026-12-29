@@ -776,7 +776,11 @@ s_disp_flex:        db "flex", 0
 
 ; JIT benchmark output fragments
 s_jb_1:             db "Interp: "
+%ifdef AARCH64
+s_jb_2:             db " us | ARM-64 JIT: "
+%else
 s_jb_2:             db " us | x86-64 JIT: "
+%endif
 s_jb_3:             db " us ("
 s_jb_4:             db "x speedup, result="
 

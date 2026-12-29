@@ -1465,6 +1465,24 @@ ce_b4:
     mov dword [rbx + CTX_ERR], 1
     ret
 
+%ifdef AARCH64
+; arm64 shader code: 4 lanes in v0-v3 (r0-r3), v16 is scratch, slots at
+; [x28 + slot*16], x21 = RunCtx, x22 = uniforms, x23 = storage, x24 = constants.
+%define A64_EMIT ce_words
+
+; ce_words(rsi=code, ecx=bytes): append whole instructions
+ce_words:
+    shr ecx, 2
+    mov edi, ecx
+.next:
+    mov eax, [rsi]
+    add rsi, 4
+    call ce_b4
+    dec edi
+    jnz .next
+    ret
+%endif
+
 ; alloc_slots(edi=count) -> eax=base_slot
 alloc_slots:
     mov eax, [rbx + CTX_NEXT_SLOT]
@@ -1510,6 +1528,14 @@ add_const_f32:
     ret
 
 ; emit_load_slot(edi=slot, esi=reg 0..3): vmovups ymm_reg, [rsp + slot*stride]
+%ifdef AARCH64
+; ldr qR, [x28, #slot*16]
+emit_load_slot:
+    shl edi, 10
+    lea eax, [edi + esi]
+    or eax, 0x3DC00380
+    jmp ce_b4
+%else
 emit_load_slot:
     push r12
     push r13
@@ -1538,8 +1564,17 @@ emit_load_slot:
     pop r13
     pop r12
     ret
+%endif
 
 ; emit_store_slot(edi=slot, esi=reg 0..3): vmovups [rsp + slot*stride], ymm_reg
+%ifdef AARCH64
+; str qR, [x28, #slot*16]
+emit_store_slot:
+    shl edi, 10
+    lea eax, [edi + esi]
+    or eax, 0x3D800380
+    jmp ce_b4
+%else
 emit_store_slot:
     push r12
     push r13
@@ -1568,8 +1603,21 @@ emit_store_slot:
     pop r13
     pop r12
     ret
+%endif
 
 ; emit_bcast_const(edi=f32_bits, esi=dst_slot): broadcast float constant into dst_slot
+%ifdef AARCH64
+emit_bcast_const:
+    push rsi
+    call add_const_f32
+    shl eax, 8                  ; offset/4 in bits 10-21
+    or eax, 0xBD400300          ; ldr s0, [x24, #offset]
+    call ce_b4
+    A64 "dup v0.4s, v0.s[0]"
+    pop rdi
+    xor esi, esi
+    jmp emit_store_slot
+%else
 emit_bcast_const:
     push r12
     push r13
@@ -1603,8 +1651,21 @@ emit_bcast_const:
     pop r13
     pop r12
     ret
+%endif
 
 ; emit_bcast_uniform(edi=byte_off, esi=dst_slot): broadcast float [r13 + off] -> dst_slot
+%ifdef AARCH64
+emit_bcast_uniform:
+    push rsi
+    mov eax, edi
+    shl eax, 8                  ; offset/4 in bits 10-21
+    or eax, 0xBD4002C0          ; ldr s0, [x22, #offset]
+    call ce_b4
+    A64 "dup v0.4s, v0.s[0]"
+    pop rdi
+    xor esi, esi
+    jmp emit_store_slot
+%else
 emit_bcast_uniform:
     push r12
     push r13
@@ -1637,9 +1698,48 @@ emit_bcast_uniform:
     pop r13
     pop r12
     ret
+%endif
 
 ; emit_alu_r0_r1(dil=opcode): 0x58=add, 0x5C=sub, 0x59=mul, 0x5E=div,
 ;   0x5F=max, 0x5D=min, 0x54=and, 0x55=andn, 0x56=or, 0x57=xor
+%ifdef AARCH64
+; r1 when either lane is NaN, like maxps/minps
+emit_alu_r0_r1:
+    cmp dil, 0x5F
+    je .max
+    cmp dil, 0x5D
+    je .min
+    mov eax, 0x4E21D400         ; fadd v0.4s, v0.4s, v1.4s
+    cmp dil, 0x58
+    je .op
+    mov eax, 0x4EA1D400         ; fsub v0.4s, v0.4s, v1.4s
+    cmp dil, 0x5c
+    je .op
+    mov eax, 0x6E21DC00         ; fmul v0.4s, v0.4s, v1.4s
+    cmp dil, 0x59
+    je .op
+    mov eax, 0x6E21FC00         ; fdiv v0.4s, v0.4s, v1.4s
+    cmp dil, 0x5e
+    je .op
+    mov eax, 0x4E211C00         ; and v0.16b, v0.16b, v1.16b
+    cmp dil, 0x54
+    je .op
+    mov eax, 0x4E601C20         ; bic v0.16b, v1.16b, v0.16b
+    cmp dil, 0x55
+    je .op
+    mov eax, 0x4EA11C00         ; orr v0.16b, v0.16b, v1.16b
+    cmp dil, 0x56
+    je .op
+    mov eax, 0x6E211C00         ; eor v0.16b, v0.16b, v1.16b
+.op:
+    jmp ce_b4
+.max:
+    A64 "fcmgt v16.4s, v0.4s, v1.4s", "bif v0.16b, v1.16b, v16.16b"
+    ret
+.min:
+    A64 "fcmgt v16.4s, v1.4s, v0.4s", "bif v0.16b, v1.16b, v16.16b"
+    ret
+%else
 emit_alu_r0_r1:
     push r12
     mov r12b, dil
@@ -1662,8 +1762,14 @@ emit_alu_r0_r1:
     call ce_b1
     pop r12
     ret
+%endif
 
 ; emit_sqrt_r0(): vsqrtps ymm0, ymm0 / sqrtps xmm0, xmm0
+%ifdef AARCH64
+emit_sqrt_r0:
+    A64 "fsqrt v0.4s, v0.4s"
+    ret
+%else
 emit_sqrt_r0:
     cmp dword [rbx + CTX_USE_AVX2], 0
     je .sse2
@@ -1674,8 +1780,14 @@ emit_sqrt_r0:
     call ce_b2
     mov al, 0xC0
     jmp ce_b1
+%endif
 
 ; emit_fma_r0_r1_r2(): r0 = r1 * r2 + r0
+%ifdef AARCH64
+emit_fma_r0_r1_r2:
+    A64 "fmla v0.4s, v1.4s, v2.4s"
+    ret
+%else
 emit_fma_r0_r1_r2:
     cmp dword [rbx + CTX_USE_AVX2], 0
     je .sse2
@@ -1690,8 +1802,29 @@ emit_fma_r0_r1_r2:
     call ce_b4
     mov ax, 0xC158
     jmp ce_b2
+%endif
 
 ; emit_cmp_r0_r1(dil=imm8): 0=EQ, 1=LT, 2=LE, 4=NEQ
+%ifdef AARCH64
+emit_cmp_r0_r1:
+    cmp dil, 1
+    je .lt
+    cmp dil, 2
+    je .le
+    cmp dil, 4
+    je .ne
+    A64 "fcmeq v0.4s, v0.4s, v1.4s"
+    ret
+.lt:
+    A64 "fcmgt v0.4s, v1.4s, v0.4s"
+    ret
+.le:
+    A64 "fcmge v0.4s, v1.4s, v0.4s"
+    ret
+.ne:
+    A64 "fcmeq v0.4s, v0.4s, v1.4s", "mvn v0.16b, v0.16b"
+    ret
+%else
 emit_cmp_r0_r1:
     push r12
     mov r12b, dil
@@ -1712,8 +1845,14 @@ emit_cmp_r0_r1:
     call ce_b1
     pop r12
     ret
+%endif
 
 ; emit_blend_r0_r1_r2(): r0 = r2 ? r1 : r0
+%ifdef AARCH64
+emit_blend_r0_r1_r2:
+    A64 "bit v0.16b, v1.16b, v2.16b"
+    ret
+%else
 emit_blend_r0_r1_r2:
     cmp dword [rbx + CTX_USE_AVX2], 0
     je .sse2
@@ -1731,8 +1870,14 @@ emit_blend_r0_r1_r2:
     call ce_b4
     mov eax, 0xC2560FC1
     jmp ce_b4
+%endif
 
 ; emit_floor_r0(): vroundps ymm0, ymm0, 1 (AVX2) or call helper H_FLOOR (SSE2)
+%ifdef AARCH64
+emit_floor_r0:
+    A64 "frintm v0.4s, v0.4s"
+    ret
+%else
 emit_floor_r0:
     cmp dword [rbx + CTX_USE_AVX2], 0
     je .sse2
@@ -1743,8 +1888,15 @@ emit_floor_r0:
 .sse2:
     mov edi, H_FLOOR
     jmp emit_call_helper
+%endif
 
 ; emit_movmsk_r0_eax(): vmovmskps eax, ymm0 / movmskps eax, xmm0
+%ifdef AARCH64
+; w8 != 0 when any lane has its sign bit set (only tested against zero)
+emit_movmsk_r0_eax:
+    A64 "cmlt v16.4s, v0.4s, #0", "umaxv s16, v16.4s", "fmov w8, s16"
+    ret
+%else
 emit_movmsk_r0_eax:
     cmp dword [rbx + CTX_USE_AVX2], 0
     je .sse2
@@ -1755,8 +1907,17 @@ emit_movmsk_r0_eax:
     call ce_b2
     mov al, 0xC0
     jmp ce_b1
+%endif
 
 ; emit_all_ones_slot(edi=dst_slot)
+%ifdef AARCH64
+emit_all_ones_slot:
+    push rdi
+    A64 "movi v0.16b, #255"
+    pop rdi
+    xor esi, esi
+    jmp emit_store_slot
+%else
 emit_all_ones_slot:
     push r12
     mov r12d, edi
@@ -1776,8 +1937,17 @@ emit_all_ones_slot:
     call emit_store_slot
     pop r12
     ret
+%endif
 
 ; emit_zero_slot(edi=dst_slot)
+%ifdef AARCH64
+emit_zero_slot:
+    push rdi
+    A64 "movi v0.2d, #0"
+    pop rdi
+    xor esi, esi
+    jmp emit_store_slot
+%else
 emit_zero_slot:
     push r12
     mov r12d, edi
@@ -1797,8 +1967,20 @@ emit_zero_slot:
     call emit_store_slot
     pop r12
     ret
+%endif
 
 ; emit_call_helper(edi=helper_idx): mov rax, [r12 + RCTX_HELPER_TBL]; call [rax + idx*8]
+%ifdef AARCH64
+emit_call_helper:
+    push rdi
+    A64 "ldr x16, [x21, #64]"
+    pop rax
+    shl eax, 10
+    or eax, 0xF9400210          ; ldr x16, [x16, #idx*8]
+    call ce_b4
+    A64 "adr x30, .+12", "str x30, [x28, #-8]!", "blr x16"
+    ret
+%else
 emit_call_helper:
     push r12
     mov r12d, edi
@@ -1815,8 +1997,14 @@ emit_call_helper:
     call ce_b1
     pop r12
     ret
+%endif
 
 ; emit_abs_r0(): vandps ymm0, ymm0, [r12 + RCTX_ABS_MASK]
+%ifdef AARCH64
+emit_abs_r0:
+    A64 "fabs v0.4s, v0.4s"
+    ret
+%else
 emit_abs_r0:
     cmp dword [rbx + CTX_USE_AVX2], 0
     je .sse2
@@ -1833,8 +2021,14 @@ emit_abs_r0:
     call ce_b1
     mov eax, RCTX_ABS_MASK
     jmp ce_b4
+%endif
 
 ; emit_neg_r0(): vxorps ymm0, ymm0, [r12 + RCTX_SIGN_MASK]
+%ifdef AARCH64
+emit_neg_r0:
+    A64 "fneg v0.4s, v0.4s"
+    ret
+%else
 emit_neg_r0:
     cmp dword [rbx + CTX_USE_AVX2], 0
     je .sse2
@@ -1851,8 +2045,21 @@ emit_neg_r0:
     call ce_b1
     mov eax, RCTX_SIGN_MASK
     jmp ce_b4
+%endif
 
 ; emit_load_rctx_i32_bcast(edi=rctx_off, esi=dst_slot): load dword [r12 + off], cvtsi2ss, bcast
+%ifdef AARCH64
+emit_load_rctx_i32_bcast:
+    push rsi
+    mov eax, edi
+    shl eax, 8
+    or eax, 0xBD4002A0          ; ldr s0, [x21, #off]
+    call ce_b4
+    A64 "dup v0.4s, v0.s[0]", "scvtf v0.4s, v0.4s"
+    pop rdi
+    xor esi, esi
+    jmp emit_store_slot
+%else
 emit_load_rctx_i32_bcast:
     push r12
     push r13
@@ -1887,8 +2094,19 @@ emit_load_rctx_i32_bcast:
     pop r13
     pop r12
     ret
+%endif
 
 ; emit_add_lane_offs(edi=slot): slot += [r12 + RCTX_LANE_OFFS]
+%ifdef AARCH64
+emit_add_lane_offs:
+    push rdi
+    xor esi, esi
+    call emit_load_slot
+    A64 "ldr q16, [x21, #96]", "fadd v0.4s, v0.4s, v16.4s"
+    pop rdi
+    xor esi, esi
+    jmp emit_store_slot
+%else
 emit_add_lane_offs:
     push r12
     mov r12d, edi
@@ -1916,8 +2134,19 @@ emit_add_lane_offs:
     call emit_store_slot
     pop r12
     ret
+%endif
 
 ; emit_jz_placeholder() -> eax = patch_offset (of rel32)
+%ifdef AARCH64
+; cbz w8, 0, patched later; returns the offset of the instruction
+emit_jz_placeholder:
+    mov eax, [rbx + CTX_CODE_LEN]
+    push rax
+    mov eax, 0x34000008
+    call ce_b4
+    pop rax
+    ret
+%else
 emit_jz_placeholder:
     ; test eax, eax (85 C0); jz rel32 (0F 84 00 00 00 00)
     mov eax, 0x840FC085
@@ -1928,8 +2157,19 @@ emit_jz_placeholder:
     call ce_b4
     pop rax
     ret
+%endif
 
 ; emit_jmp_placeholder() -> eax = patch_offset (of rel32)
+%ifdef AARCH64
+; b 0, patched later; returns the offset of the instruction
+emit_jmp_placeholder:
+    mov eax, [rbx + CTX_CODE_LEN]
+    push rax
+    mov eax, 0x14000000
+    call ce_b4
+    pop rax
+    ret
+%else
 emit_jmp_placeholder:
     mov al, 0xE9
     call ce_b1
@@ -1939,8 +2179,30 @@ emit_jmp_placeholder:
     call ce_b4
     pop rax
     ret
+%endif
 
 ; patch_rel32(edi=patch_offset, esi=target_offset)
+%ifdef AARCH64
+; Fill in the distance of the b (imm26) or cbz (imm19) at patch_offset
+patch_rel32:
+    mov eax, esi
+    sub eax, edi
+    sar eax, 2
+    mov rdx, [rbx + CTX_CODE_PTR]
+    mov ecx, [rdx + rdi]
+    cmp ecx, 0x14000000
+    jne .cond
+    and eax, 0x03FFFFFF
+    or eax, ecx
+    mov [rdx + rdi], eax
+    ret
+.cond:
+    and eax, 0x7FFFF
+    shl eax, 5
+    or eax, ecx
+    mov [rdx + rdi], eax
+    ret
+%else
 patch_rel32:
     mov eax, esi
     sub eax, edi
@@ -1948,6 +2210,7 @@ patch_rel32:
     mov rdx, [rbx + CTX_CODE_PTR]
     mov [rdx + rdi], eax
     ret
+%endif
 
 ; emit_assign_slot(edi=dst_slot, esi=src_slot): respects CTX_MASK_DEPTH & CTX_CUR_MASK
 emit_assign_slot:
@@ -2115,6 +2378,14 @@ emit_fma_vec:
 
 ; emit_prologue(): pushes callee-saved regs, aligns rsp to 32, sub rsp, imm32 (patched later),
 ;   r12=rdi (RunCtx*), r13=uniform_ptr, r14=storage_ptr, r15=const_pool
+%ifdef AARCH64
+emit_prologue:
+    A64 "stp x20, x19, [x28, #-16]!", "stp x22, x21, [x28, #-16]!", "stp x24, x23, [x28, #-16]!", "mov x20, x28", "and x28, x28, #0xffffffffffffffe0"
+    mov eax, [rbx + CTX_CODE_LEN]
+    mov [rbx + CTX_FRAME_PATCH], eax
+    A64 "sub x28, x28, #0", "sub x28, x28, #0, lsl #12", "mov x21, x0", "ldr x22, [x21]", "ldr x23, [x21, #16]", "ldr x24, [x21, #72]"
+    ret
+%else
 emit_prologue:
     ; push rbp(55); mov rbp,rsp(48 89 E5); push rbx(53); push r12..r15(41 54 41 55 41 56 41 57)
     mov eax, 0xE5894855
@@ -2156,8 +2427,14 @@ emit_prologue:
     mov al, RCTX_CONST_POOL
     call ce_b1
     ret
+%endif
 
 ; emit_epilogue(): vzeroupper (if AVX2), restore rsp/regs, ret
+%ifdef AARCH64
+emit_epilogue:
+    A64 "mov x28, x20", "ldp x24, x23, [x28], #16", "ldp x22, x21, [x28], #16", "ldp x20, x19, [x28], #16", "ldr x30, [x28], #8", "ret"
+    ret
+%else
 emit_epilogue:
     cmp dword [rbx + CTX_USE_AVX2], 0
     je .no_vzu
@@ -2179,6 +2456,7 @@ emit_epilogue:
     call ce_b2
     mov al, 0xC3
     jmp ce_b1
+%endif
 
 ; emit_frag_pack_bgra(edi=ret_slot): clamps RGBA[0..3] to [0,1], *255, packs BGRA32, writes [r12->RCTX_DST_PTR]
 emit_frag_pack_bgra:
@@ -2227,6 +2505,9 @@ emit_frag_pack_bgra:
     mov dil, 0x59               ; mul
     call emit_alu_r0_r1
     ; Convert float -> int32
+%ifdef AARCH64
+    A64 "fcvtzs v0.4s, v0.4s"
+%else
     cmp dword [rbx + CTX_USE_AVX2], 0
     je .cv_sse2
     mov eax, 0xC05BFEC5         ; vcvttps2dq ymm0, ymm0
@@ -2236,6 +2517,7 @@ emit_frag_pack_bgra:
     mov eax, 0xC05B0FF3         ; cvttps2dq xmm0, xmm0
     call ce_b4
 .cv_st:
+%endif
     lea edi, [r12d + r14d]
     xor esi, esi
     call emit_store_slot
@@ -2269,6 +2551,9 @@ emit_frag_pack_bgra:
     mov dil, 24
     call _emit_pslld_r1_or_r0
 
+%ifdef AARCH64
+    A64 "ldr x0, [x21, #32]", "str q0, [x0]"
+%else
     ; mov rdi, [r12 + RCTX_DST_PTR]: 49 8B 7C 24 20
     mov eax, 0x247C8B49
     call ce_b4
@@ -2285,6 +2570,7 @@ emit_frag_pack_bgra:
     ; movdqu [rdi], xmm0: F3 0F 7F 07
     mov eax, 0x077F0FF3
     call ce_b4
+%endif
 .done:
     pop r15
     pop r14
@@ -2293,6 +2579,15 @@ emit_frag_pack_bgra:
     ret
 
 ; _emit_pslld_r1_or_r0(dil=shift_imm8): r1 <<= shift; r0 |= r1
+%ifdef AARCH64
+_emit_pslld_r1_or_r0:
+    movzx eax, dil
+    shl eax, 16
+    or eax, 0x4F205421          ; shl v1.4s, v1.4s, #shift
+    call ce_b4
+    A64 "orr v0.16b, v0.16b, v1.16b"
+    ret
+%else
 _emit_pslld_r1_or_r0:
     push r12
     mov r12b, dil
@@ -2319,6 +2614,7 @@ _emit_pslld_r1_or_r0:
     call ce_b4
     pop r12
     ret
+%endif
 
 ; ============================================================================
 ; 6. WGSL Lexer
@@ -4555,6 +4851,9 @@ parse_primary:
     test r12d, r12d
     jnz .gs_from_uni
     ; mov rdi, [r12 + RCTX_STORAGE_PTR] (49 8B 7C 24 10); mov rsi, [r12 + RCTX_STORAGE_SIZE] (49 8B 74 24 18)
+%ifdef AARCH64
+    A64 "ldr x0, [x21, #16]", "ldr x1, [x21, #24]"
+%else
     mov eax, 0x247C8B49
     call ce_b4
     mov al, RCTX_STORAGE_PTR
@@ -4563,15 +4862,20 @@ parse_primary:
     call ce_b4
     mov al, RCTX_STORAGE_SIZE
     call ce_b1
+%endif
     jmp .gs_call
 .gs_from_uni:
     ; mov rdi, [r12 + RCTX_UNIFORM_PTR] (49 8B 3C 24); mov rsi, [r12 + RCTX_UNIFORM_SIZE] (49 8B 74 24 08)
+%ifdef AARCH64
+    A64 "ldr x0, [x21]", "ldr x1, [x21, #8]"
+%else
     mov eax, 0x243C8B49
     call ce_b4
     mov eax, 0x24748B49
     call ce_b4
     mov al, RCTX_UNIFORM_SIZE
     call ce_b1
+%endif
 .gs_call:
     mov edi, H_STORAGE_LOAD
     call emit_call_helper
@@ -6848,6 +7152,9 @@ parse_assign_or_expr:
     mov edi, r14d
     xor esi, esi
     call emit_load_slot
+%ifdef AARCH64
+    A64 "ldr x0, [x21, #16]", "ldr x1, [x21, #24]"
+%else
     mov eax, 0x247C8B49
     call ce_b4
     mov al, RCTX_STORAGE_PTR
@@ -6856,6 +7163,7 @@ parse_assign_or_expr:
     call ce_b4
     mov al, RCTX_STORAGE_SIZE
     call ce_b1
+%endif
     mov edi, H_STORAGE_LOAD
     call emit_call_helper
     mov edi, r12d
@@ -6891,6 +7199,9 @@ parse_assign_or_expr:
     mov edi, [rbx + CTX_CUR_MASK]
     mov esi, 2
     call emit_load_slot
+%ifdef AARCH64
+    A64 "ldr x0, [x21, #16]", "ldr x1, [x21, #24]"
+%else
     mov eax, 0x247C8B49
     call ce_b4
     mov al, RCTX_STORAGE_PTR
@@ -6899,6 +7210,7 @@ parse_assign_or_expr:
     call ce_b4
     mov al, RCTX_STORAGE_SIZE
     call ce_b1
+%endif
     mov edi, H_STORAGE_STORE
     call emit_call_helper
     jmp .done
@@ -7344,7 +7656,17 @@ webgpu_create_shader:
     add eax, 63
     and eax, ~31
     mov ecx, [rbx + CTX_FRAME_PATCH]
+%ifdef AARCH64
+    mov edx, eax
+    and edx, 0xFFF
+    shl edx, 10
+    or [r14 + rcx], edx         ; low 12 bits
+    shr eax, 12
+    shl eax, 10
+    or [r14 + rcx + 4], eax     ; high 12 bits
+%else
     mov [r14 + rcx], eax
+%endif
 
     ; Check for compile error
     cmp dword [rbx + CTX_ERR], 0
