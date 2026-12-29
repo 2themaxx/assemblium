@@ -64,7 +64,11 @@ extern mcp_serve_loop
 
 section .rodata
 str_version:
+%ifdef AARCH64
+    db "Assemblium 0.10.1 (arm64, pure assembly, 0 C/libc)", 10, 0
+%else
     db "Assemblium 0.10.1 (x86-64, pure NASM assembly, 0 C/libc)", 10, 0
+%endif
 str_usage:
     db "Usage: assemblium [OPTIONS] [URL] | assemblium serve --port <N> [--workers <K>]", 10
     db "Options:", 10
@@ -104,7 +108,11 @@ str_usage:
     db "  --display <auto|x11|wayland>  Select raw display wire protocol backend", 10
     db "  --sandbox / --no-sandbox      Force or opt-out of seccomp-bpf sandbox", 10
     db "  --insecure                    Disable X.509 cert verification (opt-in)", 10
+%ifdef AARCH64
+    db "  --js-bench                    Benchmark pure-ASM JS interpreter vs arm64 JIT", 10
+%else
     db "  --js-bench                    Benchmark pure-ASM JS interpreter vs x86-64 JIT", 10
+%endif
     db "  --devtools / --devtools-tab   Open GUI with F12 DevTools drawer active", 10
     db "  --load-extension=<dir>        Load unpacked Chrome Manifest V3 extension(s)", 10
     db "  --find <query>                Open Ctrl+F Find Bar with query", 10
@@ -179,7 +187,11 @@ str_err_sbx:    db "assemblium: failed to install seccomp-bpf sandbox", 10, 0
 str_cdp_ready:  db "DevTools listening on ws://127.0.0.1:", 0
 str_cdp_tail:   db "/devtools/browser/1", 10, 0
 
+%ifdef AARCH64
+str_bench_hdr:  db "=== Assemblium Pure-ASM arm64 JS JIT Benchmark ===", 10, 0
+%else
 str_bench_hdr:  db "=== Assemblium Pure-ASM x86-64 JS JIT Benchmark ===", 10, 0
+%endif
 str_bench_int:  db "Interpreter (ASM): ", 0
 str_bench_jit:  db "Native JIT (W^X):  ", 0
 str_bench_us:   db " us  (result=", 0
@@ -278,15 +290,31 @@ about_html_p1:
     db "</style></head><body>"
     db "<div class='hero'><center>"
     db "<h1>Assemblium v0.10.1</h1>"
+%ifdef AARCH64
+    db "<p class='dim'>100% Pure arm64 Assembly Web Browser &mdash; 1.1 MB Static ELF, Zero C/Rust, Zero libc, Zero Shared Libraries</p>"
+%else
     db "<p class='dim'>100% Pure x86-64 NASM Assembly Web Browser &mdash; Under 1 MB Static ELF, Zero C/Rust, Zero libc, Zero Shared Libraries</p>"
+%endif
     db "<p class='ok'>Static ELF: ", 0
 about_html_p2:
     db " KB (", 0
 about_html_p3:
     db " bytes) &middot; 0 Shared Libraries &middot; CPU: ", 0
+%ifdef AARCH64
+about_html_simd_full: db "NEON + AES + PMULL", 0
+%else
 about_html_simd_full: db "SSE2 + AVX2 + AES-NI + PCLMULQDQ", 0
+%endif
+%ifdef AARCH64
+about_html_simd_avx2: db "NEON", 0
+%else
 about_html_simd_avx2: db "SSE2 + AVX2", 0
+%endif
+%ifdef AARCH64
+about_html_simd_sse2: db "NEON", 0
+%else
 about_html_simd_sse2: db "SSE2", 0
+%endif
 about_html_p3b:
     db " &middot; Threads: ", 0
 about_html_p3c:
@@ -299,7 +327,11 @@ about_html_p3c:
     db "<p><span class='ok'>AI Agents &amp; Scraping:</span> Set-of-Mark (--screenshot-som), 10-Tool MCP, Playwright CDP, Serve API &amp; Proxies</p>"
     db "</div>"
     db "<div class='card'><h2>JIT Compilers, Media &amp; Web Standards</h2>"
+%ifdef AARCH64
+    db "<p><span class='cy'>WebGPU NEON + WASI + JS JIT:</span> 3 strict W^X JITs &mdash; WGSL NEON 3D, DOOM (1,614 FPS), SQLite 3.55, 99.87% WASM</p>"
+%else
     db "<p><span class='cy'>WebGPU AVX2 + WASI + JS JIT:</span> 3 strict W^X JITs &mdash; WGSL AVX2/FMA 3D, DOOM (1,614 FPS), SQLite 3.55, 99.87% WASM</p>"
+%endif
     db "<p><span class='cy'>Real Web Media &amp; PDF:</span> H.264 Main CABAC + AAC-LC + fMP4 MSE + Built-In PDF 1.4-1.7 Renderer</p>"
     db "<p><span class='cy'>ES2022+ &amp; Frameworks:</span> 86.5% TC39 Test262 (173/200), unmodified React 18, Preact 10, htmx 2 &amp; live SPAs</p>"
     db "<p><span class='cy'>Chrome-Grade CSS4 &amp; Acid2:</span> @layer/@supports/Nesting/oklch/RTL Arabic BiDi + Canonical Acid2 (0 red px)</p>"
@@ -312,9 +344,17 @@ about_html_p3c:
     db "<p><a href='https://cloudflare.com/'>Cloudflare (Live HTTP/3 + Brotli)</a> &middot; <a href='https://htmx.org/'>htmx.org</a></p>"
     db "</div>"
     db "<div class='card'><h2>Third-Party Proofs &amp; Built-In Demos</h2>"
+%ifdef AARCH64
+    db "<p><a href='file://demo/doom_real.html'>Real Unmodified DOOM</a> &middot; <a href='file://demo/webgpu.html'>WebGPU NEON 3D</a> &middot; <a href='file://demo/video_mp4.html'>H.264 MP4 Video</a></p>"
+%else
     db "<p><a href='file://demo/doom_real.html'>Real Unmodified DOOM</a> &middot; <a href='file://demo/webgpu.html'>WebGPU AVX2 3D</a> &middot; <a href='file://demo/video_mp4.html'>H.264 MP4 Video</a></p>"
+%endif
     db "<p><a href='file://demo/webrtc_video.html'>WebRTC Video Call</a> &middot; <a href='file://tests/fixtures/acid2_w3c.html'>Canonical W3C Acid2</a> &middot; <a href='file://demo/offline_pwa.html'>Offline PWA</a></p>"
+%ifdef AARCH64
+    db "<p><a href='file://demo/webgl.html'>NEON 3D WebGL</a> &middot; <a href='file://demo/wasm_demo.html'>WASM Mandelbrot</a> &middot; <a href='file://demo/raycaster.html'>3D Raycaster</a></p>"
+%else
     db "<p><a href='file://demo/webgl.html'>SSE2 3D WebGL</a> &middot; <a href='file://demo/wasm_demo.html'>WASM Mandelbrot</a> &middot; <a href='file://demo/raycaster.html'>3D Raycaster</a></p>"
+%endif
     db "<p><a href='file://demo/audio.html'>Web Audio DSP</a> &middot; <a href='file://demo/video.html'>VP8 WebM</a> &middot; <a href='file://tests/fixtures/acid1_w3c.htm'>Canonical W3C Acid1</a></p>"
     db "</div></div></body></html>", 0
 

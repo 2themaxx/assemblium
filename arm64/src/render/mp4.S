@@ -10,6 +10,12 @@
 // 4 <video>/<audio> slots AND 8 MediaSource (MSE) slots.
 // Zero C, zero libc, zero external libraries.
 
+.weak aac_ctx_new
+.weak aac_ctx_free
+.weak aac_init_asc
+.weak aac_decode_frame
+.weak aac_get_info
+
 // ============================================================================
 // Constants & Struct Layouts
 // ============================================================================
@@ -2348,8 +2354,7 @@ mse_free_slot.f1:
 mse_free_slot.f2:
     ldr x0, [x19, #96]    // mov rdi, [rbx + MSE_AAC_CTX]
     cbz x0, mse_free_slot.clr
-    adrp x8, aac_ctx_free
-    add x8, x8, :lo12:aac_ctx_free
+    ldr x8, =aac_ctx_free
     cbz x8, mse_free_slot.clr
     callr x8
 mse_free_slot.clr:
@@ -2902,22 +2907,19 @@ mse_parse_moov.a_esz:
     // cmp qword [rbx + MSE_AAC_CTX], 0
     ldr x14, [x19, #96]
     cbnz x14, mse_parse_moov.a_init_asc
-    adrp x8, aac_ctx_new
-    add x8, x8, :lo12:aac_ctx_new
+    ldr x8, =aac_ctx_new
     cbz x8, mse_parse_moov.trk_next
     callr x8
     cbz x8, mse_parse_moov.trk_next
     str x8, [x19, #96]    // mov [rbx + MSE_AAC_CTX], rax
 mse_parse_moov.a_init_asc:
-    adrp x8, aac_init_asc
-    add x8, x8, :lo12:aac_init_asc
+    ldr x8, =aac_init_asc
     cbz x8, mse_parse_moov.trk_next
     ldr x0, [x19, #96]    // mov rdi, [rbx + MSE_AAC_CTX]
     add x1, x19, #112    // lea rsi, [rbx + MSE_ASC_BUF]
     ldr w2, [x19, #108]    // mov edx, [rbx + MSE_ASC_LEN]
     callr x8
-    adrp x8, aac_get_info
-    add x8, x8, :lo12:aac_get_info
+    ldr x8, =aac_get_info
     cbz x8, mse_parse_moov.a_alloc_pcm
     ldr x0, [x19, #96]    // mov rdi, [rbx + MSE_AAC_CTX]
     add x1, x19, #48    // lea rsi, [rbx + MSE_AUD_RATE]
@@ -3287,8 +3289,7 @@ mse_parse_moof.dec_aud_s:
     // cmp qword [rbx + MSE_AUD_PCM], 0
     ldr x14, [x19, #80]
     cbz x14, mse_parse_moof.s_pop
-    adrp x8, aac_decode_frame
-    add x8, x8, :lo12:aac_decode_frame
+    ldr x8, =aac_decode_frame
     cbz x8, mse_parse_moof.s_pop
     ldr w3, [x19, #56]    // mov ecx, [rbx + MSE_AUD_SAMPLES]
     mov w4, #0x80000    // mov r8d, MSE_PCM_CAP_BYTES / 2

@@ -3536,2556 +3536,524 @@ da_put_vec.two:
 // Intel syntax in out_buf (caller supplies >= 80 bytes). Never reads past max_len;
 // falls back to "db 0xXX" (len=1) for any unrecognized or truncated byte.
 // ============================================================================
+// arm64 build: decodes the instructions that the three JITs emit (x0 = code base,
+// x1 = offset, x2 = length, x3 = text buffer) -> x8 = 4, or 0 past the end.
+// Branch targets are printed as offsets in the function. Anything else is ".inst".
 disasm_x64_one:
-    cmp x1, x2
-    b.lo disasm_x64_one.start
     strb wzr, [x3]
-    mov w8, #0
-    return
-disasm_x64_one.start:
-    stp x19, x20, [x28, #-16]!
-    stp x22, x21, [x28, #-16]!
-    stp x24, x23, [x28, #-16]!
-    sub x28, x28, #40    // 6 pushes + 40 + 8 ret = 96 (16-byte aligned!)
-
-// Stack locals:
-// [rsp + 0]  = dword op (primary opcode after prefixes)
-// [rsp + 4]  = dword modrm_or_op2
-// [rsp + 8]  = qword tmp1
-// [rsp + 16] = qword tmp2
-// [rsp + 24] = dword pfx (0, 0x66, 0xF2, 0xF3)
-// [rsp + 28] = dword rex (0 or 0x40..0x4F)
-// [rsp + 32] = dword op2 (saved for SSE/0F)
-    mov x21, x0    // code_base
-    mov x22, x1    // start_off
-    mov x23, x2    // max_len
-    mov x24, x3    // out_buf_start
-    mov x19, x1    // cur_off
-    mov x20, x3    // out_cur
-
-    str wzr, [x28, #24]    // pfx = 0
-    str wzr, [x28, #28]    // rex = 0
-
-    ldrb w8, [x21, x19]
-    add x19, x19, #1
-
-// --- VEX 2-byte (0xC5) / 3-byte (0xC4) AVX2 / FMA prefix ---
-    and w14, w8, #0xff
-    cmp w14, #197
-    b.eq disasm_x64_one.vex2
-    and w14, w8, #0xff
-    cmp w14, #196
-    b.eq disasm_x64_one.vex3
-
-// --- Optional SSE/operand legacy prefix: 0x66, 0xF2, 0xF3 ---
-    and w14, w8, #0xff
-    cmp w14, #242
-    b.eq disasm_x64_one.got_pfx
-    and w14, w8, #0xff
-    cmp w14, #243
-    b.eq disasm_x64_one.got_pfx
-    and w14, w8, #0xff
-    cmp w14, #102
-    b.ne disasm_x64_one.chk_rex
-disasm_x64_one.got_pfx:
-    str w8, [x28, #24]
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrb w8, [x21, x19]
-    add x19, x19, #1
-
-// --- Optional REX prefix: 0x40..0x4F ---
-disasm_x64_one.chk_rex:
-    and w14, w8, #0xff
-    cmp w14, #64
-    b.lo disasm_x64_one.got_op
-    and w14, w8, #0xff
-    cmp w14, #79
-    b.hi disasm_x64_one.got_op
-    str w8, [x28, #28]
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrb w8, [x21, x19]
-    add x19, x19, #1
-
-disasm_x64_one.got_op:
-    str w8, [x28]    // primary opcode
-
-// If a legacy SSE prefix (66/F2/F3) was present, require 0x0F escape
-    ldr w14, [x28, #24]
-    cbz w14, disasm_x64_one.no_pfx_dispatch
-    and w14, w8, #0xff
-    cmp w14, #15
-    b.ne disasm_x64_one.unknown
-    b disasm_x64_one.sse_0f
-
-disasm_x64_one.no_pfx_dispatch:
-// --- 0x0F two-byte escape (with or without REX) ---
-    and w14, w8, #0xff
-    cmp w14, #15
-    b.eq disasm_x64_one.esc_0f
-
-// --- 0x50..0x57: push r64 (respects REX.B) ---
-    and w14, w8, #0xff
-    cmp w14, #80
-    b.lo disasm_x64_one.chk_single
-    and w14, w8, #0xff
-    cmp w14, #87
-    b.hi disasm_x64_one.chk_pop
-    mov x0, x20
-    adrp x1, da_s_push
-    add x1, x1, :lo12:da_s_push
-    mov w3, #5
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28]
-    and w1, w1, #0x7
-    ldr w2, [x28, #28]
-    and w2, w2, #0x1
-    lsl w2, w2, #3
-    orr w1, w1, w2
-    call da_put_reg64
-    mov x20, x8
-    b disasm_x64_one.finish
-
-// --- 0x58..0x5F: pop r64 (respects REX.B) ---
-disasm_x64_one.chk_pop:
-    and w14, w8, #0xff
-    cmp w14, #95
-    b.hi disasm_x64_one.chk_single
-    mov x0, x20
-    adrp x1, da_s_pop
-    add x1, x1, :lo12:da_s_pop
-    mov w3, #4
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28]
-    and w1, w1, #0x7
-    ldr w2, [x28, #28]
-    and w2, w2, #0x1
-    lsl w2, w2, #3
-    orr w1, w1, w2
-    call da_put_reg64
-    mov x20, x8
-    b disasm_x64_one.finish
-
-disasm_x64_one.chk_single:
-// --- 0x90: nop ---
-    and w14, w8, #0xff
-    cmp w14, #144
-    b.ne disasm_x64_one.chk_cqo
-    mov x0, x20
-    adrp x1, da_s_nop
-    add x1, x1, :lo12:da_s_nop
-    mov w3, #3
-    call da_puts
-    mov x20, x8
-    b disasm_x64_one.finish
-
-disasm_x64_one.chk_cqo:
-// --- 0x99: cqo (REX.W) / cdq (no REX.W) ---
-    and w14, w8, #0xff
-    cmp w14, #153
-    b.ne disasm_x64_one.chk_ret
-    mov x0, x20
-    adrp x1, da_s_cdq
-    add x1, x1, :lo12:da_s_cdq
-    ldr w14, [x28, #28]
-    tst w14, #0x8
-    b.eq disasm_x64_one.cqo_put
-    adrp x1, da_s_cqo
-    add x1, x1, :lo12:da_s_cqo
-disasm_x64_one.cqo_put:
-    mov w3, #3
-    call da_puts
-    mov x20, x8
-    b disasm_x64_one.finish
-
-disasm_x64_one.chk_ret:
-// --- 0xC3: ret ---
-    and w14, w8, #0xff
-    cmp w14, #195
-    b.ne disasm_x64_one.chk_leave
-    mov x0, x20
-    adrp x1, da_s_ret
-    add x1, x1, :lo12:da_s_ret
-    mov w3, #3
-    call da_puts
-    mov x20, x8
-    b disasm_x64_one.finish
-
-disasm_x64_one.chk_leave:
-// --- 0xC9: leave ---
-    and w14, w8, #0xff
-    cmp w14, #201
-    b.ne disasm_x64_one.chk_push8
-    mov x0, x20
-    adrp x1, da_s_leave
-    add x1, x1, :lo12:da_s_leave
-    mov w3, #5
-    call da_puts
-    mov x20, x8
-    b disasm_x64_one.finish
-
-disasm_x64_one.chk_push8:
-// --- 0x6A imm8: push imm8 ---
-    and w14, w8, #0xff
-    cmp w14, #106
-    b.ne disasm_x64_one.chk_mov_imm
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrsb x1, [x21, x19]
-    add x19, x19, #1
-    str x1, [x28, #8]
-    mov x0, x20
-    adrp x1, da_s_push
-    add x1, x1, :lo12:da_s_push
-    mov w3, #5
-    call da_puts
-    mov x0, x8
-    ldr x1, [x28, #8]
-    mov w2, #0
-    call da_put_shex
-    mov x20, x8
-    b disasm_x64_one.finish
-
-disasm_x64_one.chk_mov_imm:
-// --- 0xB8..0xBF: movabs r64, imm64 (if REX.W) or mov r32, imm32 ---
-    and w14, w8, #0xff
-    cmp w14, #184
-    b.lo disasm_x64_one.chk_mov_mr
-    and w14, w8, #0xff
-    cmp w14, #191
-    b.hi disasm_x64_one.chk_mov_mr
-    ldr w14, [x28, #28]
-    tst w14, #0x8
-    b.ne disasm_x64_one.movabs64
-    add x3, x19, #4
-    cmp x3, x23
-    b.hi disasm_x64_one.unknown
-    ldr w8, [x21, x19]
-    add x19, x19, #4
-    str x8, [x28, #8]
-    mov x0, x20
-    adrp x1, da_s_mov
-    add x1, x1, :lo12:da_s_mov
-    mov w3, #4
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28]
-    and w1, w1, #0x7
-    ldr w2, [x28, #28]
-    and w2, w2, #0x1
-    lsl w2, w2, #3
-    orr w1, w1, w2
-    call da_put_reg32
-    mov x0, x8
-    adrp x1, da_s_comma_sp
-    add x1, x1, :lo12:da_s_comma_sp
-    mov w3, #2
-    call da_puts
-    mov x0, x8
-    ldr x1, [x28, #8]
-    mov w2, #1
-    call da_put_hex
-    mov x20, x8
-    b disasm_x64_one.finish
-disasm_x64_one.movabs64:
-    add x3, x19, #8
-    cmp x3, x23
-    b.hi disasm_x64_one.unknown
-    ldr x8, [x21, x19]
-    add x19, x19, #8
-    str x8, [x28, #8]
-    mov x0, x20
-    adrp x1, da_s_movabs
-    add x1, x1, :lo12:da_s_movabs
-    mov w3, #7
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28]
-    and w1, w1, #0x7
-    ldr w2, [x28, #28]
-    and w2, w2, #0x1
-    lsl w2, w2, #3
-    orr w1, w1, w2
-    call da_put_reg64
-    mov x0, x8
-    adrp x1, da_s_comma_sp
-    add x1, x1, :lo12:da_s_comma_sp
-    mov w3, #2
-    call da_puts
-    mov x0, x8
-    ldr x1, [x28, #8]
-    mov w2, #1
-    call da_put_hex
-    mov x20, x8
-    b disasm_x64_one.finish
-
-disasm_x64_one.chk_mov_mr:
-// --- 0x89 /r: mov r/m, r ---
-    and w14, w8, #0xff
-    cmp w14, #137
-    b.ne disasm_x64_one.chk_mov_rm
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrb w8, [x21, x19]
-    add x19, x19, #1
-    str w8, [x28, #4]
-    mov x0, x20
-    adrp x1, da_s_mov
-    add x1, x1, :lo12:da_s_mov
-    mov w3, #4
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    ldr w2, [x28, #28]
-    call disasm_x64_one.emit_rm_gpr
-    cbz x8, disasm_x64_one.unknown
-    mov x0, x8
-    adrp x1, da_s_comma_sp
-    add x1, x1, :lo12:da_s_comma_sp
-    mov w3, #2
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    lsr w1, w1, #3
-    and w1, w1, #0x7
-    ldr w2, [x28, #28]
-    mov w3, w2
-    and w3, w3, #0x4
-    lsl w3, w3, #1
-    orr w1, w1, w3
-    call da_put_gpr
-    mov x20, x8
-    b disasm_x64_one.finish
-
-disasm_x64_one.chk_mov_rm:
-// --- 0x8B /r: mov r, r/m ---
-    and w14, w8, #0xff
-    cmp w14, #139
-    b.ne disasm_x64_one.chk_lea
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrb w8, [x21, x19]
-    add x19, x19, #1
-    str w8, [x28, #4]
-    mov x0, x20
-    adrp x1, da_s_mov
-    add x1, x1, :lo12:da_s_mov
-    mov w3, #4
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    lsr w1, w1, #3
-    and w1, w1, #0x7
-    ldr w2, [x28, #28]
-    mov w3, w2
-    and w3, w3, #0x4
-    lsl w3, w3, #1
-    orr w1, w1, w3
-    call da_put_gpr
-    mov x0, x8
-    adrp x1, da_s_comma_sp
-    add x1, x1, :lo12:da_s_comma_sp
-    mov w3, #2
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    ldr w2, [x28, #28]
-    call disasm_x64_one.emit_rm_gpr
-    cbz x8, disasm_x64_one.unknown
-    mov x20, x8
-    b disasm_x64_one.finish
-
-disasm_x64_one.chk_lea:
-// --- 0x8D /r: lea r, m ---
-    and w14, w8, #0xff
-    cmp w14, #141
-    b.ne disasm_x64_one.chk_test
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrb w8, [x21, x19]
-    mov w3, w8
-    and w3, w3, #0xc0
-    cmp w3, #192
-    b.eq disasm_x64_one.unknown
-    add x19, x19, #1
-    str w8, [x28, #4]
-    mov x0, x20
-    adrp x1, da_s_lea
-    add x1, x1, :lo12:da_s_lea
-    mov w3, #4
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    lsr w1, w1, #3
-    and w1, w1, #0x7
-    ldr w2, [x28, #28]
-    mov w3, w2
-    and w3, w3, #0x4
-    lsl w3, w3, #1
-    orr w1, w1, w3
-    call da_put_gpr
-    mov x0, x8
-    adrp x1, da_s_comma_sp
-    add x1, x1, :lo12:da_s_comma_sp
-    mov w3, #2
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    ldr w2, [x28, #28]
-    call disasm_x64_one.emit_rm_gpr
-    cbz x8, disasm_x64_one.unknown
-    mov x20, x8
-    b disasm_x64_one.finish
-
-disasm_x64_one.chk_test:
-// --- 0x85 /r: test r/m, r ---
-    and w14, w8, #0xff
-    cmp w14, #133
-    b.ne disasm_x64_one.chk_alu_mr
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrb w8, [x21, x19]
-    add x19, x19, #1
-    str w8, [x28, #4]
-    mov x0, x20
-    adrp x1, da_s_test
-    add x1, x1, :lo12:da_s_test
-    mov w3, #5
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    ldr w2, [x28, #28]
-    call disasm_x64_one.emit_rm_gpr
-    cbz x8, disasm_x64_one.unknown
-    mov x0, x8
-    adrp x1, da_s_comma_sp
-    add x1, x1, :lo12:da_s_comma_sp
-    mov w3, #2
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    lsr w1, w1, #3
-    and w1, w1, #0x7
-    ldr w2, [x28, #28]
-    mov w3, w2
-    and w3, w3, #0x4
-    lsl w3, w3, #1
-    orr w1, w1, w3
-    call da_put_gpr
-    mov x20, x8
-    b disasm_x64_one.finish
-
-disasm_x64_one.chk_alu_mr:
-// --- {01,09,11,19,21,29,31,39} /r: alu r/m, r ---
-    mov w3, w8
-    mov w13, #199
-    and w3, w3, w13
-    cmp w3, #1
-    b.ne disasm_x64_one.chk_alu_rm
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrb w2, [x21, x19]
-    add x19, x19, #1
-    str w2, [x28, #4]
-    lsr w8, w8, #3
-    and w8, w8, #0x7
-    adrp x3, da_alu_len
-    add x3, x3, :lo12:da_alu_len
-    ldrb w3, [x3, x8]
-    adrp x1, da_alu_tab
-    add x1, x1, :lo12:da_alu_tab
-    add x1, x1, x8, lsl #2
-    mov x0, x20
-    call da_puts
-    mov w14, #32
-    strb w14, [x8]
-    add x0, x8, #1
-    ldr w1, [x28, #4]
-    ldr w2, [x28, #28]
-    call disasm_x64_one.emit_rm_gpr
-    cbz x8, disasm_x64_one.unknown
-    mov x0, x8
-    adrp x1, da_s_comma_sp
-    add x1, x1, :lo12:da_s_comma_sp
-    mov w3, #2
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    lsr w1, w1, #3
-    and w1, w1, #0x7
-    ldr w2, [x28, #28]
-    mov w3, w2
-    and w3, w3, #0x4
-    lsl w3, w3, #1
-    orr w1, w1, w3
-    call da_put_gpr
-    mov x20, x8
-    b disasm_x64_one.finish
-
-disasm_x64_one.chk_alu_rm:
-// --- {03,0B,13,1B,23,2B,33,3B} /r: alu r, r/m ---
-    mov w3, w8
-    mov w13, #199
-    and w3, w3, w13
-    cmp w3, #3
-    b.ne disasm_x64_one.chk_alu_i8
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrb w2, [x21, x19]
-    add x19, x19, #1
-    str w2, [x28, #4]
-    lsr w8, w8, #3
-    and w8, w8, #0x7
-    adrp x3, da_alu_len
-    add x3, x3, :lo12:da_alu_len
-    ldrb w3, [x3, x8]
-    adrp x1, da_alu_tab
-    add x1, x1, :lo12:da_alu_tab
-    add x1, x1, x8, lsl #2
-    mov x0, x20
-    call da_puts
-    mov w14, #32
-    strb w14, [x8]
-    add x0, x8, #1
-    ldr w1, [x28, #4]
-    lsr w1, w1, #3
-    and w1, w1, #0x7
-    ldr w2, [x28, #28]
-    mov w3, w2
-    and w3, w3, #0x4
-    lsl w3, w3, #1
-    orr w1, w1, w3
-    call da_put_gpr
-    mov x0, x8
-    adrp x1, da_s_comma_sp
-    add x1, x1, :lo12:da_s_comma_sp
-    mov w3, #2
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    ldr w2, [x28, #28]
-    call disasm_x64_one.emit_rm_gpr
-    cbz x8, disasm_x64_one.unknown
-    mov x20, x8
-    b disasm_x64_one.finish
-
-disasm_x64_one.chk_alu_i8:
-// --- 0x83 /reg imm8: alu r/m, imm8 ---
-    and w14, w8, #0xff
-    cmp w14, #131
-    b.ne disasm_x64_one.chk_alu_i32
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrb w2, [x21, x19]
-    add x19, x19, #1
-    str w2, [x28, #4]
-    mov w8, w2
-    lsr w8, w8, #3
-    and w8, w8, #0x7
-    adrp x3, da_alu_len
-    add x3, x3, :lo12:da_alu_len
-    ldrb w3, [x3, x8]
-    adrp x1, da_alu_tab
-    add x1, x1, :lo12:da_alu_tab
-    add x1, x1, x8, lsl #2
-    mov x0, x20
-    call da_puts
-    mov w14, #32
-    strb w14, [x8]
-    add x0, x8, #1
-    ldr w1, [x28, #4]
-    ldr w2, [x28, #28]
-    call disasm_x64_one.emit_rm_gpr
-    cbz x8, disasm_x64_one.unknown
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrsb x3, [x21, x19]
-    add x19, x19, #1
-    str x3, [x28, #16]
-    mov x0, x8
-    adrp x1, da_s_comma_sp
-    add x1, x1, :lo12:da_s_comma_sp
-    mov w3, #2
-    call da_puts
-    mov x0, x8
-    ldr x1, [x28, #16]
-    mov w2, #0
-    call da_put_shex
-    mov x20, x8
-    b disasm_x64_one.finish
-
-disasm_x64_one.chk_alu_i32:
-// --- 0x81 /reg imm32: alu r/m, imm32 ---
-    and w14, w8, #0xff
-    cmp w14, #129
-    b.ne disasm_x64_one.chk_mov_i32
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrb w2, [x21, x19]
-    add x19, x19, #1
-    str w2, [x28, #4]
-    mov w8, w2
-    lsr w8, w8, #3
-    and w8, w8, #0x7
-    adrp x3, da_alu_len
-    add x3, x3, :lo12:da_alu_len
-    ldrb w3, [x3, x8]
-    adrp x1, da_alu_tab
-    add x1, x1, :lo12:da_alu_tab
-    add x1, x1, x8, lsl #2
-    mov x0, x20
-    call da_puts
-    mov w14, #32
-    strb w14, [x8]
-    add x0, x8, #1
-    ldr w1, [x28, #4]
-    ldr w2, [x28, #28]
-    call disasm_x64_one.emit_rm_gpr
-    cbz x8, disasm_x64_one.unknown
-    add x3, x19, #4
-    cmp x3, x23
-    b.hi disasm_x64_one.unknown
-    ldrsw x3, [x21, x19]
-    add x19, x19, #4
-    str x3, [x28, #16]
-    mov x0, x8
-    adrp x1, da_s_comma_sp
-    add x1, x1, :lo12:da_s_comma_sp
-    mov w3, #2
-    call da_puts
-    mov x0, x8
-    ldr x1, [x28, #16]
-    mov w2, #0
-    call da_put_shex
-    mov x20, x8
-    b disasm_x64_one.finish
-
-disasm_x64_one.chk_mov_i32:
-// --- 0xC7 /0 imm32: mov r/m, imm32 ---
-    and w14, w8, #0xff
-    cmp w14, #199
-    b.ne disasm_x64_one.chk_f7
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrb w2, [x21, x19]
-    add x19, x19, #1
-    mov w8, w2
-    lsr w8, w8, #3
-    and w8, w8, #0x7
-    cbnz w8, disasm_x64_one.unknown
-    str w2, [x28, #4]
-    mov x0, x20
-    adrp x1, da_s_mov
-    add x1, x1, :lo12:da_s_mov
-    mov w3, #4
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    ldr w2, [x28, #28]
-    call disasm_x64_one.emit_rm_gpr
-    cbz x8, disasm_x64_one.unknown
-    add x3, x19, #4
-    cmp x3, x23
-    b.hi disasm_x64_one.unknown
-    ldrsw x3, [x21, x19]
-    add x19, x19, #4
-    str x3, [x28, #16]
-    mov x0, x8
-    adrp x1, da_s_comma_sp
-    add x1, x1, :lo12:da_s_comma_sp
-    mov w3, #2
-    call da_puts
-    mov x0, x8
-    ldr x1, [x28, #16]
-    mov w2, #0
-    call da_put_shex
-    mov x20, x8
-    b disasm_x64_one.finish
-
-disasm_x64_one.chk_f7:
-// --- 0xFF /2 (call r/m64), /4 (jmp r/m64), /6 (push r/m64) ---
-    and w14, w8, #0xff
-    cmp w14, #255
-    b.ne disasm_x64_one.chk_f7_real
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrb w2, [x21, x19]
-    add x19, x19, #1
-    str w2, [x28, #4]
-    mov w8, w2
-    lsr w8, w8, #3
-    and w8, w8, #0x7
-    cmp w8, #6
-    b.eq disasm_x64_one.ff_push_op
-    cmp w8, #2
-    b.eq disasm_x64_one.ff_call_op
-    b disasm_x64_one.unknown
-disasm_x64_one.ff_push_op:
-    mov x0, x20
-    adrp x1, da_s_push
-    add x1, x1, :lo12:da_s_push
-    mov w3, #5
-    call da_puts
-    b disasm_x64_one.ff_emit_op
-disasm_x64_one.ff_call_op:
-    mov x0, x20
-    adrp x1, da_s_call
-    add x1, x1, :lo12:da_s_call
-    mov w3, #5
-    call da_puts
-disasm_x64_one.ff_emit_op:
-    mov x0, x8
-    ldr w1, [x28, #4]
-    ldr w2, [x28, #28]
-    call disasm_x64_one.emit_rm_gpr
-    cbz x8, disasm_x64_one.unknown
-    mov x20, x8
-    b disasm_x64_one.finish
-
-disasm_x64_one.chk_f7_real:
-// --- 0xF7 /2..7: not/neg/mul/imul/div/idiv r/m ---
-    and w14, w8, #0xff
-    cmp w14, #247
-    b.ne disasm_x64_one.chk_shift_cl
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrb w2, [x21, x19]
-    add x19, x19, #1
-    str w2, [x28, #4]
-    mov w8, w2
-    lsr w8, w8, #3
-    and w8, w8, #0x7
-    cmp w8, #2
-    b.lo disasm_x64_one.unknown
-    adrp x3, da_f7_len
-    add x3, x3, :lo12:da_f7_len
-    ldrb w3, [x3, x8]
-    adrp x1, da_f7_tab
-    add x1, x1, :lo12:da_f7_tab
-    add x1, x1, x8, lsl #2
-    mov x0, x20
-    call da_puts
-    mov w14, #32
-    strb w14, [x8]
-    add x0, x8, #1
-    ldr w1, [x28, #4]
-    ldr w2, [x28, #28]
-    call disasm_x64_one.emit_rm_gpr
-    cbz x8, disasm_x64_one.unknown
-    mov x20, x8
-    b disasm_x64_one.finish
-
-disasm_x64_one.chk_shift_cl:
-// --- 0xD3 /reg: shl/shr/sar r/m, cl ---
-    and w14, w8, #0xff
-    cmp w14, #211
-    b.ne disasm_x64_one.chk_shift_i8
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrb w2, [x21, x19]
-    add x19, x19, #1
-    str w2, [x28, #4]
-    mov w8, w2
-    lsr w8, w8, #3
-    and w8, w8, #0x7
-    adrp x1, da_sh_tab
-    add x1, x1, :lo12:da_sh_tab
-    add x1, x1, x8, lsl #2
-    mov x0, x20
-    mov w3, #4
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    ldr w2, [x28, #28]
-    call disasm_x64_one.emit_rm_gpr
-    cbz x8, disasm_x64_one.unknown
-    mov x0, x8
-    adrp x1, da_s_comma_cl
-    add x1, x1, :lo12:da_s_comma_cl
-    mov w3, #4
-    call da_puts
-    mov x20, x8
-    b disasm_x64_one.finish
-
-disasm_x64_one.chk_shift_i8:
-// --- 0xC1 /reg imm8: shl/shr/sar r/m, imm8 ---
-    and w14, w8, #0xff
-    cmp w14, #193
-    b.ne disasm_x64_one.chk_jcc8
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrb w2, [x21, x19]
-    add x19, x19, #1
-    str w2, [x28, #4]
-    mov w8, w2
-    lsr w8, w8, #3
-    and w8, w8, #0x7
-    adrp x1, da_sh_tab
-    add x1, x1, :lo12:da_sh_tab
-    add x1, x1, x8, lsl #2
-    mov x0, x20
-    mov w3, #4
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    ldr w2, [x28, #28]
-    call disasm_x64_one.emit_rm_gpr
-    cbz x8, disasm_x64_one.unknown
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrb w3, [x21, x19]
-    add x19, x19, #1
-    str x3, [x28, #16]
-    mov x0, x8
-    adrp x1, da_s_comma_sp
-    add x1, x1, :lo12:da_s_comma_sp
-    mov w3, #2
-    call da_puts
-    mov x0, x8
-    ldr x1, [x28, #16]
-    mov w2, #1
-    call da_put_hex
-    mov x20, x8
-    b disasm_x64_one.finish
-
-disasm_x64_one.chk_jcc8:
-// --- 0x70..0x7F rel8: jcc rel8 ---
-    and w14, w8, #0xff
-    cmp w14, #112
-    b.lo disasm_x64_one.chk_jmp8
-    and w14, w8, #0xff
-    cmp w14, #127
-    b.hi disasm_x64_one.chk_jmp8
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrsb x1, [x21, x19]
-    add x19, x19, #1
-    str x1, [x28, #8]
-    mov w14, #106
-    strb w14, [x20]
-    add x20, x20, #1
-    ldr w8, [x28]
-    and w8, w8, #0xf
-    adrp x3, da_cc_len
-    add x3, x3, :lo12:da_cc_len
-    ldrb w3, [x3, x8]
-    adrp x1, da_cc_tab
-    add x1, x1, :lo12:da_cc_tab
-    add x1, x1, x8, lsl #1
-    mov x0, x20
-    call da_puts
-    mov w14, #32
-    strb w14, [x8]
-    add x0, x8, #1
-    ldr x1, [x28, #8]
-    mov w2, #1
-    call da_put_shex
-    mov x20, x8
-    b disasm_x64_one.finish
-
-disasm_x64_one.chk_jmp8:
-// --- 0xEB rel8: jmp rel8 ---
-    and w14, w8, #0xff
-    cmp w14, #235
-    b.ne disasm_x64_one.chk_call32
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrsb x1, [x21, x19]
-    add x19, x19, #1
-    str x1, [x28, #8]
-    mov x0, x20
-    adrp x1, da_s_jmp
-    add x1, x1, :lo12:da_s_jmp
-    mov w3, #4
-    call da_puts
-    mov x0, x8
-    ldr x1, [x28, #8]
-    mov w2, #1
-    call da_put_shex
-    mov x20, x8
-    b disasm_x64_one.finish
-
-disasm_x64_one.chk_call32:
-// --- 0xE8 rel32: call rel32 ---
-    and w14, w8, #0xff
-    cmp w14, #232
-    b.ne disasm_x64_one.chk_jmp32
-    add x3, x19, #4
-    cmp x3, x23
-    b.hi disasm_x64_one.unknown
-    ldrsw x1, [x21, x19]
-    add x19, x19, #4
-    str x1, [x28, #8]
-    mov x0, x20
-    adrp x1, da_s_call
-    add x1, x1, :lo12:da_s_call
-    mov w3, #5
-    call da_puts
-    mov x0, x8
-    ldr x1, [x28, #8]
-    mov w2, #1
-    call da_put_shex
-    mov x20, x8
-    b disasm_x64_one.finish
-
-disasm_x64_one.chk_jmp32:
-// --- 0xE9 rel32: jmp rel32 ---
-    and w14, w8, #0xff
-    cmp w14, #233
-    b.ne disasm_x64_one.chk_ff
-    add x3, x19, #4
-    cmp x3, x23
-    b.hi disasm_x64_one.unknown
-    ldrsw x1, [x21, x19]
-    add x19, x19, #4
-    str x1, [x28, #8]
-    mov x0, x20
-    adrp x1, da_s_jmp
-    add x1, x1, :lo12:da_s_jmp
-    mov w3, #4
-    call da_puts
-    mov x0, x8
-    ldr x1, [x28, #8]
-    mov w2, #1
-    call da_put_shex
-    mov x20, x8
-    b disasm_x64_one.finish
-
-disasm_x64_one.chk_ff:
-// --- 0xFF /0 (inc), /1 (dec), /2 (call r/m64), /4 (jmp r/m64) ---
-    and w14, w8, #0xff
-    cmp w14, #255
-    b.ne disasm_x64_one.unknown
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrb w8, [x21, x19]
-    add x19, x19, #1
-    str w8, [x28, #4]
-    mov w3, w8
-    lsr w3, w3, #3
-    and w3, w3, #0x7
-    cbz w3, disasm_x64_one.ff_inc
-    cmp w3, #1
-    b.eq disasm_x64_one.ff_dec
-    cmp w3, #2
-    b.eq disasm_x64_one.ff_call
-    cmp w3, #4
-    b.eq disasm_x64_one.ff_jmp
-    b disasm_x64_one.unknown
-disasm_x64_one.ff_inc:
-    mov x0, x20
-    adrp x1, da_s_inc
-    add x1, x1, :lo12:da_s_inc
-    mov w3, #4
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    ldr w2, [x28, #28]
-    call disasm_x64_one.emit_rm_gpr
-    cbz x8, disasm_x64_one.unknown
-    mov x20, x8
-    b disasm_x64_one.finish
-disasm_x64_one.ff_dec:
-    mov x0, x20
-    adrp x1, da_s_dec
-    add x1, x1, :lo12:da_s_dec
-    mov w3, #4
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    ldr w2, [x28, #28]
-    call disasm_x64_one.emit_rm_gpr
-    cbz x8, disasm_x64_one.unknown
-    mov x20, x8
-    b disasm_x64_one.finish
-disasm_x64_one.ff_call:
-    mov x0, x20
-    adrp x1, da_s_call
-    add x1, x1, :lo12:da_s_call
-    mov w3, #5
-    call da_puts
-    b disasm_x64_one.ff_rm64
-disasm_x64_one.ff_jmp:
-    mov x0, x20
-    adrp x1, da_s_jmp
-    add x1, x1, :lo12:da_s_jmp
-    mov w3, #4
-    call da_puts
-disasm_x64_one.ff_rm64:
-    mov x0, x8
-    ldr w1, [x28, #4]
-    ldr w2, [x28, #28]
-    orr w2, w2, #0x8    // call/jmp r/m64 is always 64-bit
-    call disasm_x64_one.emit_rm_gpr
-    cbz x8, disasm_x64_one.unknown
-    mov x20, x8
-    b disasm_x64_one.finish
-
-// ========================================================================
-// 0x0F Two-Byte Escape (No 66/F2/F3 prefix; optional REX in [rsp+28])
-// ========================================================================
-disasm_x64_one.esc_0f:
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrb w8, [x21, x19]
-    add x19, x19, #1
-    str w8, [x28, #32]    // op2
-
-// 0x0F 0x80..0x8F rel32: jcc rel32
-    and w14, w8, #0xff
-    cmp w14, #128
-    b.lo disasm_x64_one.esc_0f_cmov
-    and w14, w8, #0xff
-    cmp w14, #143
-    b.hi disasm_x64_one.esc_0f_setcc
-    add x3, x19, #4
-    cmp x3, x23
-    b.hi disasm_x64_one.unknown
-    ldrsw x1, [x21, x19]
-    add x19, x19, #4
-    str x1, [x28, #8]
-    mov w14, #106
-    strb w14, [x20]
-    add x20, x20, #1
-    ldr w8, [x28, #32]
-    and w8, w8, #0xf
-    adrp x3, da_cc_len
-    add x3, x3, :lo12:da_cc_len
-    ldrb w3, [x3, x8]
-    adrp x1, da_cc_tab
-    add x1, x1, :lo12:da_cc_tab
-    add x1, x1, x8, lsl #1
-    mov x0, x20
-    call da_puts
-    mov w14, #32
-    strb w14, [x8]
-    add x0, x8, #1
-    ldr x1, [x28, #8]
-    mov w2, #1
-    call da_put_shex
-    mov x20, x8
-    b disasm_x64_one.finish
-
-disasm_x64_one.esc_0f_cmov:
-// 0x0F 0x40..0x4F /r: cmovcc r, r/m
-    and w14, w8, #0xff
-    cmp w14, #64
-    b.lo disasm_x64_one.esc_0f_sse_np
-    and w14, w8, #0xff
-    cmp w14, #79
-    b.hi disasm_x64_one.esc_0f_sse_np
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrb w3, [x21, x19]
-    add x19, x19, #1
-    str w3, [x28, #4]
-    mov x0, x20
-    adrp x1, da_s_cmov
-    add x1, x1, :lo12:da_s_cmov
-    mov w3, #4
-    call da_puts
-    mov x0, x8
-    ldr w8, [x28, #32]
-    and w8, w8, #0xf
-    adrp x3, da_cc_len
-    add x3, x3, :lo12:da_cc_len
-    ldrb w3, [x3, x8]
-    adrp x1, da_cc_tab
-    add x1, x1, :lo12:da_cc_tab
-    add x1, x1, x8, lsl #1
-    call da_puts
-    mov w14, #32
-    strb w14, [x8]
-    add x0, x8, #1
-    ldr w1, [x28, #4]
-    lsr w1, w1, #3
-    and w1, w1, #0x7
-    ldr w2, [x28, #28]
-    mov w3, w2
-    and w3, w3, #0x4
-    lsl w3, w3, #1
-    orr w1, w1, w3
-    call da_put_gpr
-    mov x0, x8
-    adrp x1, da_s_comma_sp
-    add x1, x1, :lo12:da_s_comma_sp
-    mov w3, #2
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    ldr w2, [x28, #28]
-    call disasm_x64_one.emit_rm_gpr
-    cbz x8, disasm_x64_one.unknown
-    mov x20, x8
-    b disasm_x64_one.finish
-
-disasm_x64_one.esc_0f_sse_np:
-// Unprefixed 0F SSE ops: ucomiss(2E), comiss(2F), xorps(57), andps(54), movaps(28/29)
-    and w14, w8, #0xff
-    cmp w14, #46
-    b.eq disasm_x64_one.np_ucomiss
-    and w14, w8, #0xff
-    cmp w14, #47
-    b.eq disasm_x64_one.np_comiss
-    and w14, w8, #0xff
-    cmp w14, #87
-    b.eq disasm_x64_one.np_xorps
-    and w14, w8, #0xff
-    cmp w14, #84
-    b.eq disasm_x64_one.np_andps
-    and w14, w8, #0xff
-    cmp w14, #40
-    b.eq disasm_x64_one.np_movaps_ld
-    and w14, w8, #0xff
-    cmp w14, #41
-    b.eq disasm_x64_one.np_movaps_st
-    b disasm_x64_one.unknown
-disasm_x64_one.np_ucomiss:
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrb w3, [x21, x19]
-    add x19, x19, #1
-    str w3, [x28, #4]
-    adrp x1, da_s_ucomiss
-    add x1, x1, :lo12:da_s_ucomiss
-    mov w3, #8
-    b disasm_x64_one.sse_fmt_xmm_rm
-disasm_x64_one.np_comiss:
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrb w3, [x21, x19]
-    add x19, x19, #1
-    str w3, [x28, #4]
-    adrp x1, da_s_comiss
-    add x1, x1, :lo12:da_s_comiss
-    mov w3, #7
-    b disasm_x64_one.sse_fmt_xmm_rm
-disasm_x64_one.np_xorps:
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrb w3, [x21, x19]
-    add x19, x19, #1
-    str w3, [x28, #4]
-    adrp x1, da_s_xorps
-    add x1, x1, :lo12:da_s_xorps
-    mov w3, #6
-    b disasm_x64_one.sse_fmt_xmm_rm
-disasm_x64_one.np_andps:
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrb w3, [x21, x19]
-    add x19, x19, #1
-    str w3, [x28, #4]
-    adrp x1, da_s_andps
-    add x1, x1, :lo12:da_s_andps
-    mov w3, #6
-    b disasm_x64_one.sse_fmt_xmm_rm
-disasm_x64_one.np_movaps_ld:
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrb w3, [x21, x19]
-    add x19, x19, #1
-    str w3, [x28, #4]
-    adrp x1, da_s_movaps
-    add x1, x1, :lo12:da_s_movaps
-    mov w3, #7
-    b disasm_x64_one.sse_fmt_xmm_rm
-disasm_x64_one.np_movaps_st:
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrb w3, [x21, x19]
-    add x19, x19, #1
-    str w3, [x28, #4]
-    adrp x1, da_s_movaps
-    add x1, x1, :lo12:da_s_movaps
-    mov w3, #7
-    b disasm_x64_one.sse_fmt_rm_xmm
-
-disasm_x64_one.esc_0f_setcc:
-// 0x0F 0x90..0x9F /r (reg): setcc r8
-    and w14, w8, #0xff
-    cmp w14, #144
-    b.lo disasm_x64_one.unknown
-    and w14, w8, #0xff
-    cmp w14, #159
-    b.hi disasm_x64_one.esc_0f_imul
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrb w3, [x21, x19]
-    mov w2, w3
-    and w2, w2, #0xc0
-    cmp w2, #192
-    b.ne disasm_x64_one.unknown
-    add x19, x19, #1
-    str w3, [x28, #4]
-    mov x0, x20
-    adrp x1, da_s_set
-    add x1, x1, :lo12:da_s_set
-    mov w3, #3
-    call da_puts
-    mov x0, x8
-    ldr w8, [x28, #32]
-    and w8, w8, #0xf
-    adrp x3, da_cc_len
-    add x3, x3, :lo12:da_cc_len
-    ldrb w3, [x3, x8]
-    adrp x1, da_cc_tab
-    add x1, x1, :lo12:da_cc_tab
-    add x1, x1, x8, lsl #1
-    call da_puts
-    mov w14, #32
-    strb w14, [x8]
-    add x0, x8, #1
-    ldr w1, [x28, #4]
-    and w1, w1, #0x7
-    ldr w2, [x28, #28]
-    mov w3, w2
-    and w3, w3, #0x1
-    lsl w3, w3, #3
-    orr w1, w1, w3
-    call da_put_reg8
-    mov x20, x8
-    b disasm_x64_one.finish
-
-disasm_x64_one.esc_0f_imul:
-// 0x0F 0xAF /r: imul r, r/m
-    and w14, w8, #0xff
-    cmp w14, #175
-    b.ne disasm_x64_one.esc_0f_movzx
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrb w3, [x21, x19]
-    add x19, x19, #1
-    str w3, [x28, #4]
-    mov x0, x20
-    adrp x1, da_s_imul
-    add x1, x1, :lo12:da_s_imul
-    mov w3, #5
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    lsr w1, w1, #3
-    and w1, w1, #0x7
-    ldr w2, [x28, #28]
-    mov w3, w2
-    and w3, w3, #0x4
-    lsl w3, w3, #1
-    orr w1, w1, w3
-    call da_put_gpr
-    mov x0, x8
-    adrp x1, da_s_comma_sp
-    add x1, x1, :lo12:da_s_comma_sp
-    mov w3, #2
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    ldr w2, [x28, #28]
-    call disasm_x64_one.emit_rm_gpr
-    cbz x8, disasm_x64_one.unknown
-    mov x20, x8
-    b disasm_x64_one.finish
-
-disasm_x64_one.esc_0f_movzx:
-// 0x0F 0xB6 /r (reg): movzx r, r8
-    and w14, w8, #0xff
-    cmp w14, #182
-    b.eq disasm_x64_one.do_mvzx
-    and w14, w8, #0xff
-    cmp w14, #190
-    b.ne disasm_x64_one.unknown
-    adrp x1, da_s_movsx
-    add x1, x1, :lo12:da_s_movsx
-    b disasm_x64_one.do_mvx_go
-disasm_x64_one.do_mvzx:
-    adrp x1, da_s_movzx
-    add x1, x1, :lo12:da_s_movzx
-disasm_x64_one.do_mvx_go:
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrb w3, [x21, x19]
-    mov w2, w3
-    and w2, w2, #0xc0
-    cmp w2, #192
-    b.ne disasm_x64_one.unknown
-    add x19, x19, #1
-    str w3, [x28, #4]
-    mov x0, x20
-    mov w3, #6
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    lsr w1, w1, #3
-    and w1, w1, #0x7
-    ldr w2, [x28, #28]
-    mov w3, w2
-    and w3, w3, #0x4
-    lsl w3, w3, #1
-    orr w1, w1, w3
-    call da_put_gpr
-    mov x0, x8
-    adrp x1, da_s_comma_sp
-    add x1, x1, :lo12:da_s_comma_sp
-    mov w3, #2
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    and w1, w1, #0x7
-    ldr w2, [x28, #28]
-    mov w3, w2
-    and w3, w3, #0x1
-    lsl w3, w3, #3
-    orr w1, w1, w3
-    call da_put_reg8
-    mov x20, x8
-    b disasm_x64_one.finish
-
-// ========================================================================
-// SSE / SSE2 Prefixed Instructions: {F2, F3, 66} [REX] 0F <op2> <modrm>
-// ========================================================================
-disasm_x64_one.sse_0f:
-    add x3, x19, #2
-    cmp x3, x23
-    b.hi disasm_x64_one.unknown
-    ldrb w8, [x21, x19]
-    add x16, x21, x19
-    ldrb w2, [x16, #1]
-    add x19, x19, #2
-    str w8, [x28, #32]    // op2
-    str w2, [x28, #4]    // modrm
-
-    ldr w3, [x28, #24]    // pfx
-    cmp w3, #242
-    b.eq disasm_x64_one.sse_f2
-    cmp w3, #243
-    b.eq disasm_x64_one.sse_f3
-    cmp w3, #102
-    b.eq disasm_x64_one.sse_66
-    b disasm_x64_one.unknown
-
-disasm_x64_one.sse_f2:
-    and w14, w8, #0xff
-    cmp w14, #16
-    b.eq disasm_x64_one.f2_movsd_ld
-    and w14, w8, #0xff
-    cmp w14, #17
-    b.eq disasm_x64_one.f2_movsd_st
-    and w14, w8, #0xff
-    cmp w14, #81
-    b.eq disasm_x64_one.f2_sqrtsd
-    and w14, w8, #0xff
-    cmp w14, #88
-    b.eq disasm_x64_one.f2_addsd
-    and w14, w8, #0xff
-    cmp w14, #89
-    b.eq disasm_x64_one.f2_mulsd
-    and w14, w8, #0xff
-    cmp w14, #90
-    b.eq disasm_x64_one.f2_cvtsd2ss
-    and w14, w8, #0xff
-    cmp w14, #92
-    b.eq disasm_x64_one.f2_subsd
-    and w14, w8, #0xff
-    cmp w14, #93
-    b.eq disasm_x64_one.f2_minsd
-    and w14, w8, #0xff
-    cmp w14, #94
-    b.eq disasm_x64_one.f2_divsd
-    and w14, w8, #0xff
-    cmp w14, #95
-    b.eq disasm_x64_one.f2_maxsd
-    and w14, w8, #0xff
-    cmp w14, #42
-    b.eq disasm_x64_one.f2_cvtsi2sd
-    and w14, w8, #0xff
-    cmp w14, #44
-    b.eq disasm_x64_one.f2_cvttsd2si
-    and w14, w8, #0xff
-    cmp w14, #45
-    b.eq disasm_x64_one.f2_cvtsd2si
-    b disasm_x64_one.unknown
-disasm_x64_one.f2_movsd_ld:
-    adrp x1, da_s_movsd
-    add x1, x1, :lo12:da_s_movsd
-    mov w3, #6
-    b disasm_x64_one.sse_fmt_xmm_rm
-disasm_x64_one.f2_movsd_st:
-    adrp x1, da_s_movsd
-    add x1, x1, :lo12:da_s_movsd
-    mov w3, #6
-    b disasm_x64_one.sse_fmt_rm_xmm
-disasm_x64_one.f2_sqrtsd:
-    adrp x1, da_s_sqrtsd
-    add x1, x1, :lo12:da_s_sqrtsd
-    mov w3, #7
-    b disasm_x64_one.sse_fmt_xmm_rm
-disasm_x64_one.f2_addsd:
-    adrp x1, da_s_addsd
-    add x1, x1, :lo12:da_s_addsd
-    mov w3, #6
-    b disasm_x64_one.sse_fmt_xmm_rm
-disasm_x64_one.f2_mulsd:
-    adrp x1, da_s_mulsd
-    add x1, x1, :lo12:da_s_mulsd
-    mov w3, #6
-    b disasm_x64_one.sse_fmt_xmm_rm
-disasm_x64_one.f2_cvtsd2ss:
-    adrp x1, da_s_cvtsd2ss
-    add x1, x1, :lo12:da_s_cvtsd2ss
-    mov w3, #9
-    b disasm_x64_one.sse_fmt_xmm_rm
-disasm_x64_one.f2_subsd:
-    adrp x1, da_s_subsd
-    add x1, x1, :lo12:da_s_subsd
-    mov w3, #6
-    b disasm_x64_one.sse_fmt_xmm_rm
-disasm_x64_one.f2_minsd:
-    adrp x1, da_s_minsd
-    add x1, x1, :lo12:da_s_minsd
-    mov w3, #6
-    b disasm_x64_one.sse_fmt_xmm_rm
-disasm_x64_one.f2_divsd:
-    adrp x1, da_s_divsd
-    add x1, x1, :lo12:da_s_divsd
-    mov w3, #6
-    b disasm_x64_one.sse_fmt_xmm_rm
-disasm_x64_one.f2_maxsd:
-    adrp x1, da_s_maxsd
-    add x1, x1, :lo12:da_s_maxsd
-    mov w3, #6
-    b disasm_x64_one.sse_fmt_xmm_rm
-disasm_x64_one.f2_cvtsi2sd:
-    adrp x1, da_s_cvtsi2sd
-    add x1, x1, :lo12:da_s_cvtsi2sd
-    mov w3, #9
-    b disasm_x64_one.sse_fmt_xmm_gpr
-disasm_x64_one.f2_cvttsd2si:
-    adrp x1, da_s_cvttsd2si
-    add x1, x1, :lo12:da_s_cvttsd2si
-    mov w3, #10
-    b disasm_x64_one.sse_fmt_gpr_xmm
-disasm_x64_one.f2_cvtsd2si:
-    adrp x1, da_s_cvtsd2si
-    add x1, x1, :lo12:da_s_cvtsd2si
-    mov w3, #9
-    b disasm_x64_one.sse_fmt_gpr_xmm
-
-disasm_x64_one.sse_f3:
-    and w14, w8, #0xff
-    cmp w14, #16
-    b.eq disasm_x64_one.f3_movss_ld
-    and w14, w8, #0xff
-    cmp w14, #17
-    b.eq disasm_x64_one.f3_movss_st
-    and w14, w8, #0xff
-    cmp w14, #81
-    b.eq disasm_x64_one.f3_sqrtss
-    and w14, w8, #0xff
-    cmp w14, #88
-    b.eq disasm_x64_one.f3_addss
-    and w14, w8, #0xff
-    cmp w14, #89
-    b.eq disasm_x64_one.f3_mulss
-    and w14, w8, #0xff
-    cmp w14, #90
-    b.eq disasm_x64_one.f3_cvtss2sd
-    and w14, w8, #0xff
-    cmp w14, #92
-    b.eq disasm_x64_one.f3_subss
-    and w14, w8, #0xff
-    cmp w14, #93
-    b.eq disasm_x64_one.f3_minss
-    and w14, w8, #0xff
-    cmp w14, #94
-    b.eq disasm_x64_one.f3_divss
-    and w14, w8, #0xff
-    cmp w14, #95
-    b.eq disasm_x64_one.f3_maxss
-    and w14, w8, #0xff
-    cmp w14, #42
-    b.eq disasm_x64_one.f3_cvtsi2ss
-    and w14, w8, #0xff
-    cmp w14, #44
-    b.eq disasm_x64_one.f3_cvttss2si
-    and w14, w8, #0xff
-    cmp w14, #45
-    b.eq disasm_x64_one.f3_cvtss2si
-    b disasm_x64_one.unknown
-disasm_x64_one.f3_movss_ld:
-    adrp x1, da_s_movss
-    add x1, x1, :lo12:da_s_movss
-    mov w3, #6
-    b disasm_x64_one.sse_fmt_xmm_rm
-disasm_x64_one.f3_movss_st:
-    adrp x1, da_s_movss
-    add x1, x1, :lo12:da_s_movss
-    mov w3, #6
-    b disasm_x64_one.sse_fmt_rm_xmm
-disasm_x64_one.f3_sqrtss:
-    adrp x1, da_s_sqrtss
-    add x1, x1, :lo12:da_s_sqrtss
-    mov w3, #7
-    b disasm_x64_one.sse_fmt_xmm_rm
-disasm_x64_one.f3_addss:
-    adrp x1, da_s_addss
-    add x1, x1, :lo12:da_s_addss
-    mov w3, #6
-    b disasm_x64_one.sse_fmt_xmm_rm
-disasm_x64_one.f3_mulss:
-    adrp x1, da_s_mulss
-    add x1, x1, :lo12:da_s_mulss
-    mov w3, #6
-    b disasm_x64_one.sse_fmt_xmm_rm
-disasm_x64_one.f3_cvtss2sd:
-    adrp x1, da_s_cvtss2sd
-    add x1, x1, :lo12:da_s_cvtss2sd
-    mov w3, #9
-    b disasm_x64_one.sse_fmt_xmm_rm
-disasm_x64_one.f3_subss:
-    adrp x1, da_s_subss
-    add x1, x1, :lo12:da_s_subss
-    mov w3, #6
-    b disasm_x64_one.sse_fmt_xmm_rm
-disasm_x64_one.f3_minss:
-    adrp x1, da_s_minss
-    add x1, x1, :lo12:da_s_minss
-    mov w3, #6
-    b disasm_x64_one.sse_fmt_xmm_rm
-disasm_x64_one.f3_divss:
-    adrp x1, da_s_divss
-    add x1, x1, :lo12:da_s_divss
-    mov w3, #6
-    b disasm_x64_one.sse_fmt_xmm_rm
-disasm_x64_one.f3_maxss:
-    adrp x1, da_s_maxss
-    add x1, x1, :lo12:da_s_maxss
-    mov w3, #6
-    b disasm_x64_one.sse_fmt_xmm_rm
-disasm_x64_one.f3_cvtsi2ss:
-    adrp x1, da_s_cvtsi2ss
-    add x1, x1, :lo12:da_s_cvtsi2ss
-    mov w3, #9
-    b disasm_x64_one.sse_fmt_xmm_gpr
-disasm_x64_one.f3_cvttss2si:
-    adrp x1, da_s_cvttss2si
-    add x1, x1, :lo12:da_s_cvttss2si
-    mov w3, #10
-    b disasm_x64_one.sse_fmt_gpr_xmm
-disasm_x64_one.f3_cvtss2si:
-    adrp x1, da_s_cvtss2si
-    add x1, x1, :lo12:da_s_cvtss2si
-    mov w3, #9
-    b disasm_x64_one.sse_fmt_gpr_xmm
-
-disasm_x64_one.sse_66:
-    and w14, w8, #0xff
-    cmp w14, #46
-    b.eq disasm_x64_one.s66_ucomisd
-    and w14, w8, #0xff
-    cmp w14, #47
-    b.eq disasm_x64_one.s66_comisd
-    and w14, w8, #0xff
-    cmp w14, #84
-    b.eq disasm_x64_one.s66_andpd
-    and w14, w8, #0xff
-    cmp w14, #87
-    b.eq disasm_x64_one.s66_xorpd
-    and w14, w8, #0xff
-    cmp w14, #239
-    b.eq disasm_x64_one.s66_pxor
-    and w14, w8, #0xff
-    cmp w14, #40
-    b.eq disasm_x64_one.s66_movapd_ld
-    and w14, w8, #0xff
-    cmp w14, #41
-    b.eq disasm_x64_one.s66_movapd_st
-    and w14, w8, #0xff
-    cmp w14, #111
-    b.eq disasm_x64_one.s66_movdqa_ld
-    and w14, w8, #0xff
-    cmp w14, #127
-    b.eq disasm_x64_one.s66_movdqa_st
-    and w14, w8, #0xff
-    cmp w14, #110
-    b.eq disasm_x64_one.s66_movdq_ld
-    and w14, w8, #0xff
-    cmp w14, #126
-    b.eq disasm_x64_one.s66_movdq_st
-    b disasm_x64_one.unknown
-disasm_x64_one.s66_ucomisd:
-    adrp x1, da_s_ucomisd
-    add x1, x1, :lo12:da_s_ucomisd
-    mov w3, #8
-    b disasm_x64_one.sse_fmt_xmm_rm
-disasm_x64_one.s66_comisd:
-    adrp x1, da_s_comisd
-    add x1, x1, :lo12:da_s_comisd
-    mov w3, #7
-    b disasm_x64_one.sse_fmt_xmm_rm
-disasm_x64_one.s66_andpd:
-    adrp x1, da_s_andpd
-    add x1, x1, :lo12:da_s_andpd
-    mov w3, #6
-    b disasm_x64_one.sse_fmt_xmm_rm
-disasm_x64_one.s66_xorpd:
-    adrp x1, da_s_xorpd
-    add x1, x1, :lo12:da_s_xorpd
-    mov w3, #6
-    b disasm_x64_one.sse_fmt_xmm_rm
-disasm_x64_one.s66_pxor:
-    adrp x1, da_s_pxor
-    add x1, x1, :lo12:da_s_pxor
-    mov w3, #5
-    b disasm_x64_one.sse_fmt_xmm_rm
-disasm_x64_one.s66_movapd_ld:
-    adrp x1, da_s_movapd
-    add x1, x1, :lo12:da_s_movapd
-    mov w3, #7
-    b disasm_x64_one.sse_fmt_xmm_rm
-disasm_x64_one.s66_movapd_st:
-    adrp x1, da_s_movapd
-    add x1, x1, :lo12:da_s_movapd
-    mov w3, #7
-    b disasm_x64_one.sse_fmt_rm_xmm
-disasm_x64_one.s66_movdqa_ld:
-    adrp x1, da_s_movdqa
-    add x1, x1, :lo12:da_s_movdqa
-    mov w3, #7
-    b disasm_x64_one.sse_fmt_xmm_rm
-disasm_x64_one.s66_movdqa_st:
-    adrp x1, da_s_movdqa
-    add x1, x1, :lo12:da_s_movdqa
-    mov w3, #7
-    b disasm_x64_one.sse_fmt_rm_xmm
-disasm_x64_one.s66_movdq_ld:
-    adrp x1, da_s_movd
-    add x1, x1, :lo12:da_s_movd
-    ldr w14, [x28, #28]
-    tst w14, #0x8
-    b.eq disasm_x64_one.s66_mdq_l1
-    adrp x1, da_s_movq
-    add x1, x1, :lo12:da_s_movq
-disasm_x64_one.s66_mdq_l1:
-    mov w3, #5
-    b disasm_x64_one.sse_fmt_xmm_gpr
-disasm_x64_one.s66_movdq_st:
-    adrp x1, da_s_movd
-    add x1, x1, :lo12:da_s_movd
-    ldr w14, [x28, #28]
-    tst w14, #0x8
-    b.eq disasm_x64_one.s66_mdq_s1
-    adrp x1, da_s_movq
-    add x1, x1, :lo12:da_s_movq
-disasm_x64_one.s66_mdq_s1:
-    mov w3, #5
-    b disasm_x64_one.sse_fmt_gprrm_xmm
-
-// --- Shared SSE2 operand formatters (rsi=mnem, ecx=len, [rsp+4]=modrm, [rsp+28]=rex) ---
-disasm_x64_one.sse_fmt_xmm_rm:
-    mov x0, x20
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    lsr w1, w1, #3
-    and w1, w1, #0x7
-    ldr w2, [x28, #28]
-    and w2, w2, #0x4
-    lsl w2, w2, #1
-    orr w1, w1, w2
-    call da_put_xmm
-    mov x0, x8
-    adrp x1, da_s_comma_sp
-    add x1, x1, :lo12:da_s_comma_sp
-    mov w3, #2
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    ldr w2, [x28, #28]
-    call disasm_x64_one.emit_rm_xmm
-    cbz x8, disasm_x64_one.unknown
-    mov x20, x8
-    b disasm_x64_one.finish
-
-disasm_x64_one.sse_fmt_rm_xmm:
-    mov x0, x20
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    ldr w2, [x28, #28]
-    call disasm_x64_one.emit_rm_xmm
-    cbz x8, disasm_x64_one.unknown
-    mov x0, x8
-    adrp x1, da_s_comma_sp
-    add x1, x1, :lo12:da_s_comma_sp
-    mov w3, #2
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    lsr w1, w1, #3
-    and w1, w1, #0x7
-    ldr w2, [x28, #28]
-    and w2, w2, #0x4
-    lsl w2, w2, #1
-    orr w1, w1, w2
-    call da_put_xmm
-    mov x20, x8
-    b disasm_x64_one.finish
-
-disasm_x64_one.sse_fmt_xmm_gpr:
-    mov x0, x20
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    lsr w1, w1, #3
-    and w1, w1, #0x7
-    ldr w2, [x28, #28]
-    and w2, w2, #0x4
-    lsl w2, w2, #1
-    orr w1, w1, w2
-    call da_put_xmm
-    mov x0, x8
-    adrp x1, da_s_comma_sp
-    add x1, x1, :lo12:da_s_comma_sp
-    mov w3, #2
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    ldr w2, [x28, #28]
-    call disasm_x64_one.emit_rm_gpr
-    cbz x8, disasm_x64_one.unknown
-    mov x20, x8
-    b disasm_x64_one.finish
-
-disasm_x64_one.sse_fmt_gpr_xmm:
-    mov x0, x20
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    lsr w1, w1, #3
-    and w1, w1, #0x7
-    ldr w2, [x28, #28]
-    mov w3, w2
-    and w3, w3, #0x4
-    lsl w3, w3, #1
-    orr w1, w1, w3
-    call da_put_gpr
-    mov x0, x8
-    adrp x1, da_s_comma_sp
-    add x1, x1, :lo12:da_s_comma_sp
-    mov w3, #2
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    ldr w2, [x28, #28]
-    call disasm_x64_one.emit_rm_xmm
-    cbz x8, disasm_x64_one.unknown
-    mov x20, x8
-    b disasm_x64_one.finish
-
-disasm_x64_one.sse_fmt_gprrm_xmm:
-    mov x0, x20
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    ldr w2, [x28, #28]
-    call disasm_x64_one.emit_rm_gpr
-    cbz x8, disasm_x64_one.unknown
-    mov x0, x8
-    adrp x1, da_s_comma_sp
-    add x1, x1, :lo12:da_s_comma_sp
-    mov w3, #2
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    lsr w1, w1, #3
-    and w1, w1, #0x7
-    ldr w2, [x28, #28]
-    and w2, w2, #0x4
-    lsl w2, w2, #1
-    orr w1, w1, w2
-    call da_put_xmm
-    mov x20, x8
-    b disasm_x64_one.finish
-
-// --- Internal ModRM r/m emitters (rdi=out, esi=modrm, edx=rex; uses r12/rbx/r14) ---
-disasm_x64_one.emit_rm_gpr:
-    mov w3, w1
-    lsr w3, w3, #6
-    and w3, w3, #0x3
-    cmp w3, #3
-    b.ne disasm_x64_one.emit_rm_mem
-    and w1, w1, #0x7
-    mov w3, w2
-    and w3, w3, #0x1
-    lsl w3, w3, #3
-    orr w1, w1, w3
-    b da_put_gpr
-
-disasm_x64_one.emit_rm_xmm:
-    mov w3, #0
-disasm_x64_one.emit_rm_vec:
-    mov w4, w3    // save is_ymm (0=xmm, 1=ymm)
-    mov w3, w1
-    lsr w3, w3, #6
-    and w3, w3, #0x3
-    cmp w3, #3
-    b.ne disasm_x64_one.emit_rm_mem
-    and w1, w1, #0x7
-    mov w3, w2
-    and w3, w3, #0x1
-    lsl w3, w3, #3
-    orr w1, w1, w3
-    mov w2, w4
-    b da_put_vec
-
-// ========================================================================
-// VEX 2-byte (0xC5) & 3-byte (0xC4) AVX2 / FMA Decoder
-// Normalized state:
-//   [rsp + 28] = rex (bit3=W, bit2=!R, bit1=!X, bit0=!B)
-//   [rsp + 8]  = vex_v (0..15)
-//   [rsp + 12] = vex_L (0=xmm, 1=ymm)
-//   [rsp + 16] = vex_m (1=0F, 2=0F38, 3=0F3A)
-//   [rsp + 20] = vex_pp (0=none, 1=66, 2=F3, 3=F2)
-//   [rsp + 32] = vex_op
-// ========================================================================
-disasm_x64_one.vex2:
-    add x3, x19, #2
-    cmp x3, x23
-    b.hi disasm_x64_one.unknown
-    ldrb w8, [x21, x19]    // b1 = R vvvv L pp
-    add x16, x21, x19    // op
-    ldrb w2, [x16, #1]
-    add x19, x19, #2
-    str w2, [x28, #32]
-    mov w14, #1    // mmmmm = 1 (0F)
-    str w14, [x28, #16]
-// rex = ((!R) << 2)
-    mov w3, #0
-    tst w8, #0x80
-    b.ne disasm_x64_one.v2_r_ok
-    orr w3, w3, #0x4
-disasm_x64_one.v2_r_ok:
-    str w3, [x28, #28]
-    mov w3, w8
-    lsr w3, w3, #3
-    mvn w3, w3
-    and w3, w3, #0xf
-    str w3, [x28, #8]    // vvvv
-    mov w3, w8
-    lsr w3, w3, #2
-    and w3, w3, #0x1
-    str w3, [x28, #12]    // L
-    and w8, w8, #0x3
-    str w8, [x28, #20]    // pp
-    b disasm_x64_one.vex_dispatch
-
-disasm_x64_one.vex3:
-    add x3, x19, #3
-    cmp x3, x23
-    b.hi disasm_x64_one.unknown
-    ldrb w8, [x21, x19]    // b1 = R X B mmmmm
-    add x16, x21, x19    // b2 = W vvvv L pp
-    ldrb w2, [x16, #1]
-    add x16, x21, x19    // op
-    ldrb w3, [x16, #2]
-    add x19, x19, #3
-    str w3, [x28, #32]
-    mov w3, w8
-    and w3, w3, #0x1f
-    str w3, [x28, #16]    // mmmmm
-// Build normalized rex: bit3=W, bit2=!R, bit1=!X, bit0=!B
-    mov w4, #0
-    tst w8, #0x80
-    b.ne disasm_x64_one.v3_r
-    orr w4, w4, #0x4
-disasm_x64_one.v3_r:
-    tst w8, #0x40
-    b.ne disasm_x64_one.v3_x
-    orr w4, w4, #0x2
-disasm_x64_one.v3_x:
-    tst w8, #0x20
-    b.ne disasm_x64_one.v3_b
-    orr w4, w4, #0x1
-disasm_x64_one.v3_b:
-    tst w2, #0x80
-    b.eq disasm_x64_one.v3_w
-    orr w4, w4, #0x8
-disasm_x64_one.v3_w:
-    str w4, [x28, #28]
-    mov w3, w2
-    lsr w3, w3, #3
-    mvn w3, w3
-    and w3, w3, #0xf
-    str w3, [x28, #8]    // vvvv
-    mov w3, w2
-    lsr w3, w3, #2
-    and w3, w3, #0x1
-    str w3, [x28, #12]    // L
-    and w2, w2, #0x3
-    str w2, [x28, #20]    // pp
-
-disasm_x64_one.vex_dispatch:
-    ldr w8, [x28, #32]    // op
-    ldr w3, [x28, #16]    // mmmmm
-    ldr w2, [x28, #20]    // pp
-
-    cmp w3, #1
-    b.eq disasm_x64_one.vex_m1
-    cmp w3, #2
-    b.eq disasm_x64_one.vex_m2
-    cmp w3, #3
-    b.eq disasm_x64_one.vex_m3
-    b disasm_x64_one.unknown
-
-disasm_x64_one.vex_m1:
-// Map 0F, pp == 0 (packed single-precision AVX + vzeroupper)
-    cbnz w2, disasm_x64_one.unknown
-    and w14, w8, #0xff
-    cmp w14, #119
-    b.ne disasm_x64_one.vm1_modrm
-// vzeroupper (L=0) / vzeroall (L=1) — NO ModRM!
-    adrp x1, da_s_vzeroupper
-    add x1, x1, :lo12:da_s_vzeroupper
-    mov w3, #10
-    ldr w14, [x28, #12]
-    cbz w14, disasm_x64_one.vzu_put
-    adrp x1, da_s_vzeroall
-    add x1, x1, :lo12:da_s_vzeroall
-    mov w3, #8
-disasm_x64_one.vzu_put:
-    mov x0, x20
-    call da_puts
-    mov x20, x8
-    b disasm_x64_one.finish
-
-disasm_x64_one.vm1_modrm:
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrb w2, [x21, x19]
-    add x19, x19, #1
-    str w2, [x28, #4]    // modrm
-
-    and w14, w8, #0xff
-    cmp w14, #16
-    b.eq disasm_x64_one.vx_vmovups_ld
-    and w14, w8, #0xff
-    cmp w14, #17
-    b.eq disasm_x64_one.vx_vmovups_st
-    and w14, w8, #0xff
-    cmp w14, #40
-    b.eq disasm_x64_one.vx_vmovaps_ld
-    and w14, w8, #0xff
-    cmp w14, #41
-    b.eq disasm_x64_one.vx_vmovaps_st
-    and w14, w8, #0xff
-    cmp w14, #81
-    b.eq disasm_x64_one.vx_vsqrtps
-    and w14, w8, #0xff
-    cmp w14, #84
-    b.eq disasm_x64_one.vx_vandps
-    and w14, w8, #0xff
-    cmp w14, #86
-    b.eq disasm_x64_one.vx_vorps
-    and w14, w8, #0xff
-    cmp w14, #87
-    b.eq disasm_x64_one.vx_vxorps
-    and w14, w8, #0xff
-    cmp w14, #88
-    b.eq disasm_x64_one.vx_vaddps
-    and w14, w8, #0xff
-    cmp w14, #89
-    b.eq disasm_x64_one.vx_vmulps
-    and w14, w8, #0xff
-    cmp w14, #92
-    b.eq disasm_x64_one.vx_vsubps
-    and w14, w8, #0xff
-    cmp w14, #93
-    b.eq disasm_x64_one.vx_vminps
-    and w14, w8, #0xff
-    cmp w14, #94
-    b.eq disasm_x64_one.vx_vdivps
-    and w14, w8, #0xff
-    cmp w14, #95
-    b.eq disasm_x64_one.vx_vmaxps
-    and w14, w8, #0xff
-    cmp w14, #194
-    b.eq disasm_x64_one.vx_vcmpps
-    b disasm_x64_one.unknown
-
-disasm_x64_one.vx_vmovups_ld:
-    adrp x1, da_s_vmovups
-    add x1, x1, :lo12:da_s_vmovups
-    mov w3, #8
-    b disasm_x64_one.vex_fmt_2op
-disasm_x64_one.vx_vmovups_st:
-    adrp x1, da_s_vmovups
-    add x1, x1, :lo12:da_s_vmovups
-    mov w3, #8
-    b disasm_x64_one.vex_fmt_2op_st
-disasm_x64_one.vx_vmovaps_ld:
-    adrp x1, da_s_vmovaps
-    add x1, x1, :lo12:da_s_vmovaps
-    mov w3, #8
-    b disasm_x64_one.vex_fmt_2op
-disasm_x64_one.vx_vmovaps_st:
-    adrp x1, da_s_vmovaps
-    add x1, x1, :lo12:da_s_vmovaps
-    mov w3, #8
-    b disasm_x64_one.vex_fmt_2op_st
-disasm_x64_one.vx_vsqrtps:
-    adrp x1, da_s_vsqrtps
-    add x1, x1, :lo12:da_s_vsqrtps
-    mov w3, #8
-    b disasm_x64_one.vex_fmt_2op
-disasm_x64_one.vx_vandps:
-    adrp x1, da_s_vandps
-    add x1, x1, :lo12:da_s_vandps
-    mov w3, #7
-    b disasm_x64_one.vex_fmt_3op
-disasm_x64_one.vx_vorps:
-    adrp x1, da_s_vorps
-    add x1, x1, :lo12:da_s_vorps
-    mov w3, #6
-    b disasm_x64_one.vex_fmt_3op
-disasm_x64_one.vx_vxorps:
-    adrp x1, da_s_vxorps
-    add x1, x1, :lo12:da_s_vxorps
-    mov w3, #7
-    b disasm_x64_one.vex_fmt_3op
-disasm_x64_one.vx_vaddps:
-    adrp x1, da_s_vaddps
-    add x1, x1, :lo12:da_s_vaddps
-    mov w3, #7
-    b disasm_x64_one.vex_fmt_3op
-disasm_x64_one.vx_vmulps:
-    adrp x1, da_s_vmulps
-    add x1, x1, :lo12:da_s_vmulps
-    mov w3, #7
-    b disasm_x64_one.vex_fmt_3op
-disasm_x64_one.vx_vsubps:
-    adrp x1, da_s_vsubps
-    add x1, x1, :lo12:da_s_vsubps
-    mov w3, #7
-    b disasm_x64_one.vex_fmt_3op
-disasm_x64_one.vx_vminps:
-    adrp x1, da_s_vminps
-    add x1, x1, :lo12:da_s_vminps
-    mov w3, #7
-    b disasm_x64_one.vex_fmt_3op
-disasm_x64_one.vx_vdivps:
-    adrp x1, da_s_vdivps
-    add x1, x1, :lo12:da_s_vdivps
-    mov w3, #7
-    b disasm_x64_one.vex_fmt_3op
-disasm_x64_one.vx_vmaxps:
-    adrp x1, da_s_vmaxps
-    add x1, x1, :lo12:da_s_vmaxps
-    mov w3, #7
-    b disasm_x64_one.vex_fmt_3op
-disasm_x64_one.vx_vcmpps:
-    adrp x1, da_s_vcmpps
-    add x1, x1, :lo12:da_s_vcmpps
-    mov w3, #7
-    b disasm_x64_one.vex_fmt_3op_i8
-
-disasm_x64_one.vex_m2:
-// Map 0F38, pp == 1 (66): FMA3 & vbroadcastss
-    cmp w2, #1
-    b.ne disasm_x64_one.unknown
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrb w2, [x21, x19]
-    add x19, x19, #1
-    str w2, [x28, #4]    // modrm
-
-    and w14, w8, #0xff
-    cmp w14, #24
-    b.eq disasm_x64_one.vx_vbroadcastss
-    ldr w14, [x28, #28]    // W=0 for single-precision ps
-    tst w14, #0x8
-    b.ne disasm_x64_one.unknown
-    and w14, w8, #0xff
-    cmp w14, #184
-    b.eq disasm_x64_one.vx_vfmadd231ps
-    and w14, w8, #0xff
-    cmp w14, #152
-    b.eq disasm_x64_one.vx_vfmadd132ps
-    and w14, w8, #0xff
-    cmp w14, #168
-    b.eq disasm_x64_one.vx_vfmadd213ps
-    and w14, w8, #0xff
-    cmp w14, #186
-    b.eq disasm_x64_one.vx_vfmsub231ps
-    b disasm_x64_one.unknown
-
-disasm_x64_one.vx_vbroadcastss:
-    adrp x1, da_s_vbroadcastss
-    add x1, x1, :lo12:da_s_vbroadcastss
-    mov w3, #13
-    b disasm_x64_one.vex_fmt_bcast
-disasm_x64_one.vx_vfmadd231ps:
-    adrp x1, da_s_vfmadd231ps
-    add x1, x1, :lo12:da_s_vfmadd231ps
-    mov w3, #12
-    b disasm_x64_one.vex_fmt_3op
-disasm_x64_one.vx_vfmadd132ps:
-    adrp x1, da_s_vfmadd132ps
-    add x1, x1, :lo12:da_s_vfmadd132ps
-    mov w3, #12
-    b disasm_x64_one.vex_fmt_3op
-disasm_x64_one.vx_vfmadd213ps:
-    adrp x1, da_s_vfmadd213ps
-    add x1, x1, :lo12:da_s_vfmadd213ps
-    mov w3, #12
-    b disasm_x64_one.vex_fmt_3op
-disasm_x64_one.vx_vfmsub231ps:
-    adrp x1, da_s_vfmsub231ps
-    add x1, x1, :lo12:da_s_vfmsub231ps
-    mov w3, #12
-    b disasm_x64_one.vex_fmt_3op
-
-disasm_x64_one.vex_m3:
-// Map 0F3A, pp == 1 (66): vblendvps
-    cmp w2, #1
-    b.ne disasm_x64_one.unknown
-    and w14, w8, #0xff
-    cmp w14, #74
-    b.ne disasm_x64_one.unknown
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrb w2, [x21, x19]
-    add x19, x19, #1
-    str w2, [x28, #4]    // modrm
-    adrp x1, da_s_vblendvps
-    add x1, x1, :lo12:da_s_vblendvps
-    mov w3, #10
-    b disasm_x64_one.vex_fmt_4op_reg
-
-// --- Shared VEX operand formatters ---
-// 2-op: mnem reg, r/m
-disasm_x64_one.vex_fmt_2op:
-    mov x0, x20
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    lsr w1, w1, #3
-    and w1, w1, #0x7
-    ldr w2, [x28, #28]
-    and w2, w2, #0x4
-    lsl w2, w2, #1
-    orr w1, w1, w2
-    ldr w2, [x28, #12]    // is_ymm
-    call da_put_vec
-    mov x0, x8
-    adrp x1, da_s_comma_sp
-    add x1, x1, :lo12:da_s_comma_sp
-    mov w3, #2
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    ldr w2, [x28, #28]
-    ldr w3, [x28, #12]
-    call disasm_x64_one.emit_rm_vec
-    cbz x8, disasm_x64_one.unknown
-    mov x20, x8
-    b disasm_x64_one.finish
-
-// 2-op store: mnem r/m, reg
-disasm_x64_one.vex_fmt_2op_st:
-    mov x0, x20
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    ldr w2, [x28, #28]
-    ldr w3, [x28, #12]
-    call disasm_x64_one.emit_rm_vec
-    cbz x8, disasm_x64_one.unknown
-    mov x0, x8
-    adrp x1, da_s_comma_sp
-    add x1, x1, :lo12:da_s_comma_sp
-    mov w3, #2
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    lsr w1, w1, #3
-    and w1, w1, #0x7
-    ldr w2, [x28, #28]
-    and w2, w2, #0x4
-    lsl w2, w2, #1
-    orr w1, w1, w2
-    ldr w2, [x28, #12]
-    call da_put_vec
-    mov x20, x8
-    b disasm_x64_one.finish
-
-// vbroadcastss: mnem ymm/xmm, xmm/m32
-disasm_x64_one.vex_fmt_bcast:
-    mov x0, x20
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    lsr w1, w1, #3
-    and w1, w1, #0x7
-    ldr w2, [x28, #28]
-    and w2, w2, #0x4
-    lsl w2, w2, #1
-    orr w1, w1, w2
-    ldr w2, [x28, #12]
-    call da_put_vec
-    mov x0, x8
-    adrp x1, da_s_comma_sp
-    add x1, x1, :lo12:da_s_comma_sp
-    mov w3, #2
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    ldr w2, [x28, #28]
-    mov w3, #0    // source reg is xmm
-    call disasm_x64_one.emit_rm_vec
-    cbz x8, disasm_x64_one.unknown
-    mov x20, x8
-    b disasm_x64_one.finish
-
-// 3-op: mnem reg, vvvv, r/m
-disasm_x64_one.vex_fmt_3op:
-    mov x0, x20
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    lsr w1, w1, #3
-    and w1, w1, #0x7
-    ldr w2, [x28, #28]
-    and w2, w2, #0x4
-    lsl w2, w2, #1
-    orr w1, w1, w2
-    ldr w2, [x28, #12]
-    call da_put_vec
-    mov x0, x8
-    adrp x1, da_s_comma_sp
-    add x1, x1, :lo12:da_s_comma_sp
-    mov w3, #2
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #8]    // vvvv
-    ldr w2, [x28, #12]
-    call da_put_vec
-    mov x0, x8
-    adrp x1, da_s_comma_sp
-    add x1, x1, :lo12:da_s_comma_sp
-    mov w3, #2
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    ldr w2, [x28, #28]
-    ldr w3, [x28, #12]
-    call disasm_x64_one.emit_rm_vec
-    cbz x8, disasm_x64_one.unknown
-    mov x20, x8
-    b disasm_x64_one.finish
-
-// 3-op + imm8: mnem reg, vvvv, r/m, imm8 (vcmpps)
-disasm_x64_one.vex_fmt_3op_i8:
-    mov x0, x20
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    lsr w1, w1, #3
-    and w1, w1, #0x7
-    ldr w2, [x28, #28]
-    and w2, w2, #0x4
-    lsl w2, w2, #1
-    orr w1, w1, w2
-    ldr w2, [x28, #12]
-    call da_put_vec
-    mov x0, x8
-    adrp x1, da_s_comma_sp
-    add x1, x1, :lo12:da_s_comma_sp
-    mov w3, #2
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #8]
-    ldr w2, [x28, #12]
-    call da_put_vec
-    mov x0, x8
-    adrp x1, da_s_comma_sp
-    add x1, x1, :lo12:da_s_comma_sp
-    mov w3, #2
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    ldr w2, [x28, #28]
-    ldr w3, [x28, #12]
-    call disasm_x64_one.emit_rm_vec
-    cbz x8, disasm_x64_one.unknown
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrb w4, [x21, x19]
-    add x19, x19, #1
-    str x4, [x28, #-8]!
-    mov x0, x8
-    adrp x1, da_s_comma_sp
-    add x1, x1, :lo12:da_s_comma_sp
-    mov w3, #2
-    call da_puts
-    ldr x1, [x28], #8
-    mov x0, x8
-    mov w2, #1
-    call da_put_hex
-    mov x20, x8
-    b disasm_x64_one.finish
-
-// 4-op reg (vblendvps): mnem reg, vvvv, r/m, imm4_reg
-disasm_x64_one.vex_fmt_4op_reg:
-    mov x0, x20
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    lsr w1, w1, #3
-    and w1, w1, #0x7
-    ldr w2, [x28, #28]
-    and w2, w2, #0x4
-    lsl w2, w2, #1
-    orr w1, w1, w2
-    ldr w2, [x28, #12]
-    call da_put_vec
-    mov x0, x8
-    adrp x1, da_s_comma_sp
-    add x1, x1, :lo12:da_s_comma_sp
-    mov w3, #2
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #8]
-    ldr w2, [x28, #12]
-    call da_put_vec
-    mov x0, x8
-    adrp x1, da_s_comma_sp
-    add x1, x1, :lo12:da_s_comma_sp
-    mov w3, #2
-    call da_puts
-    mov x0, x8
-    ldr w1, [x28, #4]
-    ldr w2, [x28, #28]
-    ldr w3, [x28, #12]
-    call disasm_x64_one.emit_rm_vec
-    cbz x8, disasm_x64_one.unknown
-    cmp x19, x23
-    b.hs disasm_x64_one.unknown
-    ldrb w4, [x21, x19]
-    add x19, x19, #1
-    lsr w4, w4, #4
-    and w4, w4, #0xf
-    str x4, [x28, #-8]!
-    mov x0, x8
-    adrp x1, da_s_comma_sp
-    add x1, x1, :lo12:da_s_comma_sp
-    mov w3, #2
-    call da_puts
-    ldr x1, [x28], #8
-    mov x0, x8
-    ldr w2, [x28, #12]
-    call da_put_vec
-    mov x20, x8
-    b disasm_x64_one.finish
-
-disasm_x64_one.emit_rm_mem:
-// ecx = mod (0..2), esi = modrm, edx = rex
-    stp x9, x5, [x28, #-16]!
-    str x10, [x28, #-8]!    // 3 pushes + ret = 32B (16B aligned)
-    mov w5, w3    // mod
-    mov w9, w1
-    and w9, w9, #0x7    // rm (0..7)
-    mov w10, w2    // rex
-
-    cmp w9, #4
-    b.eq disasm_x64_one.rm_sib
-
-// Non-SIB addressing
-    cbnz w5, disasm_x64_one.rm_nonsib_disp
-    cmp w9, #5
-    b.eq disasm_x64_one.rm_rip_rel
-    mov w14, #91
-    strb w14, [x0]
-    add x0, x0, #1
-    mov w1, w9
-    mov w3, w10
-    and w3, w3, #0x1
-    lsl w3, w3, #3
-    orr w1, w1, w3
-    call da_put_reg64
-    mov w14, #93
-    strb w14, [x8]
-    add x8, x8, #1
-    b disasm_x64_one.rm_ret
-
-disasm_x64_one.rm_rip_rel:
-    add x8, x19, #4
-    cmp x8, x23
-    b.hi disasm_x64_one.rm_bad
-    ldrsw x5, [x21, x19]
-    add x19, x19, #4
-    mov w14, #91
-    strb w14, [x0]
-    add x0, x0, #1
-    adrp x1, da_s_rip
-    add x1, x1, :lo12:da_s_rip
-    mov w3, #3
-    call da_puts
-    cbz x5, disasm_x64_one.rm_close
-    mov x0, x8
-    mov x1, x5
-    mov w2, #1
-    call da_put_shex
-    b disasm_x64_one.rm_close
-
-disasm_x64_one.rm_nonsib_disp:
-    cmp w5, #1
-    b.ne disasm_x64_one.rm_d32
-    cmp x19, x23
-    b.hs disasm_x64_one.rm_bad
-    ldrsb x5, [x21, x19]
-    add x19, x19, #1
-    b disasm_x64_one.rm_emit_base
-disasm_x64_one.rm_d32:
-    add x8, x19, #4
-    cmp x8, x23
-    b.hi disasm_x64_one.rm_bad
-    ldrsw x5, [x21, x19]
-    add x19, x19, #4
-disasm_x64_one.rm_emit_base:
-    mov w14, #91
-    strb w14, [x0]
-    add x0, x0, #1
-    mov w1, w9
-    mov w3, w10
-    and w3, w3, #0x1
-    lsl w3, w3, #3
-    orr w1, w1, w3
-    call da_put_reg64
-    cbz x5, disasm_x64_one.rm_close
-    mov x0, x8
-    mov x1, x5
-    mov w2, #1
-    call da_put_shex
-    b disasm_x64_one.rm_close
-
-disasm_x64_one.rm_sib:
-    cmp x19, x23
-    b.hs disasm_x64_one.rm_bad
-    ldrb w9, [x21, x19]    // r10d = sib
-    add x19, x19, #1
-// mod==0 && base==5 (disp32 without base) -> fallback cleanly
-    mov w8, w9
-    and w8, w8, #0x7
-    cbnz w5, disasm_x64_one.sib_disp
-    cmp w8, #5
-    b.eq disasm_x64_one.rm_bad
-    mov w4, #0    // disp = 0
-    b disasm_x64_one.sib_emit
-disasm_x64_one.sib_disp:
-    cmp w5, #1
-    b.ne disasm_x64_one.sib_d32
-    cmp x19, x23
-    b.hs disasm_x64_one.rm_bad
-    ldrsb x4, [x21, x19]
-    add x19, x19, #1
-    b disasm_x64_one.sib_emit
-disasm_x64_one.sib_d32:
-    add x8, x19, #4
-    cmp x8, x23
-    b.hi disasm_x64_one.rm_bad
-    ldrsw x4, [x21, x19]
-    add x19, x19, #4
-disasm_x64_one.sib_emit:
-// Save disp in r9 (r9 was mod, no longer needed!)
-    mov x5, x4
-    mov w14, #91
-    strb w14, [x0]
-    add x0, x0, #1
-// Base register = (sib & 7) | ((rex & 1) << 3)
-    mov w1, w9
-    and w1, w1, #0x7
-    mov w3, w10
-    and w3, w3, #0x1
-    lsl w3, w3, #3
-    orr w1, w1, w3
-    call da_put_reg64
-// Index register = ((sib >> 3) & 7) | ((rex & 2) << 2); index==4 means no index
-    mov w1, w9
-    lsr w1, w1, #3
-    and w1, w1, #0x7
-    mov w3, w10
-    and w3, w3, #0x2
-    lsl w3, w3, #2
-    orr w1, w1, w3
-    cmp w1, #4
-    b.eq disasm_x64_one.sib_chk_disp
-    mov w14, #43
-    strb w14, [x8]
-    add x0, x8, #1
-    call da_put_reg64
-    mov w3, w9
-    lsr w3, w3, #6
-    cbz w3, disasm_x64_one.sib_chk_disp
-    mov w14, #42
-    strb w14, [x8]
-    mov w14, #50
-    bfi x2, x14, #0, #8
-    cmp w3, #1
-    b.eq disasm_x64_one.sib_sc
-    mov w14, #52
-    bfi x2, x14, #0, #8
-    cmp w3, #2
-    b.eq disasm_x64_one.sib_sc
-    mov w14, #56
-    bfi x2, x14, #0, #8
-disasm_x64_one.sib_sc:
-    strb w2, [x8, #1]
-    add x8, x8, #2
-disasm_x64_one.sib_chk_disp:
-    cbz x5, disasm_x64_one.rm_close
-    mov x0, x8
-    mov x1, x5
-    mov w2, #1
-    call da_put_shex
-disasm_x64_one.rm_close:
-    mov w14, #93
-    strb w14, [x8]
-    add x8, x8, #1
-disasm_x64_one.rm_ret:
-    ldp x10, x9, [x28], #16
-    ldr x5, [x28], #8
-    return
-disasm_x64_one.rm_bad:
-    mov w8, #0
-    ldp x10, x9, [x28], #16
-    ldr x5, [x28], #8
-    return
-
-disasm_x64_one.unknown:
-// Fallback: "db 0xXX" and consume exactly 1 byte
-    mov x0, x24
-    adrp x1, da_s_db
-    add x1, x1, :lo12:da_s_db
-    mov w3, #5
-    call da_puts
-    ldrb w0, [x21, x22]
-    mov x1, x8
-    mov w2, #2
-    call u64_to_hex
-    add x20, x24, #7
-    add x19, x22, #1
-
-disasm_x64_one.finish:
-    strb wzr, [x20]
-    mov x8, x19
-    sub x8, x8, x22
-    add x28, x28, #40
-    ldp x24, x23, [x28], #16
-    ldp x22, x21, [x28], #16
-    ldp x19, x20, [x28], #16
-    return
+    mov x8, #0
+    sub x11, x2, x1
+    cmp x11, #4
+    b.lo 9f
+    ldr w4, [x0, x1]                // w4 = instruction
+    mov x5, x1                      // x5 = its offset
+    adrp x9, .Ldis_tab
+    add x9, x9, :lo12:.Ldis_tab
+1:  ldp w10, w11, [x9]              // mask, value (the last row matches everything)
+    and w10, w4, w10
+    cmp w10, w11
+    b.eq 2f
+    add x9, x9, #12
+    b 1b
+2:  ldrsw x10, [x9, #8]
+    add x9, x9, x10                 // x9 = format
+.Ldis_next:
+    ldrb w10, [x9], #1
+    cmp w10, #'%'
+    b.eq 3f
+    strb w10, [x3], #1
+    cbnz w10, .Ldis_next
+    mov x8, #4
+9:  return
+3:  ldrb w10, [x9], #1
+    adr x11, .Ldis_ops
+4:  ldr w12, [x11], #4              // letter in the low byte, handler offset above
+    and w13, w12, #0xff
+    cmp w13, w10
+    b.ne 4b
+    asr w12, w12, #8
+    adr x13, .Ldis_ops
+    add x13, x13, w12, sxtw
+    br x13
+
+.Ldis_field:                        // register fields
+.Ldis_d: and w12, w4, #31
+    b .Ldis_gz
+.Ldis_n: ubfx w12, w4, #5, #5
+    b .Ldis_gz
+.Ldis_m: ubfx w12, w4, #16, #5
+    b .Ldis_gz
+.Ldis_a: ubfx w12, w4, #10, #5
+.Ldis_gz: lsr w13, w4, #31           // sized by bit 31, 31 = zero register
+.Ldis_g0: mov w14, #'w'
+    mov w15, #'x'
+    cmp w13, #0
+    csel w14, w14, w15, eq
+    strb w14, [x3], #1
+    cmp w12, #31
+    b.ne .Ldis_dec
+    mov w14, #('z' | 'r' << 8)
+    strh w14, [x3], #2
+    b .Ldis_next
+.Ldis_w: and w12, w4, #31
+    mov w13, #0
+    b .Ldis_g0
+.Ldis_t: and w12, w4, #31
+    mov w13, #1
+    b .Ldis_g0
+.Ldis_u: ubfx w12, w4, #10, #5
+    mov w13, #1
+    b .Ldis_g0
+.Ldis_M: ubfx w12, w4, #16, #5
+    mov w13, #1
+    b .Ldis_g0
+.Ldis_R: ubfx w12, w4, #5, #5
+    mov w13, #1
+    b .Ldis_g0
+.Ldis_D: and w12, w4, #31
+    lsr w13, w4, #31
+    b .Ldis_sp
+.Ldis_N: ubfx w12, w4, #5, #5
+    lsr w13, w4, #31
+    b .Ldis_sp
+.Ldis_b: ubfx w12, w4, #5, #5
+    mov w13, #1
+.Ldis_sp:                           // 31 = stack pointer
+    cmp w12, #31
+    b.ne .Ldis_g0
+    cbnz w13, 5f
+    mov w14, #'w'
+    strb w14, [x3], #1
+5:  mov w14, #('s' | 'p' << 8)
+    strh w14, [x3], #2
+    b .Ldis_next
+.Ldis_f: and w12, w4, #31
+    b 6f
+.Ldis_g: ubfx w12, w4, #5, #5
+    b 6f
+.Ldis_h: ubfx w12, w4, #16, #5
+6:  mov w14, #'s'                   // FP register sized by bit 22
+    mov w15, #'d'
+    tst w4, #0x400000
+    csel w14, w14, w15, eq
+    strb w14, [x3], #1
+    b .Ldis_dec
+.Ldis_r: and w12, w4, #31
+    b .Ldis_dec
+.Ldis_s: ubfx w12, w4, #5, #5
+    b .Ldis_dec
+.Ldis_z: ubfx w12, w4, #16, #5
+    b .Ldis_dec
+.Ldis_H: ubfx w12, w4, #16, #5
+    b .Ldis_dec
+.Ldis_l: sbfx x12, x4, #12, #9
+    b .Ldis_dec
+.Ldis_P: sbfx x12, x4, #15, #7
+    lsl x12, x12, #3
+.Ldis_dec:                          // signed decimal x12
+    sxtw x12, w12
+    tbz x12, #63, 7f
+    neg x12, x12
+    mov w14, #'-'
+    strb w14, [x3], #1
+7:  mov x13, #1                     // divisor
+    mov x15, #10
+8:  mul x14, x13, x15
+    cmp x14, x12
+    csel x13, x14, x13, ls
+    b.ls 8b
+10: udiv x14, x12, x13
+    msub x12, x14, x13, x12
+    add w14, w14, #'0'
+    strb w14, [x3], #1
+    udiv x13, x13, x15
+    cbnz x13, 10b
+    b .Ldis_next
+
+.Ldis_0: mov w13, #0
+    b 11f
+.Ldis_1: mov w13, #1
+    b 11f
+.Ldis_2: mov w13, #2
+    b 11f
+.Ldis_3: mov w13, #3
+    b 11f
+.Ldis_4: mov w13, #4
+11: ubfx w12, w4, #10, #12          // scaled offset, left out when 0
+    cbz w12, .Ldis_next
+    lsl w12, w12, w13
+    mov w14, #(',' | ' ' << 8)
+    strh w14, [x3], #2
+    mov w14, #'#'
+    strb w14, [x3], #1
+    b .Ldis_dec
+
+.Ldis_j: sbfx x12, x4, #0, #26
+    b 12f
+.Ldis_c: sbfx x12, x4, #5, #19
+12: add x12, x5, x12, lsl #2
+    b .Ldis_0x
+.Ldis_A: sbfx x12, x4, #5, #19
+    ubfx x13, x4, #29, #2
+    add x12, x13, x12, lsl #2
+    add x12, x5, x12
+    b .Ldis_0x
+.Ldis_x: mov w12, w4
+.Ldis_0x: mov w14, #('0' | 'x' << 8)
+    strh w14, [x3], #2
+.Ldis_hex:                          // x12, no leading zeros
+    clz x13, x12
+    lsr x13, x13, #2
+    mov x14, #15
+    subs x13, x14, x13
+    csel x13, xzr, x13, lo          // number of the first nibble
+13: lsl x14, x13, #2
+    lsr x14, x12, x14
+    and w14, w14, #15
+    cmp w14, #10
+    mov w15, #('a' - 10)
+    mov w16, #'0'
+    csel w15, w16, w15, lo
+    add w14, w14, w15
+    strb w14, [x3], #1
+    subs x13, x13, #1
+    b.hs 13b
+    b .Ldis_next
+.Ldis_E: ubfx w12, w4, #16, #5
+    b .Ldis_hex
+.Ldis_F: and w12, w4, #15
+    b .Ldis_hex
+.Ldis_i: ubfx w12, w4, #10, #12     // add/sub immediate, lsl #12 folded in
+    tbz w4, #22, 14f
+    lsl w12, w12, #12
+14: mov w14, #'#'
+    strb w14, [x3], #1
+    b .Ldis_0x
+.Ldis_I: ubfx x12, x4, #5, #16      // movz/movk: value shifted into place
+    ubfx w13, w4, #21, #2
+    lsl w13, w13, #4
+    lsl x12, x12, x13
+    b 14b
+.Ldis_k:                            // logical immediate
+    ubfx w13, w4, #10, #6           // imms
+    ubfx w14, w4, #16, #6           // immr
+    mvn w12, w13
+    and w12, w12, #63
+    ubfx w15, w4, #22, #1
+    orr w12, w12, w15, lsl #6
+    clz w12, w12
+    mov w15, #31
+    sub w12, w15, w12               // log2(element size)
+    mov w15, #1
+    lsl w15, w15, w12               // element size
+    sub w16, w15, #1
+    and w13, w13, w16
+    and w14, w14, w16
+    add w13, w13, #1                // run of ones
+    mov x16, #1
+    lsl x12, x16, x13
+    sub x12, x12, #1
+    sub w13, w15, w14               // rotate right by immr inside the element
+    lsr x16, x12, x14
+    lsl x12, x12, x13
+    orr x12, x12, x16
+    cmp w15, #64
+    b.eq 14b
+    mov x16, #1
+    lsl x16, x16, x15
+    sub x16, x16, #1
+    and x12, x12, x16
+15: cmp w15, #32                    // replicate up to 32 bits, then 64
+    b.hs 16f
+    lsl x16, x12, x15
+    orr x12, x12, x16
+    lsl w15, w15, #1
+    b 15b
+16: tbz w4, #31, 14b
+    orr x12, x12, x12, lsl #32
+    b 14b
+.Ldis_B: and w12, w4, #15
+    b 17f
+.Ldis_C: ubfx w12, w4, #12, #4
+17: adr x13, .Ldis_cc
+    ldrh w14, [x13, x12, lsl #1]
+    strh w14, [x3], #2
+    b .Ldis_next
+.Ldis_cc: .ascii "eqnecsccmiplvsvchilsgeltgtlealnv"
+.balign 4
+.Ldis_ops:
+    .word (.Ldis_R - .Ldis_ops) << 8 | 'R'
+    .word (.Ldis_d - .Ldis_ops) << 8 | 'd'
+    .word (.Ldis_n - .Ldis_ops) << 8 | 'n'
+    .word (.Ldis_m - .Ldis_ops) << 8 | 'm'
+    .word (.Ldis_a - .Ldis_ops) << 8 | 'a'
+    .word (.Ldis_w - .Ldis_ops) << 8 | 'w'
+    .word (.Ldis_t - .Ldis_ops) << 8 | 't'
+    .word (.Ldis_u - .Ldis_ops) << 8 | 'u'
+    .word (.Ldis_M - .Ldis_ops) << 8 | 'M'
+    .word (.Ldis_D - .Ldis_ops) << 8 | 'D'
+    .word (.Ldis_N - .Ldis_ops) << 8 | 'N'
+    .word (.Ldis_b - .Ldis_ops) << 8 | 'b'
+    .word (.Ldis_f - .Ldis_ops) << 8 | 'f'
+    .word (.Ldis_g - .Ldis_ops) << 8 | 'g'
+    .word (.Ldis_h - .Ldis_ops) << 8 | 'h'
+    .word (.Ldis_r - .Ldis_ops) << 8 | 'r'
+    .word (.Ldis_s - .Ldis_ops) << 8 | 's'
+    .word (.Ldis_z - .Ldis_ops) << 8 | 'z'
+    .word (.Ldis_H - .Ldis_ops) << 8 | 'H'
+    .word (.Ldis_l - .Ldis_ops) << 8 | 'l'
+    .word (.Ldis_P - .Ldis_ops) << 8 | 'P'
+    .word (.Ldis_0 - .Ldis_ops) << 8 | '0'
+    .word (.Ldis_1 - .Ldis_ops) << 8 | '1'
+    .word (.Ldis_2 - .Ldis_ops) << 8 | '2'
+    .word (.Ldis_3 - .Ldis_ops) << 8 | '3'
+    .word (.Ldis_4 - .Ldis_ops) << 8 | '4'
+    .word (.Ldis_j - .Ldis_ops) << 8 | 'j'
+    .word (.Ldis_c - .Ldis_ops) << 8 | 'c'
+    .word (.Ldis_A - .Ldis_ops) << 8 | 'A'
+    .word (.Ldis_x - .Ldis_ops) << 8 | 'x'
+    .word (.Ldis_E - .Ldis_ops) << 8 | 'E'
+    .word (.Ldis_F - .Ldis_ops) << 8 | 'F'
+    .word (.Ldis_i - .Ldis_ops) << 8 | 'i'
+    .word (.Ldis_I - .Ldis_ops) << 8 | 'I'
+    .word (.Ldis_k - .Ldis_ops) << 8 | 'k'
+    .word (.Ldis_B - .Ldis_ops) << 8 | 'B'
+    .word (.Ldis_C - .Ldis_ops) << 8 | 'C'
+.pushsection .rodata
+.balign 4
+.Ldis_tab:
+    .word 0xfc000000, 0x14000000, .Ldis_f0 - .Ldis_tab - 0
+    .word 0xfc000000, 0x94000000, .Ldis_f1 - .Ldis_tab - 12
+    .word 0x7f000000, 0x34000000, .Ldis_f2 - .Ldis_tab - 24
+    .word 0x7f000000, 0x35000000, .Ldis_f3 - .Ldis_tab - 36
+    .word 0xff000010, 0x54000000, .Ldis_f4 - .Ldis_tab - 48
+    .word 0xffffffff, 0xd65f03c0, .Ldis_f5 - .Ldis_tab - 60
+    .word 0xfffffc1f, 0xd61f0000, .Ldis_f6 - .Ldis_tab - 72
+    .word 0xfffffc1f, 0xd63f0000, .Ldis_f7 - .Ldis_tab - 84
+    .word 0xffffffff, 0xd503201f, .Ldis_f8 - .Ldis_tab - 96
+    .word 0x7f800000, 0x52800000, .Ldis_f9 - .Ldis_tab - 108
+    .word 0x7f800000, 0x72800000, .Ldis_f10 - .Ldis_tab - 120
+    .word 0x7f800000, 0x12800000, .Ldis_f11 - .Ldis_tab - 132
+    .word 0x7f800000, 0x11000000, .Ldis_f12 - .Ldis_tab - 144
+    .word 0x7f800000, 0x51000000, .Ldis_f13 - .Ldis_tab - 156
+    .word 0x7f800000, 0x31000000, .Ldis_f14 - .Ldis_tab - 168
+    .word 0x7f800000, 0x71000000, .Ldis_f15 - .Ldis_tab - 180
+    .word 0x7fe0fc00, 0x0b000000, .Ldis_f16 - .Ldis_tab - 192
+    .word 0x7fe0fc00, 0x4b000000, .Ldis_f17 - .Ldis_tab - 204
+    .word 0x7fe0fc00, 0x6b000000, .Ldis_f18 - .Ldis_tab - 216
+    .word 0x7fe0fc00, 0x2b000000, .Ldis_f19 - .Ldis_tab - 228
+    .word 0x7fe0fc00, 0x0a000000, .Ldis_f20 - .Ldis_tab - 240
+    .word 0x7fe0fc00, 0x2a000000, .Ldis_f21 - .Ldis_tab - 252
+    .word 0x7fe0fc00, 0x4a000000, .Ldis_f22 - .Ldis_tab - 264
+    .word 0x7fe0fc00, 0x6a000000, .Ldis_f23 - .Ldis_tab - 276
+    .word 0x7fe0fc00, 0x2a200000, .Ldis_f24 - .Ldis_tab - 288
+    .word 0x7f800000, 0x12000000, .Ldis_f25 - .Ldis_tab - 300
+    .word 0x7f800000, 0x32000000, .Ldis_f26 - .Ldis_tab - 312
+    .word 0x7f800000, 0x52000000, .Ldis_f27 - .Ldis_tab - 324
+    .word 0x7fe08000, 0x1b000000, .Ldis_f28 - .Ldis_tab - 336
+    .word 0x7fe08000, 0x1b008000, .Ldis_f29 - .Ldis_tab - 348
+    .word 0x7fe0fc00, 0x1ac00c00, .Ldis_f30 - .Ldis_tab - 360
+    .word 0x7fe0fc00, 0x1ac00800, .Ldis_f31 - .Ldis_tab - 372
+    .word 0x7fe0fc00, 0x1ac02000, .Ldis_f32 - .Ldis_tab - 384
+    .word 0x7fe0fc00, 0x1ac02400, .Ldis_f33 - .Ldis_tab - 396
+    .word 0x7fe0fc00, 0x1ac02800, .Ldis_f34 - .Ldis_tab - 408
+    .word 0x7fe0fc00, 0x1ac02c00, .Ldis_f35 - .Ldis_tab - 420
+    .word 0x7fe00c00, 0x1a800000, .Ldis_f36 - .Ldis_tab - 432
+    .word 0x7fe00c00, 0x1a800400, .Ldis_f37 - .Ldis_tab - 444
+    .word 0x7fe00c10, 0x3a400800, .Ldis_f38 - .Ldis_tab - 456
+    .word 0xffc00000, 0xf9400000, .Ldis_f39 - .Ldis_tab - 468
+    .word 0xffc00000, 0xf9000000, .Ldis_f40 - .Ldis_tab - 480
+    .word 0xffc00000, 0xb9400000, .Ldis_f41 - .Ldis_tab - 492
+    .word 0xffc00000, 0xb9000000, .Ldis_f42 - .Ldis_tab - 504
+    .word 0xffc00000, 0xb9800000, .Ldis_f43 - .Ldis_tab - 516
+    .word 0xffc00000, 0x39400000, .Ldis_f44 - .Ldis_tab - 528
+    .word 0xffc00000, 0x39c00000, .Ldis_f45 - .Ldis_tab - 540
+    .word 0xffc00000, 0x39800000, .Ldis_f46 - .Ldis_tab - 552
+    .word 0xffc00000, 0x79c00000, .Ldis_f47 - .Ldis_tab - 564
+    .word 0xffc00000, 0x79800000, .Ldis_f48 - .Ldis_tab - 576
+    .word 0xffc00000, 0xbd400000, .Ldis_f49 - .Ldis_tab - 588
+    .word 0xffc00000, 0xbd000000, .Ldis_f50 - .Ldis_tab - 600
+    .word 0xffc00000, 0xfd400000, .Ldis_f51 - .Ldis_tab - 612
+    .word 0xffc00000, 0xfd000000, .Ldis_f52 - .Ldis_tab - 624
+    .word 0xffc00000, 0x3dc00000, .Ldis_f53 - .Ldis_tab - 636
+    .word 0xffc00000, 0x3d800000, .Ldis_f54 - .Ldis_tab - 648
+    .word 0xffe00c00, 0xf8400000, .Ldis_f55 - .Ldis_tab - 660
+    .word 0xffe00c00, 0xf8000000, .Ldis_f56 - .Ldis_tab - 672
+    .word 0xffe00c00, 0xf8000c00, .Ldis_f57 - .Ldis_tab - 684
+    .word 0xffe00c00, 0xf8400400, .Ldis_f58 - .Ldis_tab - 696
+    .word 0xffc00000, 0xa9800000, .Ldis_f59 - .Ldis_tab - 708
+    .word 0xffc00000, 0xa8c00000, .Ldis_f60 - .Ldis_tab - 720
+    .word 0xffe0fc00, 0xf8606800, .Ldis_f61 - .Ldis_tab - 732
+    .word 0xffe0fc00, 0xb8606800, .Ldis_f62 - .Ldis_tab - 744
+    .word 0xffe0fc00, 0x38606800, .Ldis_f63 - .Ldis_tab - 756
+    .word 0xffe0fc00, 0x38a06800, .Ldis_f64 - .Ldis_tab - 768
+    .word 0xffe0fc00, 0x38e06800, .Ldis_f65 - .Ldis_tab - 780
+    .word 0xffe0fc00, 0x78606800, .Ldis_f66 - .Ldis_tab - 792
+    .word 0xffe0fc00, 0x78a06800, .Ldis_f67 - .Ldis_tab - 804
+    .word 0xffe0fc00, 0x78e06800, .Ldis_f68 - .Ldis_tab - 816
+    .word 0xffe0fc00, 0xb8a06800, .Ldis_f69 - .Ldis_tab - 828
+    .word 0xffe0fc00, 0xf8206800, .Ldis_f70 - .Ldis_tab - 840
+    .word 0xffe0fc00, 0xb8206800, .Ldis_f71 - .Ldis_tab - 852
+    .word 0xffe0fc00, 0x38206800, .Ldis_f72 - .Ldis_tab - 864
+    .word 0xffe0fc00, 0x78206800, .Ldis_f73 - .Ldis_tab - 876
+    .word 0xffe0fc00, 0xb8a07800, .Ldis_f74 - .Ldis_tab - 888
+    .word 0x9f000000, 0x10000000, .Ldis_f75 - .Ldis_tab - 900
+    .word 0xffa0fc00, 0x1e202800, .Ldis_f76 - .Ldis_tab - 912
+    .word 0xffa0fc00, 0x1e203800, .Ldis_f77 - .Ldis_tab - 924
+    .word 0xffa0fc00, 0x1e200800, .Ldis_f78 - .Ldis_tab - 936
+    .word 0xffa0fc00, 0x1e201800, .Ldis_f79 - .Ldis_tab - 948
+    .word 0xffbffc00, 0x1e21c000, .Ldis_f80 - .Ldis_tab - 960
+    .word 0xffa0fc1f, 0x1e202000, .Ldis_f81 - .Ldis_tab - 972
+    .word 0x7fbffc00, 0x1e220000, .Ldis_f82 - .Ldis_tab - 984
+    .word 0x7fbffc00, 0x1e230000, .Ldis_f83 - .Ldis_tab - 996
+    .word 0xfffffc00, 0x1e624000, .Ldis_f84 - .Ldis_tab - 1008
+    .word 0xfffffc00, 0x1e22c000, .Ldis_f85 - .Ldis_tab - 1020
+    .word 0xfffffc00, 0x1e260000, .Ldis_f86 - .Ldis_tab - 1032
+    .word 0xffe0fc00, 0x4e20d400, .Ldis_f87 - .Ldis_tab - 1044
+    .word 0xffe0fc00, 0x4ea0d400, .Ldis_f88 - .Ldis_tab - 1056
+    .word 0xffe0fc00, 0x6e20dc00, .Ldis_f89 - .Ldis_tab - 1068
+    .word 0xffe0fc00, 0x6e20fc00, .Ldis_f90 - .Ldis_tab - 1080
+    .word 0xffe0fc00, 0x4e20cc00, .Ldis_f91 - .Ldis_tab - 1092
+    .word 0xffe0fc00, 0x4e20e400, .Ldis_f92 - .Ldis_tab - 1104
+    .word 0xffe0fc00, 0x6e20e400, .Ldis_f93 - .Ldis_tab - 1116
+    .word 0xffe0fc00, 0x6ea0e400, .Ldis_f94 - .Ldis_tab - 1128
+    .word 0xffe0fc00, 0x4e201c00, .Ldis_f95 - .Ldis_tab - 1140
+    .word 0xffe0fc00, 0x4e601c00, .Ldis_f96 - .Ldis_tab - 1152
+    .word 0xffe0fc00, 0x4ea01c00, .Ldis_f97 - .Ldis_tab - 1164
+    .word 0xffe0fc00, 0x6e201c00, .Ldis_f98 - .Ldis_tab - 1176
+    .word 0xffe0fc00, 0x6ea01c00, .Ldis_f99 - .Ldis_tab - 1188
+    .word 0xffe0fc00, 0x6ee01c00, .Ldis_f100 - .Ldis_tab - 1200
+    .word 0xfffffc00, 0x6ea1f800, .Ldis_f101 - .Ldis_tab - 1212
+    .word 0xfffffc00, 0x4ea0f800, .Ldis_f102 - .Ldis_tab - 1224
+    .word 0xfffffc00, 0x6ea0f800, .Ldis_f103 - .Ldis_tab - 1236
+    .word 0xfffffc00, 0x4e219800, .Ldis_f104 - .Ldis_tab - 1248
+    .word 0xfffffc00, 0x4ea1b800, .Ldis_f105 - .Ldis_tab - 1260
+    .word 0xfffffc00, 0x4e21d800, .Ldis_f106 - .Ldis_tab - 1272
+    .word 0xfffffc00, 0x4ea0a800, .Ldis_f107 - .Ldis_tab - 1284
+    .word 0xfffffc00, 0x6eb0a800, .Ldis_f108 - .Ldis_tab - 1296
+    .word 0xfffffc00, 0x6e205800, .Ldis_f109 - .Ldis_tab - 1308
+    .word 0xfffffc00, 0x4e040400, .Ldis_f110 - .Ldis_tab - 1320
+    .word 0xffffffe0, 0x6f00e400, .Ldis_f111 - .Ldis_tab - 1332
+    .word 0xffffffe0, 0x4f07e7e0, .Ldis_f112 - .Ldis_tab - 1344
+    .word 0xffe0fc00, 0x4f205400, .Ldis_f113 - .Ldis_tab - 1356
+    .word 0x00000000, 0x00000000, .Ldis_f114 - .Ldis_tab - 1368
+.Ldis_f0: .asciz "b %j"
+.Ldis_f1: .asciz "bl %j"
+.Ldis_f2: .asciz "cbz %d, %c"
+.Ldis_f3: .asciz "cbnz %d, %c"
+.Ldis_f4: .asciz "b.%B %c"
+.Ldis_f5: .asciz "ret"
+.Ldis_f6: .asciz "br %R"
+.Ldis_f7: .asciz "blr %R"
+.Ldis_f8: .asciz "nop"
+.Ldis_f9: .asciz "movz %d, %I"
+.Ldis_f10: .asciz "movk %d, %I"
+.Ldis_f11: .asciz "movn %d, %I"
+.Ldis_f12: .asciz "add %D, %N, %i"
+.Ldis_f13: .asciz "sub %D, %N, %i"
+.Ldis_f14: .asciz "adds %d, %N, %i"
+.Ldis_f15: .asciz "subs %d, %N, %i"
+.Ldis_f16: .asciz "add %d, %n, %m"
+.Ldis_f17: .asciz "sub %d, %n, %m"
+.Ldis_f18: .asciz "subs %d, %n, %m"
+.Ldis_f19: .asciz "adds %d, %n, %m"
+.Ldis_f20: .asciz "and %d, %n, %m"
+.Ldis_f21: .asciz "orr %d, %n, %m"
+.Ldis_f22: .asciz "eor %d, %n, %m"
+.Ldis_f23: .asciz "ands %d, %n, %m"
+.Ldis_f24: .asciz "orn %d, %n, %m"
+.Ldis_f25: .asciz "and %D, %n, %k"
+.Ldis_f26: .asciz "orr %D, %n, %k"
+.Ldis_f27: .asciz "eor %D, %n, %k"
+.Ldis_f28: .asciz "madd %d, %n, %m, %a"
+.Ldis_f29: .asciz "msub %d, %n, %m, %a"
+.Ldis_f30: .asciz "sdiv %d, %n, %m"
+.Ldis_f31: .asciz "udiv %d, %n, %m"
+.Ldis_f32: .asciz "lslv %d, %n, %m"
+.Ldis_f33: .asciz "lsrv %d, %n, %m"
+.Ldis_f34: .asciz "asrv %d, %n, %m"
+.Ldis_f35: .asciz "rorv %d, %n, %m"
+.Ldis_f36: .asciz "csel %d, %n, %m, %C"
+.Ldis_f37: .asciz "csinc %d, %n, %m, %C"
+.Ldis_f38: .asciz "ccmn %n, #0x%E, #0x%F, %C"
+.Ldis_f39: .asciz "ldr %t, [%b%3]"
+.Ldis_f40: .asciz "str %t, [%b%3]"
+.Ldis_f41: .asciz "ldr %w, [%b%2]"
+.Ldis_f42: .asciz "str %w, [%b%2]"
+.Ldis_f43: .asciz "ldrsw %t, [%b%2]"
+.Ldis_f44: .asciz "ldrb %w, [%b%0]"
+.Ldis_f45: .asciz "ldrsb %w, [%b%0]"
+.Ldis_f46: .asciz "ldrsb %t, [%b%0]"
+.Ldis_f47: .asciz "ldrsh %w, [%b%1]"
+.Ldis_f48: .asciz "ldrsh %t, [%b%1]"
+.Ldis_f49: .asciz "ldr s%r, [%b%2]"
+.Ldis_f50: .asciz "str s%r, [%b%2]"
+.Ldis_f51: .asciz "ldr d%r, [%b%3]"
+.Ldis_f52: .asciz "str d%r, [%b%3]"
+.Ldis_f53: .asciz "ldr q%r, [%b%4]"
+.Ldis_f54: .asciz "str q%r, [%b%4]"
+.Ldis_f55: .asciz "ldur %t, [%b, #%l]"
+.Ldis_f56: .asciz "stur %t, [%b, #%l]"
+.Ldis_f57: .asciz "str %t, [%b, #%l]!"
+.Ldis_f58: .asciz "ldr %t, [%b], #%l"
+.Ldis_f59: .asciz "stp %t, %u, [%b, #%P]!"
+.Ldis_f60: .asciz "ldp %t, %u, [%b], #%P"
+.Ldis_f61: .asciz "ldr %t, [%b, %M]"
+.Ldis_f62: .asciz "ldr %w, [%b, %M]"
+.Ldis_f63: .asciz "ldrb %w, [%b, %M]"
+.Ldis_f64: .asciz "ldrsb %t, [%b, %M]"
+.Ldis_f65: .asciz "ldrsb %w, [%b, %M]"
+.Ldis_f66: .asciz "ldrh %w, [%b, %M]"
+.Ldis_f67: .asciz "ldrsh %t, [%b, %M]"
+.Ldis_f68: .asciz "ldrsh %w, [%b, %M]"
+.Ldis_f69: .asciz "ldrsw %t, [%b, %M]"
+.Ldis_f70: .asciz "str %t, [%b, %M]"
+.Ldis_f71: .asciz "str %w, [%b, %M]"
+.Ldis_f72: .asciz "strb %w, [%b, %M]"
+.Ldis_f73: .asciz "strh %w, [%b, %M]"
+.Ldis_f74: .asciz "ldrsw %t, [%b, %M, lsl #2]"
+.Ldis_f75: .asciz "adr %t, %A"
+.Ldis_f76: .asciz "fadd %f, %g, %h"
+.Ldis_f77: .asciz "fsub %f, %g, %h"
+.Ldis_f78: .asciz "fmul %f, %g, %h"
+.Ldis_f79: .asciz "fdiv %f, %g, %h"
+.Ldis_f80: .asciz "fsqrt %f, %g"
+.Ldis_f81: .asciz "fcmp %g, %h"
+.Ldis_f82: .asciz "scvtf %f, %n"
+.Ldis_f83: .asciz "ucvtf %f, %n"
+.Ldis_f84: .asciz "fcvt s%r, %g"
+.Ldis_f85: .asciz "fcvt d%r, %g"
+.Ldis_f86: .asciz "fmov %d, %g"
+.Ldis_f87: .asciz "fadd v%r.4s, v%s.4s, v%z.4s"
+.Ldis_f88: .asciz "fsub v%r.4s, v%s.4s, v%z.4s"
+.Ldis_f89: .asciz "fmul v%r.4s, v%s.4s, v%z.4s"
+.Ldis_f90: .asciz "fdiv v%r.4s, v%s.4s, v%z.4s"
+.Ldis_f91: .asciz "fmla v%r.4s, v%s.4s, v%z.4s"
+.Ldis_f92: .asciz "fcmeq v%r.4s, v%s.4s, v%z.4s"
+.Ldis_f93: .asciz "fcmge v%r.4s, v%s.4s, v%z.4s"
+.Ldis_f94: .asciz "fcmgt v%r.4s, v%s.4s, v%z.4s"
+.Ldis_f95: .asciz "and v%r.16b, v%s.16b, v%z.16b"
+.Ldis_f96: .asciz "bic v%r.16b, v%s.16b, v%z.16b"
+.Ldis_f97: .asciz "orr v%r.16b, v%s.16b, v%z.16b"
+.Ldis_f98: .asciz "eor v%r.16b, v%s.16b, v%z.16b"
+.Ldis_f99: .asciz "bit v%r.16b, v%s.16b, v%z.16b"
+.Ldis_f100: .asciz "bif v%r.16b, v%s.16b, v%z.16b"
+.Ldis_f101: .asciz "fsqrt v%r.4s, v%s.4s"
+.Ldis_f102: .asciz "fabs v%r.4s, v%s.4s"
+.Ldis_f103: .asciz "fneg v%r.4s, v%s.4s"
+.Ldis_f104: .asciz "frintm v%r.4s, v%s.4s"
+.Ldis_f105: .asciz "fcvtzs v%r.4s, v%s.4s"
+.Ldis_f106: .asciz "scvtf v%r.4s, v%s.4s"
+.Ldis_f107: .asciz "cmlt v%r.4s, v%s.4s, #0"
+.Ldis_f108: .asciz "umaxv s%r, v%s.4s"
+.Ldis_f109: .asciz "not v%r.16b, v%s.16b"
+.Ldis_f110: .asciz "dup v%r.4s, v%s.s[0]"
+.Ldis_f111: .asciz "movi v%r.2d, #0x0"
+.Ldis_f112: .asciz "movi v%r.16b, #0xff"
+.Ldis_f113: .asciz "shl v%r.4s, v%s.4s, #%H"
+.Ldis_f114: .asciz ".inst %x"
+.balign 4
+.popsection
 
 // ============================================================================
 // devtools_set_wgsl_jit_cb(rdi=count_fn, rsi=entry_fn)

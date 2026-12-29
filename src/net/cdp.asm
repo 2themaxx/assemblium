@@ -90,7 +90,11 @@ http_404_len    equ $ - http_404_resp
 
 ; /json/version fragments
 j_ver_pre:      db '{"Browser":"Assemblium/0.10.1","Protocol-Version":"1.3",'
+%ifdef AARCH64
+                db '"User-Agent":"Assemblium/0.10.1 (aarch64; Pure ASM)",'
+%else
                 db '"User-Agent":"Assemblium/0.10.1 (x86_64; Pure ASM)",'
+%endif
                 db '"V8-Version":"0.10.1-asm",'
                 db '"webSocketDebuggerUrl":"ws://127.0.0.1:', 0
 j_ver_ws_suf:   db '/devtools/browser/1"}', 0
@@ -318,7 +322,11 @@ r_id_pre:       db '{"id":', 0
 r_sid_mid:      db ',"sessionId":"', 0
 r_quote:        db '"', 0
 r_browser_ver:  db ',"result":{"protocolVersion":"1.3","product":"Assemblium/0.10.1",'
+%ifdef AARCH64
+                db '"revision":"v0.10.1","userAgent":"Assemblium/0.10.1 (aarch64; Pure ASM)",'
+%else
                 db '"revision":"v0.10.1","userAgent":"Assemblium/0.10.1 (x86_64; Pure ASM)",'
+%endif
                 db '"jsVersion":"0.10.1-asm"}}', 0
 r_browser_ctxs: db ',"result":{"browserContextIds":[]}}', 0
 r_targets_open: db ',"result":{"targetInfos":[', 0

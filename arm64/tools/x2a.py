@@ -187,6 +187,7 @@ class File:
         subprocess.run(['nasm','-E','-f','elf64',*inc,path,'-o',pp], check=True, cwd=root)
         s.items = [l for l in open(pp, encoding='utf-8', errors='surrogateescape').read().split('\n')]
         s.syms = {}; s.secalign = {}
+        s.weak = {m[1] for l in s.items for m in [re.match(r'^\[extern (\S+):weak\]', l)] if m}
         out = subprocess.run(['readelf','-SW',obj], capture_output=True, text=True).stdout
         idx = {}
         for m in re.finditer(r'^\s*\[\s*(\d+)\]\s+(\S+)\s+\S+\s+\S+\s+\S+\s+(\S+)\s.*?(\d+)$', out, re.M):
@@ -327,6 +328,8 @@ class File:
         n = int(r[1:]); w = r[0] == 'w' or w32
         p = 'w' if w else 'x'; R = '%s%d' % (p, n)
         if sym:
+            if b is None and i is None and sym in s.weak:
+                s.e('ldr x%d, =%s' % (n, s.symx(sym, d))); return     # adrp of an undefined weak symbol is not 0
             if b is None and i is None:
                 s.e('adrp x%d, %s' % (n, s.symx(sym, d)), 'add x%d, x%d, :lo12:%s' % (n, n, s.symx(sym, d))); return
             s.e('adrp x16, %s' % s.symx(sym, d), 'add x16, x16, :lo12:%s' % s.symx(sym, d))
@@ -470,6 +473,7 @@ class Tr(File):
                     sec = a.split()[0]; s.ents.append((cur, 'sec', sec, a))
                 elif k == 'sectalign':
                     s.ents.append((cur, 'align', int(s.ex(a).val()))); skip = True
+                elif k == 'extern' and a.strip().endswith(':weak'): s.ents.append((cur, 'weak', a.strip()[:-5].strip()))
                 elif k == 'global': s.ents.append((cur, 'global', a.strip()))
                 continue
             if skip and re.match(r'^(times\s*\(\(\(|resb\s*\(\(\()', l) or (skip and '$$' in l): skip = False; continue
@@ -1184,8 +1188,10 @@ class Tr(File):
                     notes(cur); skipfn = n; out.extend(overrides[n].rstrip('\n').split('\n')); out.append(''); prev = None
                     seen.add(n); continue
                 if skipfn: last = max(last, cur); continue
-                notes(cur); out.append(s.mangle(n) + ':'); prev = None; continue
-            if skipfn and kind not in ('sec','global'):
+                notes(cur); out.append(s.mangle(n) + ':'); prev = None
+                if n == '_start': out.append('    bl __rt_start    // x28 = initial stack, SP = runtime helper stack')
+                continue
+            if skipfn and kind not in ('sec','global','weak'):
                 if kind == 'ins': k += 1
                 last = max(last, cur); continue
             if skipfn: skipfn = None
@@ -1197,6 +1203,7 @@ class Tr(File):
                 out.append('.section %s, %s' % (n, fl))
                 if n not in secs: secs[n] = 1; out.append('.balign %d' % max(s.secalign.get(n, 1), 1))
             elif kind == 'align': out.append('.balign %d' % e[2]); prev = None
+            elif kind == 'weak': out.append('.weak %s' % s.mangle(e[2]))
             elif kind == 'global': out.append('.global %s' % s.mangle(e[2]))
             elif kind == 'a64':
                 s.na64 = getattr(s, 'na64', 0) + 1; l = '.La64_%d' % s.na64; prev = None

@@ -44,7 +44,11 @@ H3_CTRL_STREAM_LEN equ $ - h3_ctrl_stream_blob
 ;   accept-encoding (31 = 15+16): 0x5F, 0x10, len=8,  "br, gzip"
 ;   accept-language (72 = 15+57): 0x5F, 0x39, len=14, "en-US,en;q=0.9"
 h3_qpack_static_req:
+%ifdef AARCH64
+    db 0x5F, 0x50, 40, "Assemblium/0.4 (Linux aarch64; Pure ASM)"
+%else
     db 0x5F, 0x50, 39, "Assemblium/0.4 (Linux x86_64; Pure ASM)"
+%endif
     db 0x5F, 0x0E, 49, "text/html,text/css,image/png,image/jpeg,*/*;q=0.8"
     db 0x5F, 0x10, 8,  "br, gzip"
     db 0x5F, 0x39, 14, "en-US,en;q=0.9"

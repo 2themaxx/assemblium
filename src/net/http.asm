@@ -35,7 +35,11 @@ str_http11:         db " HTTP/1.1", 13, 10, "Host: "
 str_http11_len      equ $ - str_http11
 str_ua_hdr:         db 13, 10, "User-Agent: "
 str_ua_hdr_len      equ $ - str_ua_hdr
+%ifdef AARCH64
+str_default_ua:     db "Assemblium/0.10.1 (Linux aarch64; Pure ASM)"
+%else
 str_default_ua:     db "Assemblium/0.10.1 (Linux x86_64; Pure ASM)"
+%endif
 str_default_ua_len  equ $ - str_default_ua
 str_std_hdrs_rest:
     db 13, 10

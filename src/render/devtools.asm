@@ -155,7 +155,11 @@ s_jit_hdr_l:        db "Compiled W^X Functions"
 s_jit_badge:        db "PROT_READ | PROT_EXEC (W^X)"
 s_jit_kind_js:      db "[JS JIT]"
 s_jit_kind_wasm:    db "[WASM JIT]"
+%ifdef AARCH64
+s_jit_kind_wgsl:    db "[WGSL NEON JIT]"
+%else
 s_jit_kind_wgsl:    db "[WGSL AVX2 JIT]"
+%endif
 s_dbg_bp:           db "[Breakpoint]"
 s_dbg_pause:        db "[Pause]"
 s_dbg_resume:       db "[Resume]"
@@ -202,13 +206,21 @@ s_jit_empty2:       db "Run a numeric JS/WASM function or click JIT Benchmark."
 s_jit_dis_pre:      db "Disassembly @ 0x"
 s_jit_dis_mid:      db " ("
 s_jit_dis_suf:      db " B, RX)"
+%ifdef AARCH64
+s_jit_dis_idle:     db "Live ARM-64 Disassembly"
+%else
 s_jit_dis_idle:     db "Live x86-64 Disassembly"
+%endif
 s_jit_dis_wait:     db "Waiting for W^X machine code..."
 s_jit_calls_pre:    db "calls:"
 s_jit_us_suf:       db "us"
 
 ; Sys Tab OS Telemetry strings
+%ifdef AARCH64
+s_sys_hdr_l:        db "Linux ARM-64 Kernel & Runtime Telemetry"
+%else
 s_sys_hdr_l:        db "Linux x86-64 Kernel & Runtime Telemetry"
+%endif
 s_sys_badge_hdr:    db "ZERO LIBC | RAW SYSCALLS"
 s_sys_l0:           db "Linux Syscalls"
 s_sys_l1:           db "Memory (mmap)"
@@ -253,7 +265,11 @@ s_sys_bpf_on:       db "seccomp-bpf ACTIVE (30-syscall BPF allowlist)"
 s_sys_bpf_off:      db "pass --sandbox / --isolate for seccomp-bpf + Landlock"
 s_sys_dsp_x11:      db "Raw X11 (AF_UNIX, 0 libX11)"
 s_sys_dsp_wl:       db "Raw Wayland (wl_shm, 0 libwayland)"
+%ifdef AARCH64
+s_cpu_sse2:         db "NEON"
+%else
 s_cpu_sse2:         db "SSE2"
+%endif
 s_cpu_avx2:         db "AVX2"
 s_cpu_aes:          db "AES-NI"
 s_cpu_pclmul:       db "PCLMULQDQ"

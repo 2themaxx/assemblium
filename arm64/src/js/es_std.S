@@ -915,13 +915,13 @@ s_serviceWorker:
     .ascii "serviceWorker"
     .byte 0
 s_ua_val:
-    .ascii "Assemblium/0.6.0 (Linux x86_64) PureASM"
+    .ascii "Assemblium/0.6.0 (Linux aarch64) PureASM"
     .byte 0
 s_lang_val:
     .ascii "en-US"
     .byte 0
 s_plat_val:
-    .ascii "Linux x86_64"
+    .ascii "Linux aarch64"
     .byte 0
 s_getItem:
     .ascii "getItem"

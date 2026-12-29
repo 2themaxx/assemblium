@@ -24,8 +24,8 @@ h3_ctrl_stream_blob:
 //   accept-encoding (31 = 15+16): 0x5F, 0x10, len=8,  "br, gzip"
 //   accept-language (72 = 15+57): 0x5F, 0x39, len=14, "en-US,en;q=0.9"
 h3_qpack_static_req:
-    .byte 95, 80, 39
-    .ascii "Assemblium/0.4 (Linux x86_64; Pure ASM)"
+    .byte 95, 80, 40
+    .ascii "Assemblium/0.4 (Linux aarch64; Pure ASM)"
     .byte 95, 14, 49
     .ascii "text/html,text/css,image/png,image/jpeg,*/*;q=0.8"
     .byte 95, 16, 8
@@ -923,9 +923,9 @@ h3_fetch.emit_auth:
 // Static request headers (user-agent, accept, accept-encoding: gzip, accept-language)
     adrp x1, h3_qpack_static_req
     add x1, x1, :lo12:h3_qpack_static_req
-    mov w2, #122    // mov edx, H3_QPACK_STATIC_REQ_LEN
+    mov w2, #123    // mov edx, H3_QPACK_STATIC_REQ_LEN
     call mem_copy
-    add x0, x8, #122    // lea rdi, [rax + H3_QPACK_STATIC_REQ_LEN]
+    add x0, x8, #123    // lea rdi, [rax + H3_QPACK_STATIC_REQ_LEN]
 
 // Optional Cookie header (static index 5 = 0x55) from cookie jar
     str x0, [x28, #-8]!

@@ -775,9 +775,17 @@ s_userAgent:        db "userAgent", 0
 s_language:         db "language", 0
 s_platform:         db "platform", 0
 s_serviceWorker:    db "serviceWorker", 0
+%ifdef AARCH64
+s_ua_val:           db "Assemblium/0.6.0 (Linux aarch64) PureASM", 0
+%else
 s_ua_val:           db "Assemblium/0.6.0 (Linux x86_64) PureASM", 0
+%endif
 s_lang_val:         db "en-US", 0
+%ifdef AARCH64
+s_plat_val:         db "Linux aarch64", 0
+%else
 s_plat_val:         db "Linux x86_64", 0
+%endif
 s_getItem:          db "getItem", 0
 s_setItem:          db "setItem", 0
 s_removeItem:       db "removeItem", 0

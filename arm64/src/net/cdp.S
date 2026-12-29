@@ -76,7 +76,7 @@ http_404_resp:
 // /json/version fragments
 j_ver_pre:
     .ascii "{\042Browser\042:\042Assemblium/0.10.1\042,\042Protocol-Version\042:\0421.3\042,"
-    .ascii "\042User-Agent\042:\042Assemblium/0.10.1 (x86_64; Pure ASM)\042,"
+    .ascii "\042User-Agent\042:\042Assemblium/0.10.1 (aarch64; Pure ASM)\042,"
     .ascii "\042V8-Version\042:\0420.10.1-asm\042,"
     .ascii "\042webSocketDebuggerUrl\042:\042ws://127.0.0.1:"
     .byte 0
@@ -389,7 +389,7 @@ r_quote:
     .byte 0x22, 0
 r_browser_ver:
     .ascii ",\042result\042:{\042protocolVersion\042:\0421.3\042,\042product\042:\042Assemblium/0.10.1\042,"
-    .ascii "\042revision\042:\042v0.10.1\042,\042userAgent\042:\042Assemblium/0.10.1 (x86_64; Pure ASM)\042,"
+    .ascii "\042revision\042:\042v0.10.1\042,\042userAgent\042:\042Assemblium/0.10.1 (aarch64; Pure ASM)\042,"
     .ascii "\042jsVersion\042:\0420.10.1-asm\042}}"
     .byte 0
 r_browser_ctxs:

@@ -686,7 +686,7 @@ s_disp_flex:
 s_jb_1:
     .ascii "Interp: "
 s_jb_2:
-    .ascii " us | x86-64 JIT: "
+    .ascii " us | ARM-64 JIT: "
 s_jb_3:
     .ascii " us ("
 s_jb_4:

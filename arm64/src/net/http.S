@@ -27,7 +27,7 @@ str_ua_hdr:
     .byte 13, 10
     .ascii "User-Agent: "
 str_default_ua:
-    .ascii "Assemblium/0.10.1 (Linux x86_64; Pure ASM)"
+    .ascii "Assemblium/0.10.1 (Linux aarch64; Pure ASM)"
 str_std_hdrs_rest:
     .byte 13, 10
     .ascii "Accept: text/html,image/png,*/*;q=0.8"
@@ -5297,7 +5297,7 @@ http_fetch.emit_ua_hdr:
     mov x22, x8
     adrp x2, str_default_ua
     add x2, x2, :lo12:str_default_ua
-    mov w3, #42
+    mov w3, #43
     adrp x16, g_custom_ua_len
     ldr w14, [x16, :lo12:g_custom_ua_len]
     cbz w14, http_fetch.ua_cp

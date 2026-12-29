@@ -9,6 +9,10 @@
 // s16le stereo PCM ready for raw Linux ALSA playback via alsa_write_pcm.
 // Zero C, zero libc, zero external libraries.
 
+.weak aac_init_asc
+.weak aac_decode_frame
+.weak aac_get_info
+
 .section .rodata, "a", %progbits
 .balign 4
 .balign 4
@@ -42,8 +46,7 @@ ima_index_table:
 // Configures the default AAC-LC decoder context with AudioSpecificConfig (esds).
 // ============================================================================
 audio_dec_aac_init:
-    adrp x8, aac_init_asc
-    add x8, x8, :lo12:aac_init_asc
+    ldr x8, =aac_init_asc
     cbz x8, audio_dec_aac_init.no_aac
     mov w2, w1
     mov x1, x0
@@ -979,8 +982,7 @@ audio_dec_mp4_chunk.ima4_byte:
 
 // --- AAC-LC (mp4a): real ISO/IEC 14496-3 AAC-LC decode via src/render/aac.asm ---
 audio_dec_mp4_chunk.dec_mp4a:
-    adrp x8, aac_decode_frame
-    add x8, x8, :lo12:aac_decode_frame
+    ldr x8, =aac_decode_frame
     cbz x8, audio_dec_mp4_chunk.mp4a_fallback
 // Call aac_decode_frame(ctx=0, frame=rbx, len=r12d, pcm_out=r13, max_samples=r14d*2)
     mov w0, #0
@@ -994,8 +996,7 @@ audio_dec_mp4_chunk.dec_mp4a:
     b.le audio_dec_mp4_chunk.mp4a_fallback
     mov w24, w8    // total int16 samples decoded
 // Check channel count via aac_get_info (mono -> upmix in-place to interleaved stereo)
-    adrp x8, aac_get_info
-    add x8, x8, :lo12:aac_get_info
+    ldr x8, =aac_get_info
     cbz x8, audio_dec_mp4_chunk.mp4a_stereo_ret
     mov w14, #2    // default ch = 2
     str w14, [x28, #12]

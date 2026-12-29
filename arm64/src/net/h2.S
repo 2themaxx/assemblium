@@ -407,8 +407,8 @@ h2_settings_ack:
 //   accept-encoding (16): 0x0F, 0x01, 8,  "br, gzip"
 //   accept-language (17): 0x0F, 0x02, 14, "en-US,en;q=0.9"
 h2_static_req_hdrs:
-    .byte 15, 43, 39
-    .ascii "Assemblium/0.2 (Linux x86_64; Pure ASM)"
+    .byte 15, 43, 40
+    .ascii "Assemblium/0.2 (Linux aarch64; Pure ASM)"
     .byte 15, 4, 49
     .ascii "text/html,text/css,image/png,image/jpeg,*/*;q=0.8"
     .byte 15, 1, 8
@@ -1782,9 +1782,9 @@ h2_fetch_multi.emit_auth:
 // 5. Static headers (user-agent, accept, accept-encoding, accept-language)
     adrp x1, h2_static_req_hdrs
     add x1, x1, :lo12:h2_static_req_hdrs
-    mov w2, #122
+    mov w2, #123
     call mem_copy
-    add x0, x8, #122
+    add x0, x8, #123
 
 // 6. If POST: content-type + content-length
     ldr w14, [x22, #12]    // cmp dword [r13 + H2REQ_METHOD], HTTP_POST

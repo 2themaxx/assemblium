@@ -12,7 +12,7 @@
 .section .rodata, "a", %progbits
 .balign 4
 str_version:
-    .ascii "Assemblium 0.10.1 (x86-64, pure NASM assembly, 0 C/libc)"
+    .ascii "Assemblium 0.10.1 (arm64, pure assembly, 0 C/libc)"
     .byte 10, 0
 str_usage:
     .ascii "Usage: assemblium [OPTIONS] [URL] | assemblium serve --port <N> [--workers <K>]"
@@ -91,7 +91,7 @@ str_usage:
     .byte 10
     .ascii "  --insecure                    Disable X.509 cert verification (opt-in)"
     .byte 10
-    .ascii "  --js-bench                    Benchmark pure-ASM JS interpreter vs x86-64 JIT"
+    .ascii "  --js-bench                    Benchmark pure-ASM JS interpreter vs arm64 JIT"
     .byte 10
     .ascii "  --devtools / --devtools-tab   Open GUI with F12 DevTools drawer active"
     .byte 10
@@ -303,7 +303,7 @@ str_cdp_tail:
     .byte 10, 0
 
 str_bench_hdr:
-    .ascii "=== Assemblium Pure-ASM x86-64 JS JIT Benchmark ==="
+    .ascii "=== Assemblium Pure-ASM arm64 JS JIT Benchmark ==="
     .byte 10, 0
 str_bench_int:
     .ascii "Interpreter (ASM): "
@@ -538,7 +538,7 @@ about_html_p1:
     .ascii "</style></head><body>"
     .ascii "<div class='hero'><center>"
     .ascii "<h1>Assemblium v0.10.1</h1>"
-    .ascii "<p class='dim'>100% Pure x86-64 NASM Assembly Web Browser &mdash; Under 1 MB Static ELF, Zero C/Rust, Zero libc, Zero Shared Libraries</p>"
+    .ascii "<p class='dim'>100% Pure arm64 Assembly Web Browser &mdash; 1.1 MB Static ELF, Zero C/Rust, Zero libc, Zero Shared Libraries</p>"
     .ascii "<p class='ok'>Static ELF: "
     .byte 0
 about_html_p2:
@@ -548,13 +548,13 @@ about_html_p3:
     .ascii " bytes) &middot; 0 Shared Libraries &middot; CPU: "
     .byte 0
 about_html_simd_full:
-    .ascii "SSE2 + AVX2 + AES-NI + PCLMULQDQ"
+    .ascii "NEON + AES + PMULL"
     .byte 0
 about_html_simd_avx2:
-    .ascii "SSE2 + AVX2"
+    .ascii "NEON"
     .byte 0
 about_html_simd_sse2:
-    .ascii "SSE2"
+    .ascii "NEON"
     .byte 0
 about_html_p3b:
     .ascii " &middot; Threads: "
@@ -569,7 +569,7 @@ about_html_p3c:
     .ascii "<p><span class='ok'>AI Agents &amp; Scraping:</span> Set-of-Mark (--screenshot-som), 10-Tool MCP, Playwright CDP, Serve API &amp; Proxies</p>"
     .ascii "</div>"
     .ascii "<div class='card'><h2>JIT Compilers, Media &amp; Web Standards</h2>"
-    .ascii "<p><span class='cy'>WebGPU AVX2 + WASI + JS JIT:</span> 3 strict W^X JITs &mdash; WGSL AVX2/FMA 3D, DOOM (1,614 FPS), SQLite 3.55, 99.87% WASM</p>"
+    .ascii "<p><span class='cy'>WebGPU NEON + WASI + JS JIT:</span> 3 strict W^X JITs &mdash; WGSL NEON 3D, DOOM (1,614 FPS), SQLite 3.55, 99.87% WASM</p>"
     .ascii "<p><span class='cy'>Real Web Media &amp; PDF:</span> H.264 Main CABAC + AAC-LC + fMP4 MSE + Built-In PDF 1.4-1.7 Renderer</p>"
     .ascii "<p><span class='cy'>ES2022+ &amp; Frameworks:</span> 86.5% TC39 Test262 (173/200), unmodified React 18, Preact 10, htmx 2 &amp; live SPAs</p>"
     .ascii "<p><span class='cy'>Chrome-Grade CSS4 &amp; Acid2:</span> @layer/@supports/Nesting/oklch/RTL Arabic BiDi + Canonical Acid2 (0 red px)</p>"
@@ -582,9 +582,9 @@ about_html_p3c:
     .ascii "<p><a href='https://cloudflare.com/'>Cloudflare (Live HTTP/3 + Brotli)</a> &middot; <a href='https://htmx.org/'>htmx.org</a></p>"
     .ascii "</div>"
     .ascii "<div class='card'><h2>Third-Party Proofs &amp; Built-In Demos</h2>"
-    .ascii "<p><a href='file://demo/doom_real.html'>Real Unmodified DOOM</a> &middot; <a href='file://demo/webgpu.html'>WebGPU AVX2 3D</a> &middot; <a href='file://demo/video_mp4.html'>H.264 MP4 Video</a></p>"
+    .ascii "<p><a href='file://demo/doom_real.html'>Real Unmodified DOOM</a> &middot; <a href='file://demo/webgpu.html'>WebGPU NEON 3D</a> &middot; <a href='file://demo/video_mp4.html'>H.264 MP4 Video</a></p>"
     .ascii "<p><a href='file://demo/webrtc_video.html'>WebRTC Video Call</a> &middot; <a href='file://tests/fixtures/acid2_w3c.html'>Canonical W3C Acid2</a> &middot; <a href='file://demo/offline_pwa.html'>Offline PWA</a></p>"
-    .ascii "<p><a href='file://demo/webgl.html'>SSE2 3D WebGL</a> &middot; <a href='file://demo/wasm_demo.html'>WASM Mandelbrot</a> &middot; <a href='file://demo/raycaster.html'>3D Raycaster</a></p>"
+    .ascii "<p><a href='file://demo/webgl.html'>NEON 3D WebGL</a> &middot; <a href='file://demo/wasm_demo.html'>WASM Mandelbrot</a> &middot; <a href='file://demo/raycaster.html'>3D Raycaster</a></p>"
     .ascii "<p><a href='file://demo/audio.html'>Web Audio DSP</a> &middot; <a href='file://demo/video.html'>VP8 WebM</a> &middot; <a href='file://tests/fixtures/acid1_w3c.htm'>Canonical W3C Acid1</a></p>"
     .ascii "</div></div></body></html>"
     .byte 0
@@ -698,25 +698,7 @@ g_sub_map:
 // ============================================================================
 // Linux and Android entry: the kernel leaves argc, argv, envp and auxv at SP.
 _start:
-    mov x28, sp                     // the translated code keeps its stack in x28
-    adrp x9, __rt_stack_top         // SP only serves the runtime helpers
-    add x9, x9, :lo12:__rt_stack_top
-    mov sp, x9
-    mov x20, #0
-    ldr x0, [x28]                   // argc
-    add x1, x28, #8                 // argv
-    add x2, x1, x0, lsl #3
-    add x2, x2, #8                  // envp
-    mov x9, x2
-1:  ldr x10, [x9], #8               // skip envp to reach auxv
-    cbnz x10, 1b
-2:  ldp x10, x11, [x9], #16
-    cbz x10, 3f
-    cmp x10, #16                    // AT_HWCAP
-    b.ne 2b
-    adrp x12, __hwcap
-    str x11, [x12, :lo12:__hwcap]
-3:  and x28, x28, #0xfffffffffffffff0
+    bl __rt_start
     b assemblium_main
 
 // ============================================================================
