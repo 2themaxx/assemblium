@@ -486,6 +486,8 @@ class Tr(File):
                 s.ents.append((cur, 'lab', s.full(n), sec)); l = m[2].strip()
                 if not l: continue
             p = l.split(None, 1); op = p[0].lower(); a = p[1] if len(p) > 1 else ''
+            if op == 'db' and a.startswith("'A64!'"):
+                s.ents.append((cur, 'a64', [unq(x).decode() for x in split_ops(a)[1:]])); continue
             if op in ('db','dw','dd','dq','times','resb','resw','resd','resq'):
                 s.ents.append((cur, 'data', op, a, s.fn)); continue
             pre = ''
@@ -1196,6 +1198,10 @@ class Tr(File):
                 if n not in secs: secs[n] = 1; out.append('.balign %d' % max(s.secalign.get(n, 1), 1))
             elif kind == 'align': out.append('.balign %d' % e[2]); prev = None
             elif kind == 'global': out.append('.global %s' % s.mangle(e[2]))
+            elif kind == 'a64':
+                s.na64 = getattr(s, 'na64', 0) + 1; l = '.La64_%d' % s.na64; prev = None
+                out += ['    .pushsection .rodata', '    .balign 4', '    .word %s_end - %s' % (l, l), l + ':'] + ['      ' + x for x in e[2]]
+                out += [l + '_end:', '    .popsection', '    adrp x1, ' + l, '    add x1, x1, :lo12:' + l, '    ldr w3, [x1, #-4]']
             elif kind == 'data':
                 t = []; s.data(e[2], e[3], e[4], t); c = s.comment(cur)[1]
                 if c and t: t[-1] += '    // ' + c

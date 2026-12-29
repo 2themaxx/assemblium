@@ -15,6 +15,7 @@
 // ============================================================================
 // Constants & Struct Layouts
 // ============================================================================
+// Fixed-width instructions need more room, and arm64 kernels may use 16 KB pages.
 
 // JIT cache entry (80 bytes, 64 slots in .bss)
 
@@ -93,6 +94,9 @@ mc_mod_safe:
 
 // Param store REX & ModRM bytes for [rbp + disp8]:
 // rdi(48 7D), rsi(48 75), rdx(48 55), rcx(48 4D), r8(4C 45), r9(4C 4D)
+// Inverted arm64 condition for each x86 condition code (cset encodes the inverse)
+cset_inv:
+    .byte 7, 6, 2, 3, 1, 0, 8, 9, 5, 4, 0, 0, 10, 11, 12, 13
 param_rex:
     .byte 72, 72, 72, 72, 76, 76
 param_modrm:
@@ -574,7 +578,7 @@ js_jit_free.loop:
     b.ne js_jit_free.next
     ldr x0, [x21, #16]    // mov rdi, [r12 + JCACHE_CODE]
     cbz x0, js_jit_free.clear
-    mov w1, #4096    // mov rsi, JIT_PAGE_SIZE
+    mov w1, #16384    // mov rsi, JIT_PAGE_SIZE
     call sys_munmap
 js_jit_free.clear:
     mov x0, x21
@@ -594,7 +598,8 @@ js_jit_free.done:
 // ============================================================================
 emit1:
     ldr w3, [x19, #8]    // mov ecx, [rbx + JCTX_LEN]
-    cmp w3, #4032    // cmp ecx, JIT_CODE_LIMIT
+    mov w13, #16256    // cmp ecx, JIT_CODE_LIMIT
+    cmp w3, w13
     b.hs emit1.err
     ldr x2, [x19]    // mov rdx, [rbx + JCTX_CODE]
     strb w8, [x2, x3]
@@ -608,7 +613,8 @@ emit1.err:
 
 emit4:
     ldr w3, [x19, #8]    // mov ecx, [rbx + JCTX_LEN]
-    cmp w3, #4032    // cmp ecx, JIT_CODE_LIMIT
+    mov w13, #16256    // cmp ecx, JIT_CODE_LIMIT
+    cmp w3, w13
     b.hs emit4.err
     ldr x2, [x19]    // mov rdx, [rbx + JCTX_CODE]
     str w8, [x2, x3]
@@ -622,7 +628,8 @@ emit4.err:
 
 emit8:
     ldr w3, [x19, #8]    // mov ecx, [rbx + JCTX_LEN]
-    cmp w3, #4032    // cmp ecx, JIT_CODE_LIMIT
+    mov w13, #16256    // cmp ecx, JIT_CODE_LIMIT
+    cmp w3, w13
     b.hs emit8.err
     ldr x2, [x19]    // mov rdx, [rbx + JCTX_CODE]
     str x8, [x2, x3]
@@ -638,7 +645,8 @@ emit8.err:
 emit_bytes:
     ldr w2, [x19, #8]    // mov edx, [rbx + JCTX_LEN]
     add w8, w2, w3
-    cmp w8, #4032    // cmp eax, JIT_CODE_LIMIT
+    mov w13, #16256    // cmp eax, JIT_CODE_LIMIT
+    cmp w8, w13
     b.hs emit_bytes.err
     ldr x0, [x19]    // mov rdi, [rbx + JCTX_CODE]
     add x0, x0, x2
@@ -661,199 +669,181 @@ emit_bytes.err:
     return
 
 // emit_imm64(rax=int64) -> emits mov eax, imm32 / mov rax, sign_ext(imm32) / movabs rax, imm64
+// movz/movn x8 for the low half-word, then a movk for each half-word that differs
 emit_imm64:
-    str x21, [x28, #-8]!
+    stp x22, x21, [x28, #-16]!
     mov x21, x8
-    mov w3, #0x7fffffff
-    cmp x21, x3
-    b.hi emit_imm64.chk_s32
+    movz w8, #0x8    // movz x8, #imm16
+    movk w8, #0xd280, lsl #16
+    and w3, w21, #0xffff
+    mov w22, #0    // r13 = value of the half-words not written
+    cmp x21, #0
+    b.pl emit_imm64.first
+    movz w8, #0x8    // movn x8, #imm16
+    movk w8, #0x9280, lsl #16
+    eor w3, w3, #0xffff
+    mov w22, #65535
+emit_imm64.first:
+    lsl w3, w3, #5
+    orr w8, w8, w3
+    call emit4
+    lsr x21, x21, #16
+    and w8, w21, #0xffff
+    cmp w8, w22
+    b.eq emit_imm64.h2
+    lsl w8, w8, #5
+    movz w13, #0x8    // movk x8, #imm16, lsl #16
+    movk w13, #0xf2a0, lsl #16
+    orr w8, w8, w13
+    call emit4
+emit_imm64.h2:
+    lsr x21, x21, #16
+    and w8, w21, #0xffff
+    cmp w8, w22
+    b.eq emit_imm64.h3
+    lsl w8, w8, #5
+    movz w13, #0x8    // movk x8, #imm16, lsl #32
+    movk w13, #0xf2c0, lsl #16
+    orr w8, w8, w13
+    call emit4
+emit_imm64.h3:
+    lsr x21, x21, #16
+    and w8, w21, #0xffff
+    cmp w8, w22
+    b.eq emit_imm64.done
+    lsl w8, w8, #5
+    movz w13, #0x8    // movk x8, #imm16, lsl #48
+    movk w13, #0xf2e0, lsl #16
+    orr w8, w8, w13
+    call emit4
+emit_imm64.done:
+    ldp x22, x21, [x28], #16
+    return
 // Unsigned 0..2^31-1: B8 imm32
-    mov w14, #184
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w8, w21
-    call emit4
-    ldr x21, [x28], #8
-    return
-emit_imm64.chk_s32:
-    sxtw x3, w21
-    cmp x21, x3
-    b.ne emit_imm64.full64
 // Signed 32-bit: 48 C7 C0 imm32
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #199
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #192
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w8, w21
-    call emit4
-    ldr x21, [x28], #8
-    return
-emit_imm64.full64:
 // Full 64-bit: 48 B8 imm64
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #184
-    bfi x8, x14, #0, #8
-    call emit1
-    mov x8, x21
-    call emit8
-    ldr x21, [x28], #8
-    return
 
 // emit_load_slot(eax=slot 0..31) -> 48 8B 45 disp8 (0..15) or 48 8B 85 disp32 (16..31)
+// ldur x8, [x20, #-8*(slot+1)]
 emit_load_slot:
-    str x21, [x28, #-8]!
     add w8, w8, #1
-    mov w13, #-8
-    mul w8, w8, w13
-    mov w21, w8
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #139
-    bfi x8, x14, #0, #8
-    call emit1
-    cmn w21, #128
-    b.lt emit_load_slot.d32
-    mov w14, #69
-    bfi x8, x14, #0, #8
-    call emit1
-    bfi x8, x21, #0, #8
-    call emit1
-    ldr x21, [x28], #8
-    return
-emit_load_slot.d32:
-    mov w14, #133
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w8, w21
-    call emit4
-    ldr x21, [x28], #8
-    return
+    neg w8, w8
+    lsl w8, w8, #3
+    and w8, w8, #0x1ff
+    lsl w8, w8, #12
+    movz w13, #0x288
+    movk w13, #0xf840, lsl #16
+    orr w8, w8, w13
+    b emit4
 
 // emit_store_slot(eax=slot 0..31) -> 48 89 45 disp8 (0..15) or 48 89 85 disp32 (16..31)
+// stur x8, [x20, #-8*(slot+1)]
 emit_store_slot:
-    str x21, [x28, #-8]!
     add w8, w8, #1
-    mov w13, #-8
-    mul w8, w8, w13
-    mov w21, w8
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #137
-    bfi x8, x14, #0, #8
-    call emit1
-    cmn w21, #128
-    b.lt emit_store_slot.d32
-    mov w14, #69
-    bfi x8, x14, #0, #8
-    call emit1
-    bfi x8, x21, #0, #8
-    call emit1
-    ldr x21, [x28], #8
-    return
-emit_store_slot.d32:
-    mov w14, #133
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w8, w21
-    call emit4
-    ldr x21, [x28], #8
-    return
+    neg w8, w8
+    lsl w8, w8, #3
+    and w8, w8, #0x1ff
+    lsl w8, w8, #12
+    movz w13, #0x288
+    movk w13, #0xf800, lsl #16
+    orr w8, w8, w13
+    b emit4
 
 // emit_jz_ph() -> eax = rel32 patch offset (test rax, rax; jz rel32)
+// cbz x8, 0, patched later; returns the offset of the instruction
 emit_jz_ph:
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #133
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #192
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #15
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #132
-    bfi x8, x14, #0, #8
-    call emit1
-    ldr w8, [x19, #8]    // mov eax, [rbx + JCTX_LEN]
-    str x8, [x28, #-8]!
-    mov w8, #0
+    ldr x14, [x19, #8]    // push qword [rbx + JCTX_LEN]
+    str x14, [x28, #-8]!
+    movz w8, #0x8
+    movk w8, #0xb400, lsl #16
     call emit4
     ldr x8, [x28], #8
+    mov w8, w8
     return
 
 // emit_jnz_ph() -> eax = rel32 patch offset (test rax, rax; jnz rel32)
+// cbnz x8, 0, patched later; returns the offset of the instruction
 emit_jnz_ph:
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #133
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #192
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #15
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #133
-    bfi x8, x14, #0, #8
-    call emit1
-    ldr w8, [x19, #8]    // mov eax, [rbx + JCTX_LEN]
-    str x8, [x28, #-8]!
-    mov w8, #0
+    ldr x14, [x19, #8]    // push qword [rbx + JCTX_LEN]
+    str x14, [x28, #-8]!
+    movz w8, #0x8
+    movk w8, #0xb500, lsl #16
     call emit4
     ldr x8, [x28], #8
+    mov w8, w8
     return
 
 // emit_jmp_ph() -> eax = rel32 patch offset (jmp rel32)
+// b 0, patched later; returns the offset of the instruction
 emit_jmp_ph:
-    mov w14, #233
-    bfi x8, x14, #0, #8
-    call emit1
-    ldr w8, [x19, #8]    // mov eax, [rbx + JCTX_LEN]
-    str x8, [x28, #-8]!
-    mov w8, #0
+    ldr x14, [x19, #8]    // push qword [rbx + JCTX_LEN]
+    str x14, [x28, #-8]!
+    movz w8, #0x1400, lsl #16
     call emit4
     ldr x8, [x28], #8
+    mov w8, w8
     return
 
 // emit_jmp_to(eax=target_offset) -> jmp rel32
+// b target
 emit_jmp_to:
-    str x21, [x28, #-8]!
-    mov w21, w8
-    mov w14, #233
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w8, w21
-    ldr w3, [x19, #8]    // mov ecx, [rbx + JCTX_LEN]
-    add w3, w3, #4
-    sub w8, w8, w3
-    call emit4
-    ldr x21, [x28], #8
-    return
+    ldr w15, [x19, #8]    // sub eax, [rbx + JCTX_LEN]
+    sub w8, w8, w15
+    asr w8, w8, #2
+    and w8, w8, #0x3ffffff
+    movz w13, #0x1400, lsl #16
+    orr w8, w8, w13
+    b emit4
 
 // patch_rel32(eax=patch_off, edx=target_off)
+// Fill in the distance of the b (imm26) or cbz/cbnz (imm19) at patch_off
 patch_rel32:
     // cmp dword [rbx + JCTX_ERR], 0
     ldr w14, [x19, #12]
     cbnz w14, patch_rel32.done
-    add w3, w8, #4
-    sub w2, w2, w3
+    sub w2, w2, w8
+    asr w2, w2, #2
     ldr x4, [x19]    // mov r8, [rbx + JCTX_CODE]
-    str w2, [x4, x8]
+    ldr w3, [x4, x8]
+    movz w13, #0x1400, lsl #16
+    cmp w3, w13
+    b.ne patch_rel32.cond
+    and w2, w2, #0x3ffffff
+    orr w3, w3, w2
+    str w3, [x4, x8]
+    return
+patch_rel32.cond:
+    and w2, w2, #0x7ffff
+    lsl w2, w2, #5
+    orr w3, w3, w2
+    str w3, [x4, x8]
 patch_rel32.done:
     return
+
+// emit_setcc(al = x86 setcc opcode byte) -> cmp x8, x3; cset x8, <condition>
+emit_setcc:
+    str x8, [x28, #-8]!
+    .pushsection .rodata
+    .balign 4
+    .word .La64_1_end - .La64_1
+.La64_1:
+      cmp x8, x3
+.La64_1_end:
+    .popsection
+    adrp x1, .La64_1
+    add x1, x1, :lo12:.La64_1
+    ldr w3, [x1, #-4]
+    call emit_bytes
+    ldr x8, [x28], #8
+    adrp x3, cset_inv
+    add x3, x3, :lo12:cset_inv
+    and w8, w8, #0xf
+    ldrb w8, [x3, x8]
+    lsl w8, w8, #12
+    movz w13, #0x7e8
+    movk w13, #0x9a9f, lsl #16
+    orr w8, w8, w13
+    b emit4
 
 // ============================================================================
 // Local Variable Table Helpers (rbx = JitCtx*)
@@ -1687,10 +1677,18 @@ jit_compile_primary.arg_loop:
     cmp w23, #6
     b.hs jit_compile_primary.p_err    // >6 args -> fallback
     call jit_compile_assign
+    .pushsection .rodata
+    .balign 4
+    .word .La64_2_end - .La64_2
+.La64_2:
+      str x8, [x28, #-8]!
+.La64_2_end:
+    .popsection
+    adrp x1, .La64_2
+    add x1, x1, :lo12:.La64_2
+    ldr w3, [x1, #-4]
+    call emit_bytes
 // push rax (50)
-    mov w14, #80
-    bfi x8, x14, #0, #8
-    call emit1
     add w23, w23, #1
     ldr w14, [x19, #40]    // cmp dword [rbx + JCTX_TOK], JT_COMMA
     cmp w14, #8
@@ -1705,11 +1703,17 @@ jit_compile_primary.pad_args:
     ldr w15, [x19, #84]    // cmp r14d, [rbx + JCTX_FN_PARAMS]
     cmp w23, w15
     b.hs jit_compile_primary.pop_args
-    mov w14, #106
-    bfi x8, x14, #0, #8
-    call emit1
-    bfi x8, xzr, #0, #8
-    call emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_3_end - .La64_3
+.La64_3:
+      str xzr, [x28, #-8]!
+.La64_3_end:
+    .popsection
+    adrp x1, .La64_3
+    add x1, x1, :lo12:.La64_3
+    ldr w3, [x1, #-4]
+    call emit_bytes
     add w23, w23, #1
     b jit_compile_primary.pad_args
 
@@ -1720,25 +1724,32 @@ jit_compile_primary.pop_args:
 jit_compile_primary.pop_l:
     cbz w23, jit_compile_primary.emit_call
     sub w23, w23, #1
-    cmp w23, #4
-    b.lo jit_compile_primary.pop_no_rex
-    mov w14, #65    // REX.B for r8/r9
-    bfi x8, x14, #0, #8
-    call emit1
-jit_compile_primary.pop_no_rex:
-    ldrb w14, [x21, x23]
-    bfi x8, x14, #0, #8
-    call emit1
+    movz w8, #0x8780    // ldr xN, [x28], #8
+    movk w8, #0xf840, lsl #16
+    orr w8, w8, w23
+    call emit4
     b jit_compile_primary.pop_l
 
 jit_compile_primary.emit_call:
+    .pushsection .rodata
+    .balign 4
+    .word .La64_4_end - .La64_4
+.La64_4:
+      adr x30, .+12
+      str x30, [x28, #-8]!
+.La64_4_end:
+    .popsection
+    adrp x1, .La64_4
+    add x1, x1, :lo12:.La64_4
+    ldr w3, [x1, #-4]
+    call emit_bytes
 // Emit direct native self-call: E8 rel32 (target = offset 0)
-    mov w14, #232
-    bfi x8, x14, #0, #8
-    call emit1
     ldr w8, [x19, #8]    // mov eax, [rbx + JCTX_LEN]
-    add w8, w8, #4
     neg w8, w8
+    asr w8, w8, #2
+    and w8, w8, #0x3ffffff
+    movz w13, #0x9400, lsl #16    // bl start
+    orr w8, w8, w13
     call emit4
     mov w14, #-1    // mov dword [rbx + JCTX_LAST_SLOT], -1
     str w14, [x19, #88]
@@ -1764,12 +1775,12 @@ jit_compile_postfix:
     b.eq jit_compile_postfix.dec
     return
 jit_compile_postfix.inc:
-    mov w14, #69    // add qword [rbp+disp8], 1 (ModRM /0)
-    bfi x4, x14, #0, #8
+    movz w4, #0x502    // add x2, x8, #1
+    movk w4, #0x9100, lsl #16
     b jit_compile_postfix.do_id
 jit_compile_postfix.dec:
-    mov w14, #109    // sub qword [rbp+disp8], 1 (ModRM /5)
-    bfi x4, x14, #0, #8
+    movz w4, #0x502    // sub x2, x8, #1
+    movk w4, #0xd100, lsl #16
 jit_compile_postfix.do_id:
     ldr w3, [x19, #88]    // mov ecx, [rbx + JCTX_LAST_SLOT]
     cmp w3, #0
@@ -1777,37 +1788,21 @@ jit_compile_postfix.do_id:
     stp x3, x4, [x28, #-16]!
     call jit_lex
     ldp x3, x4, [x28], #16
-// Old value is already in rax; update [rbp+disp] in place!
-    add w3, w3, #1
-    mov w13, #-8
-    mul w3, w3, w13
-    stp x4, x3, [x28, #-16]!
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #131
-    bfi x8, x14, #0, #8
-    call emit1
-    ldr x8, [x28], #8    // ModRM (0x45 or 0x6D for disp8)
-    ldr x3, [x28], #8    // disp
-    cmn w3, #128
-    b.lt jit_compile_postfix.id_d32
+// Old value stays in x8; store the new one from x2
     str x3, [x28, #-8]!
-    call emit1
-    ldr x8, [x28], #8    // disp8
-    call emit1
-    b jit_compile_postfix.id_imm
-jit_compile_postfix.id_d32:
-    add w14, w8, #64    // disp8 ModRM (01) -> disp32 ModRM (10): 45->85, 6D->AD
-    bfi x8, x14, #0, #8
-    str x3, [x28, #-8]!
-    call emit1
-    ldr x8, [x28], #8
+    mov w8, w4
     call emit4
-jit_compile_postfix.id_imm:
-    mov w14, #1
-    bfi x8, x14, #0, #8
-    call emit1
+    ldr x8, [x28], #8
+    add w8, w8, #1
+    neg w8, w8
+    lsl w8, w8, #3
+    and w8, w8, #0x1ff
+    lsl w8, w8, #12
+    movz w13, #0x282    // stur x2, [x20, #-8*(slot+1)]
+    movk w13, #0xf800, lsl #16
+    orr w8, w8, w13
+    call emit4
+// Old value is already in rax; update [rbp+disp] in place!
     mov w14, #-1    // mov dword [rbx + JCTX_LAST_SLOT], -1
     str w14, [x19, #88]
 jit_compile_postfix.done:
@@ -1839,16 +1834,18 @@ jit_compile_unary:
 jit_compile_unary.u_bnot:
     call jit_lex
     call jit_compile_unary
+    .pushsection .rodata
+    .balign 4
+    .word .La64_5_end - .La64_5
+.La64_5:
+      mvn x8, x8
+.La64_5_end:
+    .popsection
+    adrp x1, .La64_5
+    add x1, x1, :lo12:.La64_5
+    ldr w3, [x1, #-4]
+    call emit_bytes
 // not rax: 48 F7 D0
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #247
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #208
-    bfi x8, x14, #0, #8
-    call emit1
     mov w14, #-1    // mov dword [rbx + JCTX_LAST_SLOT], -1
     str w14, [x19, #88]
     return
@@ -1856,16 +1853,18 @@ jit_compile_unary.u_bnot:
 jit_compile_unary.u_neg:
     call jit_lex
     call jit_compile_unary
+    .pushsection .rodata
+    .balign 4
+    .word .La64_6_end - .La64_6
+.La64_6:
+      neg x8, x8
+.La64_6_end:
+    .popsection
+    adrp x1, .La64_6
+    add x1, x1, :lo12:.La64_6
+    ldr w3, [x1, #-4]
+    call emit_bytes
 // neg rax: 48 F7 D8
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #247
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #216
-    bfi x8, x14, #0, #8
-    call emit1
     mov w14, #-1    // mov dword [rbx + JCTX_LAST_SLOT], -1
     str w14, [x19, #88]
     return
@@ -1878,20 +1877,28 @@ jit_compile_unary.u_plus:
 jit_compile_unary.u_not:
     call jit_lex
     call jit_compile_unary
-    adrp x1, mc_not_rax
-    add x1, x1, :lo12:mc_not_rax
-    mov w3, #9    // mov ecx, MC_NOT_LEN
+    .pushsection .rodata
+    .balign 4
+    .word .La64_7_end - .La64_7
+.La64_7:
+      cmp x8, #0
+      cset x8, eq
+.La64_7_end:
+    .popsection
+    adrp x1, .La64_7
+    add x1, x1, :lo12:.La64_7
+    ldr w3, [x1, #-4]
     call emit_bytes
     mov w14, #-1    // mov dword [rbx + JCTX_LAST_SLOT], -1
     str w14, [x19, #88]
     return
 jit_compile_unary.u_pinc:
-    mov w14, #192    // add rax, 1 (48 83 C0 01)
-    bfi x4, x14, #0, #8
+    movz w4, #0x508    // add x8, x8, #1
+    movk w4, #0x9100, lsl #16
     b jit_compile_unary.u_pid
 jit_compile_unary.u_pdec:
-    mov w14, #232    // sub rax, 1 (48 83 E8 01)
-    bfi x4, x14, #0, #8
+    movz w4, #0x508    // sub x8, x8, #1
+    movk w4, #0xd100, lsl #16
 jit_compile_unary.u_pid:
     str x4, [x28, #-8]!
     call jit_lex
@@ -1900,18 +1907,9 @@ jit_compile_unary.u_pid:
     ldr w3, [x19, #88]    // mov ecx, [rbx + JCTX_LAST_SLOT]
     cmp w3, #0
     b.mi jit_compile_unary.u_err
-    stp x4, x3, [x28, #-16]!
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #131
-    bfi x8, x14, #0, #8
-    call emit1
-    ldr x8, [x28], #8
-    call emit1
-    mov w14, #1
-    bfi x8, x14, #0, #8
-    call emit1
+    str x3, [x28, #-8]!
+    mov w8, w4
+    call emit4
     ldr x8, [x28], #8
     call emit_store_slot
     mov w14, #-1    // mov dword [rbx + JCTX_LAST_SLOT], -1
@@ -1940,44 +1938,76 @@ jit_compile_mul.loop:
     b jit_compile_mul.done
 jit_compile_mul.op:
     mov w21, w8
-    mov w14, #80    // push rax
-    bfi x8, x14, #0, #8
-    call emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_8_end - .La64_8
+.La64_8:
+      str x8, [x28, #-8]!
+.La64_8_end:
+    .popsection
+    adrp x1, .La64_8
+    add x1, x1, :lo12:.La64_8
+    ldr w3, [x1, #-4]
+    call emit_bytes
     call jit_lex
     call jit_compile_unary
-    adrp x1, mc_pop_lhs    // mov rcx, rax; pop rax
-    add x1, x1, :lo12:mc_pop_lhs
-    mov w3, #4    // mov ecx, MC_POP_LHS_LEN
+    .pushsection .rodata
+    .balign 4
+    .word .La64_9_end - .La64_9
+.La64_9:
+      mov x3, x8
+      ldr x8, [x28], #8
+.La64_9_end:
+    .popsection
+    adrp x1, .La64_9
+    add x1, x1, :lo12:.La64_9
+    ldr w3, [x1, #-4]
     call emit_bytes
     cmp w21, #13    // cmp r12d, JT_STAR
     b.eq jit_compile_mul.do_mul
     cmp w21, #14    // cmp r12d, JT_SLASH
     b.eq jit_compile_mul.do_div
-    adrp x1, mc_mod_safe
-    add x1, x1, :lo12:mc_mod_safe
-    mov w3, #17    // mov ecx, MC_MOD_LEN
+    .pushsection .rodata
+    .balign 4
+    .word .La64_10_end - .La64_10
+.La64_10:
+      sdiv x2, x8, x3
+      msub x8, x2, x3, x8
+      cmp x3, #0
+      csel x8, xzr, x8, eq
+.La64_10_end:
+    .popsection
+    adrp x1, .La64_10
+    add x1, x1, :lo12:.La64_10
+    ldr w3, [x1, #-4]
     call emit_bytes
     b jit_compile_mul.clr
 jit_compile_mul.do_div:
-    adrp x1, mc_div_safe
-    add x1, x1, :lo12:mc_div_safe
-    mov w3, #14    // mov ecx, MC_DIV_LEN
+    .pushsection .rodata
+    .balign 4
+    .word .La64_11_end - .La64_11
+.La64_11:
+      sdiv x8, x8, x3
+.La64_11_end:
+    .popsection
+    adrp x1, .La64_11
+    add x1, x1, :lo12:.La64_11
+    ldr w3, [x1, #-4]
     call emit_bytes
     b jit_compile_mul.clr
 jit_compile_mul.do_mul:
+    .pushsection .rodata
+    .balign 4
+    .word .La64_12_end - .La64_12
+.La64_12:
+      mul x8, x8, x3
+.La64_12_end:
+    .popsection
+    adrp x1, .La64_12
+    add x1, x1, :lo12:.La64_12
+    ldr w3, [x1, #-4]
+    call emit_bytes
 // imul rax, rcx: 48 0F AF C1
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #15
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #175
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #193
-    bfi x8, x14, #0, #8
-    call emit1
 jit_compile_mul.clr:
     mov w14, #-1    // mov dword [rbx + JCTX_LAST_SLOT], -1
     str w14, [x19, #88]
@@ -2001,31 +2031,39 @@ jit_compile_add.loop:
     b jit_compile_add.done
 jit_compile_add.op:
     mov w21, w8
-    mov w14, #80    // push rax
-    bfi x8, x14, #0, #8
-    call emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_13_end - .La64_13
+.La64_13:
+      str x8, [x28, #-8]!
+.La64_13_end:
+    .popsection
+    adrp x1, .La64_13
+    add x1, x1, :lo12:.La64_13
+    ldr w3, [x1, #-4]
+    call emit_bytes
     call jit_lex
     call jit_compile_mul
-    adrp x1, mc_pop_lhs    // mov rcx, rax; pop rax
-    add x1, x1, :lo12:mc_pop_lhs
-    mov w3, #4    // mov ecx, MC_POP_LHS_LEN
+    .pushsection .rodata
+    .balign 4
+    .word .La64_14_end - .La64_14
+.La64_14:
+      mov x3, x8
+      ldr x8, [x28], #8
+.La64_14_end:
+    .popsection
+    adrp x1, .La64_14
+    add x1, x1, :lo12:.La64_14
+    ldr w3, [x1, #-4]
     call emit_bytes
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call emit1
+    movz w8, #0x108    // add x8, x8, x3
+    movk w8, #0x8b03, lsl #16
     cmp w21, #11    // cmp r12d, JT_PLUS
-    b.ne jit_compile_add.sub
-    mov w14, #1    // add rax, rcx (48 01 C8)
-    bfi x8, x14, #0, #8
-    b jit_compile_add.fin
-jit_compile_add.sub:
-    mov w14, #41    // sub rax, rcx (48 29 C8)
-    bfi x8, x14, #0, #8
+    b.eq jit_compile_add.fin
+    movz w8, #0x108    // sub x8, x8, x3
+    movk w8, #0xcb03, lsl #16
 jit_compile_add.fin:
-    call emit1
-    mov w14, #200
-    bfi x8, x14, #0, #8
-    call emit1
+    call emit4
     mov w14, #-1    // mov dword [rbx + JCTX_LAST_SLOT], -1
     str w14, [x19, #88]
     b jit_compile_add.loop
@@ -2050,42 +2088,45 @@ jit_compile_shift.loop:
     b jit_compile_shift.done
 jit_compile_shift.op:
     mov w21, w8
-    mov w14, #80    // push rax
-    bfi x8, x14, #0, #8
-    call emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_15_end - .La64_15
+.La64_15:
+      str x8, [x28, #-8]!
+.La64_15_end:
+    .popsection
+    adrp x1, .La64_15
+    add x1, x1, :lo12:.La64_15
+    ldr w3, [x1, #-4]
+    call emit_bytes
     call jit_lex
     call jit_compile_add
-    adrp x1, mc_pop_lhs    // mov rcx, rax; pop rax
-    add x1, x1, :lo12:mc_pop_lhs
-    mov w3, #4    // mov ecx, MC_POP_LHS_LEN
+    .pushsection .rodata
+    .balign 4
+    .word .La64_16_end - .La64_16
+.La64_16:
+      mov x3, x8
+      ldr x8, [x28], #8
+.La64_16_end:
+    .popsection
+    adrp x1, .La64_16
+    add x1, x1, :lo12:.La64_16
+    ldr w3, [x1, #-4]
     call emit_bytes
-    cmp w21, #45    // cmp r12d, JT_SHR
-    b.eq jit_compile_shift.do_shr
-// 64-bit shl (48 D3 E0) or sar (48 D3 F8)
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #211
-    bfi x8, x14, #0, #8
-    call emit1
+    movz w8, #0x2108    // lsl x8, x8, x3
+    movk w8, #0x9ac3, lsl #16
     cmp w21, #43    // cmp r12d, JT_SHL
-    b.ne jit_compile_shift.do_sar
-    mov w14, #224
-    bfi x8, x14, #0, #8
-    b jit_compile_shift.emit_end
-jit_compile_shift.do_sar:
-    mov w14, #248
-    bfi x8, x14, #0, #8
-    b jit_compile_shift.emit_end
-jit_compile_shift.do_shr:
-// Unsigned 32-bit shift right: shr eax, cl (D3 E8, zero-extends to rax!)
-    mov w14, #211
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #232
-    bfi x8, x14, #0, #8
+    b.eq jit_compile_shift.emit_end
+    movz w8, #0x2908    // asr x8, x8, x3
+    movk w8, #0x9ac3, lsl #16
+    cmp w21, #44    // cmp r12d, JT_SAR
+    b.eq jit_compile_shift.emit_end
+    movz w8, #0x2508    // lsr w8, w8, w3
+    movk w8, #0x1ac3, lsl #16
 jit_compile_shift.emit_end:
-    call emit1
+    call emit4
+// 64-bit shl (48 D3 E0) or sar (48 D3 F8)
+// Unsigned 32-bit shift right: shr eax, cl (D3 E8, zero-extends to rax!)
     mov w14, #-1    // mov dword [rbx + JCTX_LAST_SLOT], -1
     str w14, [x19, #88]
     b jit_compile_shift.loop
@@ -2126,42 +2167,34 @@ jit_compile_rel.c_ge:
     mov w14, #157
     bfi x21, x14, #0, #8
 jit_compile_rel.emit_cmp:
-    mov w14, #80
-    bfi x8, x14, #0, #8
-    call emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_17_end - .La64_17
+.La64_17:
+      str x8, [x28, #-8]!
+.La64_17_end:
+    .popsection
+    adrp x1, .La64_17
+    add x1, x1, :lo12:.La64_17
+    ldr w3, [x1, #-4]
+    call emit_bytes
     call jit_lex
     call jit_compile_shift
-    adrp x1, mc_pop_lhs
-    add x1, x1, :lo12:mc_pop_lhs
-    mov w3, #4    // mov ecx, MC_POP_LHS_LEN
+    .pushsection .rodata
+    .balign 4
+    .word .La64_18_end - .La64_18
+.La64_18:
+      mov x3, x8
+      ldr x8, [x28], #8
+.La64_18_end:
+    .popsection
+    adrp x1, .La64_18
+    add x1, x1, :lo12:.La64_18
+    ldr w3, [x1, #-4]
     call emit_bytes
 // cmp rax, rcx (48 39 C8); setcc al (0F cc C0); movzx eax, al (0F B6 C0)
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #57
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #200
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #15
-    bfi x8, x14, #0, #8
-    call emit1
     bfi x8, x21, #0, #8
-    call emit1
-    mov w14, #192
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #15
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #182
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #192
-    bfi x8, x14, #0, #8
-    call emit1
+    call emit_setcc
     mov w14, #-1    // mov dword [rbx + JCTX_LAST_SLOT], -1
     str w14, [x19, #88]
     b jit_compile_rel.loop
@@ -2190,41 +2223,33 @@ jit_compile_eq.c_ne:
     mov w14, #149
     bfi x21, x14, #0, #8
 jit_compile_eq.emit_eq:
-    mov w14, #80
-    bfi x8, x14, #0, #8
-    call emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_19_end - .La64_19
+.La64_19:
+      str x8, [x28, #-8]!
+.La64_19_end:
+    .popsection
+    adrp x1, .La64_19
+    add x1, x1, :lo12:.La64_19
+    ldr w3, [x1, #-4]
+    call emit_bytes
     call jit_lex
     call jit_compile_rel
-    adrp x1, mc_pop_lhs
-    add x1, x1, :lo12:mc_pop_lhs
-    mov w3, #4    // mov ecx, MC_POP_LHS_LEN
+    .pushsection .rodata
+    .balign 4
+    .word .La64_20_end - .La64_20
+.La64_20:
+      mov x3, x8
+      ldr x8, [x28], #8
+.La64_20_end:
+    .popsection
+    adrp x1, .La64_20
+    add x1, x1, :lo12:.La64_20
+    ldr w3, [x1, #-4]
     call emit_bytes
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #57
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #200
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #15
-    bfi x8, x14, #0, #8
-    call emit1
     bfi x8, x21, #0, #8
-    call emit1
-    mov w14, #192
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #15
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #182
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #192
-    bfi x8, x14, #0, #8
-    call emit1
+    call emit_setcc
     mov w14, #-1    // mov dword [rbx + JCTX_LAST_SLOT], -1
     str w14, [x19, #88]
     b jit_compile_eq.loop
@@ -2241,25 +2266,33 @@ jit_compile_bitand.loop:
     ldr w14, [x19, #40]    // cmp dword [rbx + JCTX_TOK], JT_BITAND
     cmp w14, #39
     b.ne jit_compile_bitand.done
-    mov w14, #80
-    bfi x8, x14, #0, #8
-    call emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_21_end - .La64_21
+.La64_21:
+      str x8, [x28, #-8]!
+.La64_21_end:
+    .popsection
+    adrp x1, .La64_21
+    add x1, x1, :lo12:.La64_21
+    ldr w3, [x1, #-4]
+    call emit_bytes
     call jit_lex
     call jit_compile_eq
-    adrp x1, mc_pop_lhs
-    add x1, x1, :lo12:mc_pop_lhs
-    mov w3, #4    // mov ecx, MC_POP_LHS_LEN
+    .pushsection .rodata
+    .balign 4
+    .word .La64_22_end - .La64_22
+.La64_22:
+      mov x3, x8
+      ldr x8, [x28], #8
+      and x8, x8, x3
+.La64_22_end:
+    .popsection
+    adrp x1, .La64_22
+    add x1, x1, :lo12:.La64_22
+    ldr w3, [x1, #-4]
     call emit_bytes
 // and rax, rcx: 48 21 C8
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #33
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #200
-    bfi x8, x14, #0, #8
-    call emit1
     mov w14, #-1    // mov dword [rbx + JCTX_LAST_SLOT], -1
     str w14, [x19, #88]
     b jit_compile_bitand.loop
@@ -2275,25 +2308,33 @@ jit_compile_bitxor.loop:
     ldr w14, [x19, #40]    // cmp dword [rbx + JCTX_TOK], JT_BITXOR
     cmp w14, #41
     b.ne jit_compile_bitxor.done
-    mov w14, #80
-    bfi x8, x14, #0, #8
-    call emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_23_end - .La64_23
+.La64_23:
+      str x8, [x28, #-8]!
+.La64_23_end:
+    .popsection
+    adrp x1, .La64_23
+    add x1, x1, :lo12:.La64_23
+    ldr w3, [x1, #-4]
+    call emit_bytes
     call jit_lex
     call jit_compile_bitand
-    adrp x1, mc_pop_lhs
-    add x1, x1, :lo12:mc_pop_lhs
-    mov w3, #4    // mov ecx, MC_POP_LHS_LEN
+    .pushsection .rodata
+    .balign 4
+    .word .La64_24_end - .La64_24
+.La64_24:
+      mov x3, x8
+      ldr x8, [x28], #8
+      eor x8, x8, x3
+.La64_24_end:
+    .popsection
+    adrp x1, .La64_24
+    add x1, x1, :lo12:.La64_24
+    ldr w3, [x1, #-4]
     call emit_bytes
 // xor rax, rcx: 48 31 C8
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #49
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #200
-    bfi x8, x14, #0, #8
-    call emit1
     mov w14, #-1    // mov dword [rbx + JCTX_LAST_SLOT], -1
     str w14, [x19, #88]
     b jit_compile_bitxor.loop
@@ -2309,25 +2350,33 @@ jit_compile_bitor.loop:
     ldr w14, [x19, #40]    // cmp dword [rbx + JCTX_TOK], JT_BITOR
     cmp w14, #40
     b.ne jit_compile_bitor.done
-    mov w14, #80
-    bfi x8, x14, #0, #8
-    call emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_25_end - .La64_25
+.La64_25:
+      str x8, [x28, #-8]!
+.La64_25_end:
+    .popsection
+    adrp x1, .La64_25
+    add x1, x1, :lo12:.La64_25
+    ldr w3, [x1, #-4]
+    call emit_bytes
     call jit_lex
     call jit_compile_bitxor
-    adrp x1, mc_pop_lhs
-    add x1, x1, :lo12:mc_pop_lhs
-    mov w3, #4    // mov ecx, MC_POP_LHS_LEN
+    .pushsection .rodata
+    .balign 4
+    .word .La64_26_end - .La64_26
+.La64_26:
+      mov x3, x8
+      ldr x8, [x28], #8
+      orr x8, x8, x3
+.La64_26_end:
+    .popsection
+    adrp x1, .La64_26
+    add x1, x1, :lo12:.La64_26
+    ldr w3, [x1, #-4]
     call emit_bytes
 // or rax, rcx: 48 09 C8
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #9
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #200
-    bfi x8, x14, #0, #8
-    call emit1
     mov w14, #-1    // mov dword [rbx + JCTX_LAST_SLOT], -1
     str w14, [x19, #88]
     b jit_compile_bitor.loop
@@ -2440,14 +2489,30 @@ jit_compile_assign.is_ass:
 
     cmp w21, #17    // cmp r12d, JT_ASSIGN
     b.eq jit_compile_assign.plain
+    .pushsection .rodata
+    .balign 4
+    .word .La64_27_end - .La64_27
+.La64_27:
+      str x8, [x28, #-8]!
+.La64_27_end:
+    .popsection
+    adrp x1, .La64_27
+    add x1, x1, :lo12:.La64_27
+    ldr w3, [x1, #-4]
+    call emit_bytes
 // Compound op: LHS is in rax -> push rax
-    mov w14, #80
-    bfi x8, x14, #0, #8
-    call emit1
     call jit_compile_assign
-    adrp x1, mc_pop_lhs
-    add x1, x1, :lo12:mc_pop_lhs
-    mov w3, #4    // mov ecx, MC_POP_LHS_LEN
+    .pushsection .rodata
+    .balign 4
+    .word .La64_28_end - .La64_28
+.La64_28:
+      mov x3, x8
+      ldr x8, [x28], #8
+.La64_28_end:
+    .popsection
+    adrp x1, .La64_28
+    add x1, x1, :lo12:.La64_28
+    ldr w3, [x1, #-4]
     call emit_bytes
     cmp w21, #18    // cmp r12d, JT_PLUSEQ
     b.eq jit_compile_assign.c_add
@@ -2455,46 +2520,56 @@ jit_compile_assign.is_ass:
     b.eq jit_compile_assign.c_sub
     cmp w21, #20    // cmp r12d, JT_STAREQ
     b.eq jit_compile_assign.c_mul
-    adrp x1, mc_div_safe
-    add x1, x1, :lo12:mc_div_safe
-    mov w3, #14    // mov ecx, MC_DIV_LEN
+    .pushsection .rodata
+    .balign 4
+    .word .La64_29_end - .La64_29
+.La64_29:
+      sdiv x8, x8, x3
+.La64_29_end:
+    .popsection
+    adrp x1, .La64_29
+    add x1, x1, :lo12:.La64_29
+    ldr w3, [x1, #-4]
     call emit_bytes
     b jit_compile_assign.store
 jit_compile_assign.c_add:
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #1
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #200
-    bfi x8, x14, #0, #8
-    call emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_30_end - .La64_30
+.La64_30:
+      add x8, x8, x3
+.La64_30_end:
+    .popsection
+    adrp x1, .La64_30
+    add x1, x1, :lo12:.La64_30
+    ldr w3, [x1, #-4]
+    call emit_bytes
     b jit_compile_assign.store
 jit_compile_assign.c_sub:
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #41
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #200
-    bfi x8, x14, #0, #8
-    call emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_31_end - .La64_31
+.La64_31:
+      sub x8, x8, x3
+.La64_31_end:
+    .popsection
+    adrp x1, .La64_31
+    add x1, x1, :lo12:.La64_31
+    ldr w3, [x1, #-4]
+    call emit_bytes
     b jit_compile_assign.store
 jit_compile_assign.c_mul:
-    mov w14, #72
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #15
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #175
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #193
-    bfi x8, x14, #0, #8
-    call emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_32_end - .La64_32
+.La64_32:
+      mul x8, x8, x3
+.La64_32_end:
+    .popsection
+    adrp x1, .La64_32
+    add x1, x1, :lo12:.La64_32
+    ldr w3, [x1, #-4]
+    call emit_bytes
     b jit_compile_assign.store
 
 jit_compile_assign.plain:
@@ -2797,12 +2872,20 @@ jit_compile_stmt.ret_zero:
     mov w8, #0
     call emit_imm64
 jit_compile_stmt.ret_epilogue:
-    mov w14, #201    // leave
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #195    // ret
-    bfi x8, x14, #0, #8
-    call emit1
+    .pushsection .rodata
+    .balign 4
+    .word .La64_33_end - .La64_33
+.La64_33:
+      mov x28, x20
+      ldr x20, [x28], #8
+      ldr x30, [x28], #8
+      ret
+.La64_33_end:
+    .popsection
+    adrp x1, .La64_33
+    add x1, x1, :lo12:.La64_33
+    ldr w3, [x1, #-4]
+    call emit_bytes
     ldr w14, [x19, #40]    // cmp dword [rbx + JCTX_TOK], JT_SEMI
     cmp w14, #7
     b.ne jit_compile_stmt.done
@@ -2869,7 +2952,7 @@ js_jit_compile_fn:
 
 // Step 1 (W^X): mmap 4096 bytes PROT_READ | PROT_WRITE (NEVER RWX!)
     mov w0, #0
-    mov w1, #4096    // mov esi, JIT_PAGE_SIZE
+    mov w1, #16384    // mov esi, JIT_PAGE_SIZE
     mov w2, #3    // mov edx, PROT_RW
     mov w3, #34    // mov ecx, MAP_PRIV_ANON
     mov x4, #-1
@@ -2890,12 +2973,21 @@ js_jit_compile_fn:
     str w8, [x19, #80]    // mov [rbx + JCTX_FN_NLEN], eax
     ldr w8, [x23, #12]    // mov eax, [r14 + FINFO_PARAM_CNT]
     str w8, [x19, #84]    // mov [rbx + JCTX_FN_PARAMS], eax
+    .pushsection .rodata
+    .balign 4
+    .word .La64_34_end - .La64_34
+.La64_34:
+      str x20, [x28, #-8]!
+      mov x20, x28
+      sub x28, x28, #256
+.La64_34_end:
+    .popsection
+    adrp x1, .La64_34
+    add x1, x1, :lo12:.La64_34
+    ldr w3, [x1, #-4]
+    call emit_bytes
 
 // Emit function prologue
-    adrp x1, mc_prologue
-    add x1, x1, :lo12:mc_prologue
-    mov w3, #11    // mov ecx, MC_PROLOGUE_LEN
-    call emit_bytes
 
 // Register parameters as local slots 0..param_cnt-1 and spill regs to [rbp-8..]
     mov w21, #0    // i = 0
@@ -2915,24 +3007,17 @@ js_jit_compile_fn.param_loop:
     cmp w8, #0
     b.mi js_jit_compile_fn.abort_unmap
 // Emit: <param_rex[i]> 89 <param_modrm[i]> <disp8>
-    adrp x3, param_rex
-    add x3, x3, :lo12:param_rex
-    ldrb w14, [x3, x21]
-    bfi x8, x14, #0, #8
-    call emit1
-    mov w14, #137
-    bfi x8, x14, #0, #8
-    call emit1
-    adrp x3, param_modrm
-    add x3, x3, :lo12:param_modrm
-    ldrb w14, [x3, x21]
-    bfi x8, x14, #0, #8
-    call emit1
     mov w8, w21
     add w8, w8, #1
-    mov w13, #-8
-    mul w8, w8, w13
-    call emit1
+    neg w8, w8
+    lsl w8, w8, #3
+    and w8, w8, #0x1ff
+    lsl w8, w8, #12
+    movz w13, #0x280    // stur xI, [x20, #-8*(i+1)]
+    movk w13, #0xf800, lsl #16
+    orr w8, w8, w13
+    orr w8, w8, w21
+    call emit4
     add w21, w21, #1
     b js_jit_compile_fn.param_loop
 
@@ -2949,9 +3034,20 @@ js_jit_compile_fn.stmt_loop:
     b js_jit_compile_fn.stmt_loop
 
 js_jit_compile_fn.emit_epilogue:
-    adrp x1, mc_ret0
-    add x1, x1, :lo12:mc_ret0
-    mov w3, #4    // mov ecx, MC_RET0_LEN
+    .pushsection .rodata
+    .balign 4
+    .word .La64_35_end - .La64_35
+.La64_35:
+      mov x8, #0
+      mov x28, x20
+      ldr x20, [x28], #8
+      ldr x30, [x28], #8
+      ret
+.La64_35_end:
+    .popsection
+    adrp x1, .La64_35
+    add x1, x1, :lo12:.La64_35
+    ldr w3, [x1, #-4]
     call emit_bytes
     // cmp dword [rbx + JCTX_ERR], 0
     ldr w14, [x19, #12]
@@ -2959,7 +3055,7 @@ js_jit_compile_fn.emit_epilogue:
 
 // Step 2 (W^X): Flip code page from PROT_RW -> PROT_RX (removes PROT_WRITE!)
     ldr x0, [x19]    // mov rdi, [rbx + JCTX_CODE]
-    mov w1, #4096    // mov esi, JIT_PAGE_SIZE
+    mov w1, #16384    // mov esi, JIT_PAGE_SIZE
     mov w2, #5    // mov edx, PROT_RX
     call sys_mprotect
     cmp x8, #0
@@ -2996,7 +3092,7 @@ js_jit_compile_fn.already_ok:
 
 js_jit_compile_fn.abort_unmap:
     ldr x0, [x19]    // mov rdi, [rbx + JCTX_CODE]
-    mov w1, #4096    // mov esi, JIT_PAGE_SIZE
+    mov w1, #16384    // mov esi, JIT_PAGE_SIZE
     call sys_munmap
 js_jit_compile_fn.mark_ineligible:
     mov w14, #2    // mov dword [r15 + JCACHE_STATE], 2

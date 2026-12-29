@@ -179,4 +179,12 @@
 %define BPF_JMP_JGE_K       0x35
 %define BPF_RET_K           0x06
 
+; A64 "insn", "insn", ... - JIT code templates. x2a.py turns the strings into real
+; instructions in .rodata and points rsi/ecx at them; A64_EMIT (defined by each JIT)
+; is the routine that copies ecx bytes from rsi to the code buffer.
+%macro A64 1+
+    db 'A64!', %1
+    call A64_EMIT
+%endmacro
+
 %endif

@@ -19,8 +19,15 @@ extern g_js_jit_enabled
 ; ============================================================================
 ; Constants & Struct Layouts
 ; ============================================================================
+%ifdef AARCH64
+; Fixed-width instructions need more room, and arm64 kernels may use 16 KB pages.
+%define JIT_PAGE_SIZE   16384
+%define JIT_CODE_LIMIT  16256
+%define A64_EMIT        emit_bytes
+%else
 %define JIT_PAGE_SIZE   4096
 %define JIT_CODE_LIMIT  4032
+%endif
 
 ; JIT cache entry (80 bytes, 64 slots in .bss)
 %define JCACHE_VM           0       ; qword: vm_ptr (0 = free)
@@ -173,6 +180,10 @@ mc_mod_safe:    db 0x48, 0x85, 0xC9, 0x75, 0x04, 0x31, 0xC0, 0xEB, 0x08, 0x48, 0
 
 ; Param store REX & ModRM bytes for [rbp + disp8]:
 ; rdi(48 7D), rsi(48 75), rdx(48 55), rcx(48 4D), r8(4C 45), r9(4C 4D)
+%ifdef AARCH64
+; Inverted arm64 condition for each x86 condition code (cset encodes the inverse)
+cset_inv:       db 7, 6, 2, 3, 1, 0, 8, 9, 5, 4, 0, 0, 10, 11, 12, 13
+%endif
 param_rex:      db 0x48, 0x48, 0x48, 0x48, 0x4C, 0x4C
 param_modrm:    db 0x7D, 0x75, 0x55, 0x4D, 0x45, 0x4D
 ; Pop arg register opcodes in reverse order:
@@ -711,6 +722,52 @@ emit_bytes:
     ret
 
 ; emit_imm64(rax=int64) -> emits mov eax, imm32 / mov rax, sign_ext(imm32) / movabs rax, imm64
+%ifdef AARCH64
+; movz/movn x8 for the low half-word, then a movk for each half-word that differs
+emit_imm64:
+    push r12
+    push r13
+    mov r12, rax
+    mov eax, 0xD2800008         ; movz x8, #imm16
+    movzx ecx, r12w
+    xor r13d, r13d              ; r13 = value of the half-words not written
+    test r12, r12
+    jns .first
+    mov eax, 0x92800008         ; movn x8, #imm16
+    xor ecx, 0xFFFF
+    mov r13d, 0xFFFF
+.first:
+    shl ecx, 5
+    or eax, ecx
+    call emit4
+    shr r12, 16
+    movzx eax, r12w
+    cmp eax, r13d
+    je .h2
+    shl eax, 5
+    or eax, 0xF2A00008          ; movk x8, #imm16, lsl #16
+    call emit4
+.h2:
+    shr r12, 16
+    movzx eax, r12w
+    cmp eax, r13d
+    je .h3
+    shl eax, 5
+    or eax, 0xF2C00008          ; movk x8, #imm16, lsl #32
+    call emit4
+.h3:
+    shr r12, 16
+    movzx eax, r12w
+    cmp eax, r13d
+    je .done
+    shl eax, 5
+    or eax, 0xF2E00008          ; movk x8, #imm16, lsl #48
+    call emit4
+.done:
+    pop r13
+    pop r12
+    ret
+%else
 emit_imm64:
     push r12
     mov r12, rax
@@ -749,8 +806,20 @@ emit_imm64:
     call emit8
     pop r12
     ret
+%endif
 
 ; emit_load_slot(eax=slot 0..31) -> 48 8B 45 disp8 (0..15) or 48 8B 85 disp32 (16..31)
+%ifdef AARCH64
+; ldur x8, [x20, #-8*(slot+1)]
+emit_load_slot:
+    inc eax
+    neg eax
+    shl eax, 3
+    and eax, 0x1FF
+    shl eax, 12
+    or eax, 0xF8400288
+    jmp emit4
+%else
 emit_load_slot:
     push r12
     inc eax
@@ -775,8 +844,20 @@ emit_load_slot:
     call emit4
     pop r12
     ret
+%endif
 
 ; emit_store_slot(eax=slot 0..31) -> 48 89 45 disp8 (0..15) or 48 89 85 disp32 (16..31)
+%ifdef AARCH64
+; stur x8, [x20, #-8*(slot+1)]
+emit_store_slot:
+    inc eax
+    neg eax
+    shl eax, 3
+    and eax, 0x1FF
+    shl eax, 12
+    or eax, 0xF8000288
+    jmp emit4
+%else
 emit_store_slot:
     push r12
     inc eax
@@ -801,8 +882,19 @@ emit_store_slot:
     call emit4
     pop r12
     ret
+%endif
 
 ; emit_jz_ph() -> eax = rel32 patch offset (test rax, rax; jz rel32)
+%ifdef AARCH64
+; cbz x8, 0, patched later; returns the offset of the instruction
+emit_jz_ph:
+    push qword [rbx + JCTX_LEN]
+    mov eax, 0xB4000008
+    call emit4
+    pop rax
+    mov eax, eax
+    ret
+%else
 emit_jz_ph:
     mov al, 0x48
     call emit1
@@ -820,8 +912,19 @@ emit_jz_ph:
     call emit4
     pop rax
     ret
+%endif
 
 ; emit_jnz_ph() -> eax = rel32 patch offset (test rax, rax; jnz rel32)
+%ifdef AARCH64
+; cbnz x8, 0, patched later; returns the offset of the instruction
+emit_jnz_ph:
+    push qword [rbx + JCTX_LEN]
+    mov eax, 0xB5000008
+    call emit4
+    pop rax
+    mov eax, eax
+    ret
+%else
 emit_jnz_ph:
     mov al, 0x48
     call emit1
@@ -839,8 +942,19 @@ emit_jnz_ph:
     call emit4
     pop rax
     ret
+%endif
 
 ; emit_jmp_ph() -> eax = rel32 patch offset (jmp rel32)
+%ifdef AARCH64
+; b 0, patched later; returns the offset of the instruction
+emit_jmp_ph:
+    push qword [rbx + JCTX_LEN]
+    mov eax, 0x14000000
+    call emit4
+    pop rax
+    mov eax, eax
+    ret
+%else
 emit_jmp_ph:
     mov al, 0xE9
     call emit1
@@ -850,8 +964,18 @@ emit_jmp_ph:
     call emit4
     pop rax
     ret
+%endif
 
 ; emit_jmp_to(eax=target_offset) -> jmp rel32
+%ifdef AARCH64
+; b target
+emit_jmp_to:
+    sub eax, [rbx + JCTX_LEN]
+    sar eax, 2
+    and eax, 0x03FFFFFF
+    or eax, 0x14000000
+    jmp emit4
+%else
 emit_jmp_to:
     push r12
     mov r12d, eax
@@ -864,8 +988,44 @@ emit_jmp_to:
     call emit4
     pop r12
     ret
+%endif
 
 ; patch_rel32(eax=patch_off, edx=target_off)
+%ifdef AARCH64
+; Fill in the distance of the b (imm26) or cbz/cbnz (imm19) at patch_off
+patch_rel32:
+    cmp dword [rbx + JCTX_ERR], 0
+    jne .done
+    sub edx, eax
+    sar edx, 2
+    mov r8, [rbx + JCTX_CODE]
+    mov ecx, [r8 + rax]
+    cmp ecx, 0x14000000
+    jne .cond
+    and edx, 0x03FFFFFF
+    or ecx, edx
+    mov [r8 + rax], ecx
+    ret
+.cond:
+    and edx, 0x7FFFF
+    shl edx, 5
+    or ecx, edx
+    mov [r8 + rax], ecx
+.done:
+    ret
+
+; emit_setcc(al = x86 setcc opcode byte) -> cmp x8, x3; cset x8, <condition>
+emit_setcc:
+    push rax
+    A64 "cmp x8, x3"
+    pop rax
+    lea rcx, [rel cset_inv]
+    and eax, 15
+    movzx eax, byte [rcx + rax]
+    shl eax, 12
+    or eax, 0x9A9F07E8
+    jmp emit4
+%else
 patch_rel32:
     cmp dword [rbx + JCTX_ERR], 0
     jne .done
@@ -875,6 +1035,7 @@ patch_rel32:
     mov [r8 + rax], edx
 .done:
     ret
+%endif
 
 ; ============================================================================
 ; Local Variable Table Helpers (rbx = JitCtx*)
@@ -1577,8 +1738,12 @@ jit_compile_primary:
     jae .p_err                  ; >6 args -> fallback
     call jit_compile_assign
     ; push rax (50)
+%ifdef AARCH64
+    A64 "str x8, [x28, #-8]!"
+%else
     mov al, 0x50
     call emit1
+%endif
     inc r14d
     cmp dword [rbx + JCTX_TOK], JT_COMMA
     jne .arg_loop
@@ -1591,10 +1756,14 @@ jit_compile_primary:
 .pad_args:
     cmp r14d, [rbx + JCTX_FN_PARAMS]
     jae .pop_args
+%ifdef AARCH64
+    A64 "str xzr, [x28, #-8]!"
+%else
     mov al, 0x6A
     call emit1
     xor al, al
     call emit1
+%endif
     inc r14d
     jmp .pad_args
 
@@ -1605,6 +1774,11 @@ jit_compile_primary:
     test r14d, r14d
     jz .emit_call
     dec r14d
+%ifdef AARCH64
+    mov eax, 0xF8408780         ; ldr xN, [x28], #8
+    or eax, r14d
+    call emit4
+%else
     cmp r14d, 4
     jb .pop_no_rex
     mov al, 0x41                ; REX.B for r8/r9
@@ -1612,16 +1786,27 @@ jit_compile_primary:
 .pop_no_rex:
     mov al, [r12 + r14]
     call emit1
+%endif
     jmp .pop_l
 
 .emit_call:
     ; Emit direct native self-call: E8 rel32 (target = offset 0)
+%ifdef AARCH64
+    A64 "adr x30, .+12", "str x30, [x28, #-8]!"
+    mov eax, [rbx + JCTX_LEN]
+    neg eax
+    sar eax, 2
+    and eax, 0x03FFFFFF
+    or eax, 0x94000000          ; bl start
+    call emit4
+%else
     mov al, 0xE8
     call emit1
     mov eax, [rbx + JCTX_LEN]
     add eax, 4
     neg eax
     call emit4
+%endif
     mov dword [rbx + JCTX_LAST_SLOT], -1
     jmp .done
 
@@ -1644,10 +1829,18 @@ jit_compile_postfix:
     je .dec
     ret
 .inc:
+%ifdef AARCH64
+    mov r8d, 0x91000502         ; add x2, x8, #1
+%else
     mov r8b, 0x45               ; add qword [rbp+disp8], 1 (ModRM /0)
+%endif
     jmp .do_id
 .dec:
+%ifdef AARCH64
+    mov r8d, 0xD1000502         ; sub x2, x8, #1
+%else
     mov r8b, 0x6D               ; sub qword [rbp+disp8], 1 (ModRM /5)
+%endif
 .do_id:
     mov ecx, [rbx + JCTX_LAST_SLOT]
     test ecx, ecx
@@ -1657,6 +1850,20 @@ jit_compile_postfix:
     call jit_lex
     pop rcx
     pop r8
+%ifdef AARCH64
+    ; Old value stays in x8; store the new one from x2
+    push rcx
+    mov eax, r8d
+    call emit4
+    pop rax
+    inc eax
+    neg eax
+    shl eax, 3
+    and eax, 0x1FF
+    shl eax, 12
+    or eax, 0xF8000282          ; stur x2, [x20, #-8*(slot+1)]
+    call emit4
+%else
     ; Old value is already in rax; update [rbp+disp] in place!
     inc ecx
     imul ecx, -8
@@ -1684,6 +1891,7 @@ jit_compile_postfix:
 .id_imm:
     mov al, 0x01
     call emit1
+%endif
     mov dword [rbx + JCTX_LAST_SLOT], -1
 .done:
     ret
@@ -1713,12 +1921,16 @@ jit_compile_unary:
     call jit_lex
     call jit_compile_unary
     ; not rax: 48 F7 D0
+%ifdef AARCH64
+    A64 "mvn x8, x8"
+%else
     mov al, 0x48
     call emit1
     mov al, 0xF7
     call emit1
     mov al, 0xD0
     call emit1
+%endif
     mov dword [rbx + JCTX_LAST_SLOT], -1
     ret
 
@@ -1726,12 +1938,16 @@ jit_compile_unary:
     call jit_lex
     call jit_compile_unary
     ; neg rax: 48 F7 D8
+%ifdef AARCH64
+    A64 "neg x8, x8"
+%else
     mov al, 0x48
     call emit1
     mov al, 0xF7
     call emit1
     mov al, 0xD8
     call emit1
+%endif
     mov dword [rbx + JCTX_LAST_SLOT], -1
     ret
 .u_plus:
@@ -1742,16 +1958,28 @@ jit_compile_unary:
 .u_not:
     call jit_lex
     call jit_compile_unary
+%ifdef AARCH64
+    A64 "cmp x8, #0", "cset x8, eq"
+%else
     lea rsi, [rel mc_not_rax]
     mov ecx, MC_NOT_LEN
     call emit_bytes
+%endif
     mov dword [rbx + JCTX_LAST_SLOT], -1
     ret
 .u_pinc:
+%ifdef AARCH64
+    mov r8d, 0x91000508         ; add x8, x8, #1
+%else
     mov r8b, 0xC0               ; add rax, 1 (48 83 C0 01)
+%endif
     jmp .u_pid
 .u_pdec:
+%ifdef AARCH64
+    mov r8d, 0xD1000508         ; sub x8, x8, #1
+%else
     mov r8b, 0xE8               ; sub rax, 1 (48 83 E8 01)
+%endif
 .u_pid:
     push r8
     call jit_lex
@@ -1760,6 +1988,12 @@ jit_compile_unary:
     mov ecx, [rbx + JCTX_LAST_SLOT]
     test ecx, ecx
     js .u_err
+%ifdef AARCH64
+    push rcx
+    mov eax, r8d
+    call emit4
+    pop rax
+%else
     push rcx
     push r8
     mov al, 0x48
@@ -1771,6 +2005,7 @@ jit_compile_unary:
     mov al, 0x01
     call emit1
     pop rax
+%endif
     call emit_store_slot
     mov dword [rbx + JCTX_LAST_SLOT], -1
 .done:
@@ -1795,28 +2030,47 @@ jit_compile_mul:
     jmp .done
 .op:
     mov r12d, eax
+%ifdef AARCH64
+    A64 "str x8, [x28, #-8]!"
+%else
     mov al, 0x50                ; push rax
     call emit1
+%endif
     call jit_lex
     call jit_compile_unary
+%ifdef AARCH64
+    A64 "mov x3, x8", "ldr x8, [x28], #8"
+%else
     lea rsi, [rel mc_pop_lhs]   ; mov rcx, rax; pop rax
     mov ecx, MC_POP_LHS_LEN
     call emit_bytes
+%endif
     cmp r12d, JT_STAR
     je .do_mul
     cmp r12d, JT_SLASH
     je .do_div
+%ifdef AARCH64
+    A64 "sdiv x2, x8, x3", "msub x8, x2, x3, x8", "cmp x3, #0", "csel x8, xzr, x8, eq"
+%else
     lea rsi, [rel mc_mod_safe]
     mov ecx, MC_MOD_LEN
     call emit_bytes
+%endif
     jmp .clr
 .do_div:
+%ifdef AARCH64
+    A64 "sdiv x8, x8, x3"
+%else
     lea rsi, [rel mc_div_safe]
     mov ecx, MC_DIV_LEN
     call emit_bytes
+%endif
     jmp .clr
 .do_mul:
     ; imul rax, rcx: 48 0F AF C1
+%ifdef AARCH64
+    A64 "mul x8, x8, x3"
+%else
     mov al, 0x48
     call emit1
     mov al, 0x0F
@@ -1825,6 +2079,7 @@ jit_compile_mul:
     call emit1
     mov al, 0xC1
     call emit1
+%endif
 .clr:
     mov dword [rbx + JCTX_LAST_SLOT], -1
     jmp .loop
@@ -1846,10 +2101,23 @@ jit_compile_add:
     jmp .done
 .op:
     mov r12d, eax
+%ifdef AARCH64
+    A64 "str x8, [x28, #-8]!"
+%else
     mov al, 0x50                ; push rax
     call emit1
+%endif
     call jit_lex
     call jit_compile_mul
+%ifdef AARCH64
+    A64 "mov x3, x8", "ldr x8, [x28], #8"
+    mov eax, 0x8B030108         ; add x8, x8, x3
+    cmp r12d, JT_PLUS
+    je .fin
+    mov eax, 0xCB030108         ; sub x8, x8, x3
+.fin:
+    call emit4
+%else
     lea rsi, [rel mc_pop_lhs]   ; mov rcx, rax; pop rax
     mov ecx, MC_POP_LHS_LEN
     call emit_bytes
@@ -1865,6 +2133,7 @@ jit_compile_add:
     call emit1
     mov al, 0xC8
     call emit1
+%endif
     mov dword [rbx + JCTX_LAST_SLOT], -1
     jmp .loop
 .done:
@@ -1887,13 +2156,32 @@ jit_compile_shift:
     jmp .done
 .op:
     mov r12d, eax
+%ifdef AARCH64
+    A64 "str x8, [x28, #-8]!"
+%else
     mov al, 0x50                ; push rax
     call emit1
+%endif
     call jit_lex
     call jit_compile_add
+%ifdef AARCH64
+    A64 "mov x3, x8", "ldr x8, [x28], #8"
+%else
     lea rsi, [rel mc_pop_lhs]   ; mov rcx, rax; pop rax
     mov ecx, MC_POP_LHS_LEN
     call emit_bytes
+%endif
+%ifdef AARCH64
+    mov eax, 0x9AC32108         ; lsl x8, x8, x3
+    cmp r12d, JT_SHL
+    je .emit_end
+    mov eax, 0x9AC32908         ; asr x8, x8, x3
+    cmp r12d, JT_SAR
+    je .emit_end
+    mov eax, 0x1AC32508         ; lsr w8, w8, w3
+.emit_end:
+    call emit4
+%else
     cmp r12d, JT_SHR
     je .do_shr
     ; 64-bit shl (48 D3 E0) or sar (48 D3 F8)
@@ -1915,6 +2203,7 @@ jit_compile_shift:
     mov al, 0xE8
 .emit_end:
     call emit1
+%endif
     mov dword [rbx + JCTX_LAST_SLOT], -1
     jmp .loop
 .done:
@@ -1945,14 +2234,26 @@ jit_compile_rel:
        jmp .emit_cmp
 .c_ge: mov r12b, 0x9D
 .emit_cmp:
+%ifdef AARCH64
+    A64 "str x8, [x28, #-8]!"
+%else
     mov al, 0x50
     call emit1
+%endif
     call jit_lex
     call jit_compile_shift
+%ifdef AARCH64
+    A64 "mov x3, x8", "ldr x8, [x28], #8"
+%else
     lea rsi, [rel mc_pop_lhs]
     mov ecx, MC_POP_LHS_LEN
     call emit_bytes
+%endif
     ; cmp rax, rcx (48 39 C8); setcc al (0F cc C0); movzx eax, al (0F B6 C0)
+%ifdef AARCH64
+    mov al, r12b
+    call emit_setcc
+%else
     mov al, 0x48
     call emit1
     mov al, 0x39
@@ -1971,6 +2272,7 @@ jit_compile_rel:
     call emit1
     mov al, 0xC0
     call emit1
+%endif
     mov dword [rbx + JCTX_LAST_SLOT], -1
     jmp .loop
 .done:
@@ -1993,13 +2295,25 @@ jit_compile_eq:
        jmp .emit_eq
 .c_ne: mov r12b, 0x95
 .emit_eq:
+%ifdef AARCH64
+    A64 "str x8, [x28, #-8]!"
+%else
     mov al, 0x50
     call emit1
+%endif
     call jit_lex
     call jit_compile_rel
+%ifdef AARCH64
+    A64 "mov x3, x8", "ldr x8, [x28], #8"
+%else
     lea rsi, [rel mc_pop_lhs]
     mov ecx, MC_POP_LHS_LEN
     call emit_bytes
+%endif
+%ifdef AARCH64
+    mov al, r12b
+    call emit_setcc
+%else
     mov al, 0x48
     call emit1
     mov al, 0x39
@@ -2018,6 +2332,7 @@ jit_compile_eq:
     call emit1
     mov al, 0xC0
     call emit1
+%endif
     mov dword [rbx + JCTX_LAST_SLOT], -1
     jmp .loop
 .done:
@@ -2031,10 +2346,17 @@ jit_compile_bitand:
     jne .done
     cmp dword [rbx + JCTX_TOK], JT_BITAND
     jne .done
+%ifdef AARCH64
+    A64 "str x8, [x28, #-8]!"
+%else
     mov al, 0x50
     call emit1
+%endif
     call jit_lex
     call jit_compile_eq
+%ifdef AARCH64
+    A64 "mov x3, x8", "ldr x8, [x28], #8", "and x8, x8, x3"
+%else
     lea rsi, [rel mc_pop_lhs]
     mov ecx, MC_POP_LHS_LEN
     call emit_bytes
@@ -2045,6 +2367,7 @@ jit_compile_bitand:
     call emit1
     mov al, 0xC8
     call emit1
+%endif
     mov dword [rbx + JCTX_LAST_SLOT], -1
     jmp .loop
 .done:
@@ -2057,10 +2380,17 @@ jit_compile_bitxor:
     jne .done
     cmp dword [rbx + JCTX_TOK], JT_BITXOR
     jne .done
+%ifdef AARCH64
+    A64 "str x8, [x28, #-8]!"
+%else
     mov al, 0x50
     call emit1
+%endif
     call jit_lex
     call jit_compile_bitand
+%ifdef AARCH64
+    A64 "mov x3, x8", "ldr x8, [x28], #8", "eor x8, x8, x3"
+%else
     lea rsi, [rel mc_pop_lhs]
     mov ecx, MC_POP_LHS_LEN
     call emit_bytes
@@ -2071,6 +2401,7 @@ jit_compile_bitxor:
     call emit1
     mov al, 0xC8
     call emit1
+%endif
     mov dword [rbx + JCTX_LAST_SLOT], -1
     jmp .loop
 .done:
@@ -2083,10 +2414,17 @@ jit_compile_bitor:
     jne .done
     cmp dword [rbx + JCTX_TOK], JT_BITOR
     jne .done
+%ifdef AARCH64
+    A64 "str x8, [x28, #-8]!"
+%else
     mov al, 0x50
     call emit1
+%endif
     call jit_lex
     call jit_compile_bitxor
+%ifdef AARCH64
+    A64 "mov x3, x8", "ldr x8, [x28], #8", "orr x8, x8, x3"
+%else
     lea rsi, [rel mc_pop_lhs]
     mov ecx, MC_POP_LHS_LEN
     call emit_bytes
@@ -2097,6 +2435,7 @@ jit_compile_bitor:
     call emit1
     mov al, 0xC8
     call emit1
+%endif
     mov dword [rbx + JCTX_LAST_SLOT], -1
     jmp .loop
 .done:
@@ -2202,39 +2541,62 @@ jit_compile_assign:
     cmp r12d, JT_ASSIGN
     je .plain
     ; Compound op: LHS is in rax -> push rax
+%ifdef AARCH64
+    A64 "str x8, [x28, #-8]!"
+%else
     mov al, 0x50
     call emit1
+%endif
     call jit_compile_assign
+%ifdef AARCH64
+    A64 "mov x3, x8", "ldr x8, [x28], #8"
+%else
     lea rsi, [rel mc_pop_lhs]
     mov ecx, MC_POP_LHS_LEN
     call emit_bytes
+%endif
     cmp r12d, JT_PLUSEQ
     je .c_add
     cmp r12d, JT_MINUSEQ
     je .c_sub
     cmp r12d, JT_STAREQ
     je .c_mul
+%ifdef AARCH64
+    A64 "sdiv x8, x8, x3"
+%else
     lea rsi, [rel mc_div_safe]
     mov ecx, MC_DIV_LEN
     call emit_bytes
+%endif
     jmp .store
 .c_add:
+%ifdef AARCH64
+    A64 "add x8, x8, x3"
+%else
     mov al, 0x48
     call emit1
     mov al, 0x01
     call emit1
     mov al, 0xC8
     call emit1
+%endif
     jmp .store
 .c_sub:
+%ifdef AARCH64
+    A64 "sub x8, x8, x3"
+%else
     mov al, 0x48
     call emit1
     mov al, 0x29
     call emit1
     mov al, 0xC8
     call emit1
+%endif
     jmp .store
 .c_mul:
+%ifdef AARCH64
+    A64 "mul x8, x8, x3"
+%else
     mov al, 0x48
     call emit1
     mov al, 0x0F
@@ -2243,6 +2605,7 @@ jit_compile_assign:
     call emit1
     mov al, 0xC1
     call emit1
+%endif
     jmp .store
 
 .plain:
@@ -2526,10 +2889,14 @@ jit_compile_stmt:
     xor eax, eax
     call emit_imm64
 .ret_epilogue:
+%ifdef AARCH64
+    A64 "mov x28, x20", "ldr x20, [x28], #8", "ldr x30, [x28], #8", "ret"
+%else
     mov al, 0xC9                ; leave
     call emit1
     mov al, 0xC3                ; ret
     call emit1
+%endif
     cmp dword [rbx + JCTX_TOK], JT_SEMI
     jne .done
     call jit_lex
@@ -2618,9 +2985,13 @@ js_jit_compile_fn:
     mov [rbx + JCTX_FN_PARAMS], eax
 
     ; Emit function prologue
+%ifdef AARCH64
+    A64 "str x20, [x28, #-8]!", "mov x20, x28", "sub x28, x28, #256"
+%else
     lea rsi, [rel mc_prologue]
     mov ecx, MC_PROLOGUE_LEN
     call emit_bytes
+%endif
 
     ; Register parameters as local slots 0..param_cnt-1 and spill regs to [rbp-8..]
     xor r12d, r12d              ; i = 0
@@ -2639,6 +3010,17 @@ js_jit_compile_fn:
     test eax, eax
     js .abort_unmap
     ; Emit: <param_rex[i]> 89 <param_modrm[i]> <disp8>
+%ifdef AARCH64
+    mov eax, r12d
+    inc eax
+    neg eax
+    shl eax, 3
+    and eax, 0x1FF
+    shl eax, 12
+    or eax, 0xF8000280          ; stur xI, [x20, #-8*(i+1)]
+    or eax, r12d
+    call emit4
+%else
     lea rcx, [rel param_rex]
     mov al, [rcx + r12]
     call emit1
@@ -2651,6 +3033,7 @@ js_jit_compile_fn:
     inc eax
     imul eax, -8
     call emit1
+%endif
     inc r12d
     jmp .param_loop
 
@@ -2665,9 +3048,13 @@ js_jit_compile_fn:
     jmp .stmt_loop
 
 .emit_epilogue:
+%ifdef AARCH64
+    A64 "mov x8, #0", "mov x28, x20", "ldr x20, [x28], #8", "ldr x30, [x28], #8", "ret"
+%else
     lea rsi, [rel mc_ret0]
     mov ecx, MC_RET0_LEN
     call emit_bytes
+%endif
     cmp dword [rbx + JCTX_ERR], 0
     jne .abort_unmap
 
