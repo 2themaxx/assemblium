@@ -108,7 +108,14 @@ MACOS_LD_FLAGS := -arch x86_64 -platform_version macos 13.0 13.0 -e _main -dead_
 	$(if $(MACOS_SDK),-syslibroot $(MACOS_SDK)) \
 	-lSystem -lobjc -framework AppKit -framework CoreGraphics -framework Foundation -framework AudioToolbox
 
-.PHONY: all clean distclean test bench bench-chromium verify release windows macos
+# ---- Linux arm64 (see arm64/README.md) ----
+# arm64-gen translates src/*.asm to arm64/src/*.S; the result is committed, so
+# "make arm64" needs only AArch64 binutils (CROSS= on an arm64 host).
+CROSS      ?= aarch64-linux-gnu-
+A64_OBJS   := $(patsubst src/%.asm,build/arm64/%.o,$(SRCS)) build/arm64/rt.o
+A64_LDFLAGS := -static -z noexecstack -z noseparate-code -z max-page-size=0x4000 --gc-sections
+
+.PHONY: arm64 arm64-gen arm64-test arm64-vm all clean distclean test bench bench-chromium verify release windows macos
 
 all: assemblium assemblium-debug
 
@@ -151,6 +158,32 @@ assemblium-macos-x64: $(MACOS_OBJS)
 	$(STRIP) -x $@ 2>/dev/null || true
 	codesign -s - --force --entitlements macos/entitlements.plist $@
 
+arm64: assemblium-arm64
+
+build/arm64/rt.o: arm64/rt.S arm64/include/macros.inc
+	@mkdir -p $(dir $@)
+	$(CROSS)as -Iarm64/include $< -o $@
+
+build/arm64/%.o: arm64/src/%.S arm64/include/macros.inc
+	@mkdir -p $(dir $@)
+	$(CROSS)as -Iarm64/include $< -o $@
+
+build/arm64/assemblium-debug: $(A64_OBJS)
+	$(CROSS)ld $(A64_LDFLAGS) -o $@ $^
+
+assemblium-arm64: build/arm64/assemblium-debug
+	$(CROSS)strip -o $@ $<
+
+arm64-gen:
+	python3 arm64/tools/x2a.py . arm64/src build/arm64-gen $(SRCS)
+
+arm64-test: assemblium-arm64
+	python3 arm64/test/test_disasm.py
+	python3 arm64/test/run.py
+
+arm64-vm: assemblium-arm64
+	python3 arm64/test/alpine_vm.py
+
 verify: assemblium
 	@echo "=== Binary Verification ==="
 	@ls -lh assemblium
@@ -178,7 +211,7 @@ release: assemblium
 	@cat build/release/SHA256SUMS
 
 clean:
-	rm -rf build/rel build/dbg build/win64 build/macos build/release assemblium assemblium-debug assemblium.exe assemblium-macos-x64 tests/crypto_test
+	rm -rf build/arm64 build/arm64-gen build/arm64-test assemblium-arm64 build/rel build/dbg build/win64 build/macos build/release assemblium assemblium-debug assemblium.exe assemblium-macos-x64 tests/crypto_test
 
 distclean:
-	rm -rf build assemblium assemblium-debug assemblium.exe assemblium-macos-x64 tests/crypto_test
+	rm -rf build assemblium-arm64 assemblium assemblium-debug assemblium.exe assemblium-macos-x64 tests/crypto_test
