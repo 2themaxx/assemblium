@@ -1,0 +1,12 @@
+Package: assemblium
+Version: @VERSION@
+Architecture: aarch64
+Maintainer: @2themaxx
+Installed-Size: @SIZE@
+Section: web
+Priority: optional
+Homepage: https://github.com/2themaxx/assemblium
+Description: Web browser written in assembly, with headless modes
+ One static binary, no libraries. Turns pages into Markdown, text or JSON,
+ saves screenshots and PDFs, and serves a scraping API, CDP or MCP.
+ Opens windows on an X11 display such as Termux:X11.

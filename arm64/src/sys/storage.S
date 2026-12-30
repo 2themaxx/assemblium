@@ -29,6 +29,8 @@ str_xdg_key:
 str_xdg_suffix:
     .ascii "/assemblium"
     .byte 0
+str_tmpdir_key:
+    .ascii "TMPDIR="
 str_default_dir:
     .ascii "/tmp/assemblium-cache"
     .byte 0
@@ -590,7 +592,7 @@ storage_infer_ctype.done:
 // ============================================================================
 // storage_init(rdi=data_dir_or_null, rsi=envp) -> rax = 0 ok, -1 err
 // Resolves <data_dir> (--data-dir, else $XDG_CACHE_HOME/assemblium, else
-// /tmp/assemblium-cache), creates http/, idb/, sw/, swcache/ subdirectories.
+// $TMPDIR/assemblium-cache, else /tmp/assemblium-cache), creates http/, idb/, sw/, swcache/ subdirectories.
 // ============================================================================
 storage_init:
     stp x21, x19, [x28, #-16]!
@@ -626,6 +628,7 @@ storage_init:
     b storage_init.strip_slash
 
 storage_init.try_env:
+    mov w19, #0    // value of TMPDIR=, if seen
     cbz x21, storage_init.use_default
 storage_init.env_loop:
     ldr x23, [x21]
@@ -647,7 +650,7 @@ storage_init.env_cmp:
 // Matched XDG_CACHE_HOME=
     add x23, x23, #15    // lea r14, [r14 + STR_XDG_KEY_LEN]
     ldrb w14, [x23]
-    cbz w14, storage_init.use_default
+    cbz w14, storage_init.env_skip
     adrp x0, g_storage_dir
     add x0, x0, :lo12:g_storage_dir
     mov w1, #0
@@ -664,10 +667,46 @@ storage_init.env_cmp:
     mov x22, x8
     b storage_init.strip_slash
 storage_init.env_next:
+// Compare prefix "TMPDIR=" (7 bytes)
+    mov w3, #0
+    adrp x2, str_tmpdir_key
+    add x2, x2, :lo12:str_tmpdir_key
+storage_init.env_tmp_cmp:
+    ldrb w14, [x23, x3]
+    bfi x8, x14, #0, #8
+    and w14, w8, #0xff
+    ldrb w15, [x2, x3]
+    cmp w14, w15
+    b.ne storage_init.env_skip
+    add w3, w3, #1
+    cmp w3, #7    // cmp ecx, STR_TMPDIR_KEY_LEN
+    b.lo storage_init.env_tmp_cmp
+    add x19, x23, #7    // lea rbx, [r14 + STR_TMPDIR_KEY_LEN]
+storage_init.env_skip:
     add x21, x21, #8
     b storage_init.env_loop
 
 storage_init.use_default:
+    cbz x19, storage_init.use_tmp
+    ldrb w14, [x19]
+    cbz w14, storage_init.use_tmp
+    adrp x0, g_storage_dir
+    add x0, x0, :lo12:g_storage_dir
+    mov w1, #0
+    mov x2, x19
+    mov w3, #488
+    call cstr_append
+    adrp x0, g_storage_dir
+    add x0, x0, :lo12:g_storage_dir
+    mov x1, x8
+    adrp x2, str_default_dir+4    // "/assemblium-cache"
+    add x2, x2, :lo12:str_default_dir+4
+    mov w3, #512
+    call cstr_append
+    mov x22, x8
+    b storage_init.strip_slash
+
+storage_init.use_tmp:
     adrp x0, g_storage_dir
     add x0, x0, :lo12:g_storage_dir
     mov w1, #0
