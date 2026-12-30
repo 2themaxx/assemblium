@@ -13,6 +13,7 @@ section .rodata
 env_display:        db "DISPLAY=", 0
 env_xauth:          db "XAUTHORITY=", 0
 env_home:           db "HOME=", 0
+env_tmpdir:         db "TMPDIR=", 0
 x11_sock_prefix:    db "/tmp/.X11-unix/X", 0
 xauth_suffix:       db "/.Xauthority", 0
 mit_cookie_name:    db "MIT-MAGIC-COOKIE-1", 0
@@ -107,6 +108,7 @@ x11_intern_atom:
 %define XC_DISP_NLEN    108     ; dword
 %define XC_AUTH_DLEN    112     ; dword (0 or cookie len)
 %define XC_AUTH_DATA    176     ; 64 bytes: cookie bytes
+%define XC_TMP_ENV      184     ; qword (value after TMPDIR=)
 %define XC_SOCKADDR     304     ; 112 bytes: sockaddr_un (2 + 108 + pad)
 %define XC_PATHBUF      560     ; 256 bytes: xauth file path
 %define XC_REQBUF       688     ; 128 bytes: setup/window/gc request scratch
@@ -144,9 +146,10 @@ x11_connect:
     mov [rbp - XC_DISP_ENV], rax
     mov [rbp - XC_XAUTH_ENV], rax
     mov [rbp - XC_HOME_ENV], rax
+    mov [rbp - XC_TMP_ENV], rax
     mov dword [rbp - XC_AUTH_DLEN], 0
 
-    ; 1. Scan envp for DISPLAY=, XAUTHORITY=, HOME=
+    ; 1. Scan envp for DISPLAY=, XAUTHORITY=, HOME=, TMPDIR=
     mov r12, [rbp - XC_ENVP]
     test r12, r12
     jz .env_done
@@ -182,9 +185,20 @@ x11_connect:
     mov edx, 5
     call str_ncmp
     test rax, rax
-    jnz .env_next
+    jnz .chk_tmp_env
     lea rax, [r13 + 5]
     mov [rbp - XC_HOME_ENV], rax
+    jmp .env_next
+
+.chk_tmp_env:
+    mov rdi, r13
+    lea rsi, [rel env_tmpdir]
+    mov edx, 7
+    call str_ncmp
+    test rax, rax
+    jnz .env_next
+    lea rax, [r13 + 7]
+    mov [rbp - XC_TMP_ENV], rax
 
 .env_next:
     add r12, 8
@@ -416,7 +430,41 @@ x11_connect:
     add edx, 2 + 16 + 1
     call sys_connect
     test rax, rax
+    jns .connected
+
+    ; Not there: try $TMPDIR/.X11-unix/X<disp_num>. Termux has no /tmp, and its X
+    ; servers (Termux:X11, Xvfb, Xvnc) keep their sockets in $PREFIX/tmp.
+    mov r12, [rbp - XC_TMP_ENV]
+    test r12, r12
+    jz .fail
+    mov rdi, r12
+    call str_len
+    cmp rax, 80                 ; 80 + 12 + 10 digits + NUL fits sun_path (108)
+    ja .fail
+    mov r14, rax
+    lea rdi, [rbp - XC_SOCKADDR + 2]
+    mov rsi, r12
+    mov rdx, r14
+    call mem_copy
+    lea rdi, [rbp - XC_SOCKADDR + 2]
+    add rdi, r14
+    lea rsi, [rel x11_sock_prefix + 4]  ; "/.X11-unix/X"
+    mov edx, 12
+    call mem_copy
+    lea rdi, [rbp - XC_SOCKADDR + 2 + 12]
+    add rdi, r14
+    lea rsi, [rbp - XC_DISP_NUM]
+    mov edx, [rbp - XC_DISP_NLEN]
+    inc edx                     ; include NUL
+    call mem_copy
+    mov edi, [rbx + X11_FD]
+    lea rsi, [rbp - XC_SOCKADDR]
+    mov edx, [rbp - XC_DISP_NLEN]
+    lea rdx, [rdx + r14 + 2 + 12 + 1]
+    call sys_connect
+    test rax, rax
     js .fail
+.connected:
 
     ; 5. Send X11 connection setup request
     lea rdi, [rbp - XC_REQBUF]

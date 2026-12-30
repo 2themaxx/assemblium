@@ -17,6 +17,9 @@ env_xauth:
 env_home:
     .ascii "HOME="
     .byte 0
+env_tmpdir:
+    .ascii "TMPDIR="
+    .byte 0
 x11_sock_prefix:
     .ascii "/tmp/.X11-unix/X"
     .byte 0
@@ -145,9 +148,10 @@ x11_connect:
     str x8, [x20, #-72]    // mov [rbp - XC_DISP_ENV], rax
     str x8, [x20, #-80]    // mov [rbp - XC_XAUTH_ENV], rax
     str x8, [x20, #-88]    // mov [rbp - XC_HOME_ENV], rax
+    str x8, [x20, #-184]    // mov [rbp - XC_TMP_ENV], rax
     str wzr, [x20, #-112]    // mov dword [rbp - XC_AUTH_DLEN], 0
 
-// 1. Scan envp for DISPLAY=, XAUTHORITY=, HOME=
+// 1. Scan envp for DISPLAY=, XAUTHORITY=, HOME=, TMPDIR=
     ldr x21, [x20, #-64]    // mov r12, [rbp - XC_ENVP]
     cbz x21, x11_connect.env_done
 x11_connect.env_loop:
@@ -181,9 +185,20 @@ x11_connect.chk_home_env:
     add x1, x1, :lo12:env_home
     mov w2, #5
     call str_ncmp
-    cbnz x8, x11_connect.env_next
+    cbnz x8, x11_connect.chk_tmp_env
     add x8, x22, #5
     str x8, [x20, #-88]    // mov [rbp - XC_HOME_ENV], rax
+    b x11_connect.env_next
+
+x11_connect.chk_tmp_env:
+    mov x0, x22
+    adrp x1, env_tmpdir
+    add x1, x1, :lo12:env_tmpdir
+    mov w2, #7
+    call str_ncmp
+    cbnz x8, x11_connect.env_next
+    add x8, x22, #7
+    str x8, [x20, #-184]    // mov [rbp - XC_TMP_ENV], rax
 
 x11_connect.env_next:
     add x21, x21, #8
@@ -420,7 +435,42 @@ x11_connect.xauth_done:
     add w2, w2, #19
     call sys_connect
     cmp x8, #0
+    b.pl x11_connect.connected
+
+// Not there: try $TMPDIR/.X11-unix/X<disp_num>. Termux has no /tmp, and its X
+// servers (Termux:X11, Xvfb, Xvnc) keep their sockets in $PREFIX/tmp.
+    ldr x21, [x20, #-184]    // mov r12, [rbp - XC_TMP_ENV]
+    cbz x21, x11_connect.fail
+    mov x0, x21
+    call str_len
+    cmp x8, #80    // 80 + 12 + 10 digits + NUL fits sun_path (108)
+    b.hi x11_connect.fail
+    mov x23, x8
+    sub x0, x20, #302    // lea rdi, [rbp - XC_SOCKADDR + 2]
+    mov x1, x21
+    mov x2, x23
+    call mem_copy
+    sub x0, x20, #302    // lea rdi, [rbp - XC_SOCKADDR + 2]
+    add x0, x0, x23
+    adrp x1, x11_sock_prefix+4    // "/.X11-unix/X"
+    add x1, x1, :lo12:x11_sock_prefix+4
+    mov w2, #12
+    call mem_copy
+    sub x0, x20, #290    // lea rdi, [rbp - XC_SOCKADDR + 2 + 12]
+    add x0, x0, x23
+    sub x1, x20, #104    // lea rsi, [rbp - XC_DISP_NUM]
+    ldr w2, [x20, #-108]    // mov edx, [rbp - XC_DISP_NLEN]
+    add w2, w2, #1    // include NUL
+    call mem_copy
+    ldr w0, [x19]    // mov edi, [rbx + X11_FD]
+    sub x1, x20, #304    // lea rsi, [rbp - XC_SOCKADDR]
+    ldr w2, [x20, #-108]    // mov edx, [rbp - XC_DISP_NLEN]
+    add x2, x2, x23
+    add x2, x2, #15
+    call sys_connect
+    cmp x8, #0
     b.mi x11_connect.fail
+x11_connect.connected:
 
 // 5. Send X11 connection setup request
     sub x0, x20, #688    // lea rdi, [rbp - XC_REQBUF]

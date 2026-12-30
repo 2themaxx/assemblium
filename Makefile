@@ -115,7 +115,7 @@ CROSS      ?= aarch64-linux-gnu-
 A64_OBJS   := $(patsubst src/%.asm,build/arm64/%.o,$(SRCS)) build/arm64/rt.o build/arm64/android.o
 A64_LDFLAGS := -static -z noexecstack -z noseparate-code -z max-page-size=0x4000 --gc-sections
 
-.PHONY: android arm64 arm64-gen arm64-test arm64-vm all clean distclean test bench bench-chromium verify release windows macos
+.PHONY: termux android arm64 arm64-gen arm64-test arm64-vm all clean distclean test bench bench-chromium verify release windows macos
 
 all: assemblium assemblium-debug
 
@@ -214,6 +214,22 @@ assemblium.apk: assemblium-arm64 $(APK)/lib/arm64-v8a/libhost.so arm64/android/A
 	cd $(APK) && zip -q -X unaligned.apk lib/arm64-v8a/libhost.so lib/arm64-v8a/libassemblium.so
 	zipalign -f 4 $(APK)/unaligned.apk $(APK)/aligned.apk
 	apksigner sign --ks $(ANDROID_KEY) --ks-pass $(ANDROID_PASS) --out $@ $(APK)/aligned.apk
+
+# ---- Termux package (see arm64/README.md): needs dpkg-deb ----
+DEB_REV    ?= 1
+DEB        := assemblium_$(APK_VERSION)-$(DEB_REV)_aarch64.deb
+DEB_ROOT   := build/termux
+DEB_USR    := $(DEB_ROOT)/data/data/com.termux/files/usr
+
+termux: $(DEB)
+
+$(DEB): assemblium-arm64 arm64/termux/control LICENSE
+	install -Dm755 assemblium-arm64 $(DEB_USR)/bin/assemblium
+	install -Dm644 LICENSE $(DEB_USR)/share/doc/assemblium/copyright
+	@mkdir -p $(DEB_ROOT)/DEBIAN
+	sed -e 's/@VERSION@/$(APK_VERSION)-$(DEB_REV)/' -e "s/@SIZE@/$$(du -sk $(DEB_ROOT)/data | cut -f1)/" \
+		arm64/termux/control > $(DEB_ROOT)/DEBIAN/control
+	dpkg-deb --root-owner-group -Zxz --build $(DEB_ROOT) $@
 
 arm64-gen:
 	python3 arm64/tools/x2a.py . arm64/src build/arm64-gen $(SRCS)

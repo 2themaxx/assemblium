@@ -52,6 +52,8 @@ hex_chars:          db "0123456789abcdef"
 str_xdg_key:        db "XDG_CACHE_HOME="
 STR_XDG_KEY_LEN     equ ($ - str_xdg_key)
 str_xdg_suffix:     db "/assemblium", 0
+str_tmpdir_key:     db "TMPDIR="
+STR_TMPDIR_KEY_LEN  equ ($ - str_tmpdir_key)
 str_default_dir:    db "/tmp/assemblium-cache", 0
 str_sub_http:       db "/http", 0
 str_sub_idb:        db "/idb", 0
@@ -530,7 +532,7 @@ storage_infer_ctype:
 ; ============================================================================
 ; storage_init(rdi=data_dir_or_null, rsi=envp) -> rax = 0 ok, -1 err
 ; Resolves <data_dir> (--data-dir, else $XDG_CACHE_HOME/assemblium, else
-; /tmp/assemblium-cache), creates http/, idb/, sw/, swcache/ subdirectories.
+; $TMPDIR/assemblium-cache, else /tmp/assemblium-cache), creates http/, idb/, sw/, swcache/ subdirectories.
 ; ============================================================================
 storage_init:
     push rbx
@@ -564,6 +566,7 @@ storage_init:
     jmp .strip_slash
 
 .try_env:
+    xor ebx, ebx                ; value of TMPDIR=, if seen
     test r12, r12
     jz .use_default
 .env_loop:
@@ -583,7 +586,7 @@ storage_init:
     ; Matched XDG_CACHE_HOME=
     lea r14, [r14 + STR_XDG_KEY_LEN]
     cmp byte [r14], 0
-    je .use_default
+    je .env_skip
     lea rdi, [rel g_storage_dir]
     xor esi, esi
     mov rdx, r14
@@ -597,10 +600,40 @@ storage_init:
     mov r13, rax
     jmp .strip_slash
 .env_next:
+    ; Compare prefix "TMPDIR=" (7 bytes)
+    xor ecx, ecx
+    lea rdx, [rel str_tmpdir_key]
+.env_tmp_cmp:
+    mov al, [r14 + rcx]
+    cmp al, [rdx + rcx]
+    jne .env_skip
+    inc ecx
+    cmp ecx, STR_TMPDIR_KEY_LEN
+    jb .env_tmp_cmp
+    lea rbx, [r14 + STR_TMPDIR_KEY_LEN]
+.env_skip:
     add r12, 8
     jmp .env_loop
 
 .use_default:
+    test rbx, rbx
+    jz .use_tmp
+    cmp byte [rbx], 0
+    je .use_tmp
+    lea rdi, [rel g_storage_dir]
+    xor esi, esi
+    mov rdx, rbx
+    mov ecx, 488
+    call cstr_append
+    lea rdi, [rel g_storage_dir]
+    mov rsi, rax
+    lea rdx, [rel str_default_dir + 4]  ; "/assemblium-cache"
+    mov ecx, 512
+    call cstr_append
+    mov r13, rax
+    jmp .strip_slash
+
+.use_tmp:
     lea rdi, [rel g_storage_dir]
     xor esi, esi
     lea rdx, [rel str_default_dir]
